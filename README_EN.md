@@ -7,7 +7,7 @@
 <p align="center">Peer-to-peer training for language models.<br>Join a shared model, contribute your compute, and follow its progress from your desktop.</p>
 
 <p align="center">
-  <a href="https://kcia.tech">Website</a> · <a href="https://github.com/arusyukuhai/KCIA/releases">Download</a> · <a href="docs/INDEX.md">Documentation</a> · <a href="README_JA.md">日本語</a>
+  <a href="https://kcia.tech">Website</a> · <a href="https://github.com/arusyukuhai/KCIA/releases">Download</a> · <a href="docs/INDEX.md">Documentation</a> · <a href="README.md">日本語</a>
 </p>
 
 <p align="center"><img src="docs/images/kcia-training.webp" alt="KCIA desktop training interface with loss history, local training metrics and configuration" width="920"><br><sub>Training view from an earlier KCIA build.</sub></p>
@@ -27,11 +27,11 @@ Get the installer from [GitHub Releases](https://github.com/arusyukuhai/KCIA/rel
 
 | Platform | Accelerator | Installer |
 | --- | --- | --- |
-| Windows x64 | NVIDIA CUDA 12.8 (compatible GPU and driver), CPU fallback | `KCIA-*-windows-x64-setup.exe` and all matching `setup-*.bin` files for split builds |
+| Windows x64 | NVIDIA CUDA 12.8 (compatible GPU and driver), CPU fallback | `KCIA-*-windows-x64-setup.exe` only (online) |
 | macOS Apple Silicon | Metal / MPS, CPU fallback | `KCIA-*-macos-arm64.dmg` |
 | Linux / Colab | Depends on installed PyTorch | Run from source; see [WAN setup](README_WAN_PILOT_JA.md) |
 
-Windows: save the EXE and every matching BIN from the **same release** in one folder, then run the EXE. WebView2 is required. Python and a separate CUDA Toolkit are not required for the bundled runtime. If upgrading from a CPU-only build, install the new package; source updates do not replace PyTorch.
+Windows: download and run only `*-windows-x64-setup.exe`. Internet access is required. Setup downloads the matching runtime assets and verifies their size and SHA-256 before launching the installer. No manual download of `*-runtime.exe` or `*-runtime-*.bin` is needed. Older split builds still require all matching BIN files. WebView2 is required. Python and a separate CUDA Toolkit are not required for the bundled runtime. If upgrading from a CPU-only build, install the new package; source updates do not replace PyTorch.
 
 macOS: open the DMG and move KCIA to Applications. The native package targets Apple Silicon.
 

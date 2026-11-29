@@ -19,11 +19,11 @@ KCIAは言語モデルの分散学習を行う研究用ソフトウェアです�
 
 | OS | 学習デバイス | 配布物 |
 | --- | --- | --- |
-| Windows x64 | 対応NVIDIA GPUでCUDA 12.8、またはCPU | `*-windows-x64-setup.exe` と分割版の全 `setup-*.bin` |
+| Windows x64 | 対応NVIDIA GPUでCUDA 12.8、またはCPU | `*-windows-x64-setup.exe` のみ（オンライン） |
 | macOS (Apple Silicon) | MPS／CPU | `*-macos-arm64.dmg` |
 | Linux・Colab | PyTorchの対応デバイス | ソース起動 |
 
-Windowsは同じリリースのEXEとBINをすべて同じフォルダーに置いてからEXEを実行します。WebView2と、GPUを使用する場合は対応NVIDIAドライバーが必要です。PythonやCUDA Toolkitの別途導入は不要です。旧CPU専用版からCUDA版へ移行する場合は、新しいインストーラーが必要です。CUDA版は検証中であり、実機動作はまだ保証できません。
+Windowsは `*-windows-x64-setup.exe` だけをダウンロードして実行します。インターネット接続が必要です。インストーラーが同じリリースのランタイムを取得し、サイズとSHA-256を検証して起動します。`*-runtime.exe` と `*-runtime-*.bin` は自動取得用の資材で、手動ダウンロードは不要です。旧分割版では従来どおりEXEと全BINを取得してください。WebView2と、GPUを使用する場合は対応NVIDIAドライバーが必要です。PythonやCUDA Toolkitの別途導入は不要です。旧CPU専用版からCUDA版へ移行する場合は、新しいインストーラーが必要です。CUDA版は検証中であり、実機動作はまだ保証できません。
 
 macOSはDMGを開き、KCIAをApplicationsへ移動します。プレビュー版は未署名・未公証の場合があるため、リリースノートを確認してください。
 
