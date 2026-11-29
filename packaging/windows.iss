@@ -1,6 +1,7 @@
 [Setup]
 AppId=KCIA.arusyukuhai
 AppName=KCIA
+SetupIconFile=kcia-icon.ico
 AppVersion={#Version}
 DefaultDirName={localappdata}\Programs\KCIA
 DefaultGroupName=KCIA
@@ -11,9 +12,13 @@ OutputDir={#OutputDir}
 OutputBaseFilename=KCIA-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=no
-SetupIconFile={#SourceDir}\KCIA.ico
 UninstallDisplayIcon={app}\KCIA.exe
 CloseApplications=yes
+#ifdef SignedRelease
+SignTool=KCIASign
+SignedUninstaller=yes
+SignedUninstallerDir={#SourceDir}\..\signed-uninstallers
+#endif
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]

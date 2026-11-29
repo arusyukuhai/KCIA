@@ -28,51 +28,77 @@ def source_archive(target):
     with zipfile.ZipFile(target) as z: update.archive_entries(z)
 
 
-def build(out, torch_index):
+def prepare(tmp, torch_index):
     if sys.platform not in ('darwin','win32'): raise SystemExit('Build on macOS or Windows')
     win=sys.platform=='win32'; arch=platform.machine().lower()
     if (win and arch not in ('amd64','x86_64')) or (not win and arch!='arm64'):
         raise SystemExit('Supported targets: Windows x64 and macOS Apple Silicon')
+    tmp.mkdir(parents=True,exist_ok=False)
+    env=os.environ.copy(); env['UV_PYTHON_INSTALL_DIR']=str(tmp/'managed')
+    run('uv','python','install','3.12',env=env)
+    managed=Path(subprocess.check_output(['uv','python','find','--managed-python','3.12'],env=env,text=True).strip())
+    base=Path(subprocess.check_output([str(managed),'-c','import sys; print(sys.base_prefix)'],text=True).strip())
+    bundle=tmp/('KCIA' if win else 'KCIA.app'); resources=bundle if win else bundle/'Contents'/'Resources'
+    resources.mkdir(parents=True); runtime=resources/'runtime'; app=resources/'app'; app.mkdir()
+    shutil.copytree(base,runtime,symlinks=True)
+    py=runtime/('python.exe' if win else 'bin/python3.12')
+    if not py.is_file(): raise RuntimeError('bundled interpreter not found: '+str(py))
+    archive=tmp/'source.zip'; source_archive(archive)
+    with zipfile.ZipFile(archive) as z:z.extractall(app)
+    # Requirements are installed inside the bundled interpreter rather than
+    # a non-relocatable venv or a frozen executable which breaks -m workers.
+    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache','torch>=2.3',*(['--index-url',torch_index] if torch_index else []))
+    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache', '-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5')
+    run(py,'-m','compileall','-q',app/'patchlib')
+    # Verify imports and native training dependencies on the target OS.
+    run(py,'-c','import torch, webview, aiortc, transformers, datasets; import patchlib.cli; print(torch.__version__, torch.cuda.is_available())',cwd=app)
+    run(py,app/'kcia.py','update','status',cwd=app)
+    run(py,'-m','pytest','-q','tests/test_v15115_update.py','tests/test_v15115_platform.py',cwd=app)
+    # Remove bytecode: the staged signed updater never trusts unsigned pyc.
+    for pattern in ('__pycache__','.pytest_cache'):
+        for p in list(app.rglob(pattern)): shutil.rmtree(p)
+    if win:
+        run('powershell','-NoProfile','-NonInteractive','-File',ROOT/'packaging'/'build_launcher.ps1',bundle)
+    else:
+        macos=bundle/'Contents'/'MacOS'; macos.mkdir()
+        launcher=macos/'KCIA'; run('clang','-O2','-Wall','-Wextra','-o',launcher,ROOT/'packaging'/'mac_launcher.c')
+        shutil.copyfile(app/'web/assets/kcia-icon.icns',resources/'KCIA.icns')
+        (bundle/'Contents'/'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'KCIA','CFBundleIdentifier':'com.arusyukuhai.kcia','CFBundleName':'KCIA','CFBundleDisplayName':'KCIA','CFBundlePackageType':'APPL','CFBundleShortVersionString':update.VERSION,'CFBundleVersion':update.VERSION,'CFBundleIconFile':'KCIA.icns','LSMinimumSystemVersion':'13.0','NSHighResolutionCapable':True}))
+
+
+def finish(tmp, out, signed=False):
+    win=sys.platform=='win32'
+    if not win and sys.platform!='darwin': raise SystemExit('Native build OS required')
+    bundle=tmp/('KCIA' if win else 'KCIA.app')
+    if not bundle.is_dir(): raise ValueError('Prepare the bundle first')
     out.mkdir(parents=True,exist_ok=True)
+    if win:
+        sign_options=[]
+        if signed:
+            from sign_windows import sign, verify, inno_sign_tool
+            sign(bundle/'KCIA.exe'); verify(bundle/'KCIA.exe')
+            (tmp/'signed-uninstallers').mkdir(exist_ok=True)
+            sign_options=['/DSignedRelease=1',inno_sign_tool()]
+        run('iscc.exe','/Qp',f'/DSourceDir={bundle}',f'/DOutputDir={out}',f'/DVersion={update.VERSION}',*sign_options,ROOT/'packaging'/'windows.iss')
+        if signed: verify(out/f'KCIA-{update.VERSION}-windows-x64-setup.exe')
+    else:
+        from sign_macos import sign_app, sign_and_notarize_dmg
+        if signed: sign_app(bundle)
+        else: run('codesign','--force','--deep','--sign','-',bundle)
+        stage=tmp/'dmg';stage.mkdir();shutil.move(bundle,stage/'KCIA.app');(stage/'Applications').symlink_to('/Applications')
+        dmg=out/f'KCIA-{update.VERSION}-macos-arm64.dmg'
+        run('hdiutil','create','-volname','KCIA','-srcfolder',stage,'-ov','-format','UDZO',dmg)
+        if signed: sign_and_notarize_dmg(dmg)
+
+
+def build(out,torch_index,signed=False):
     with tempfile.TemporaryDirectory(prefix='kcia-build-') as tmp:
-        tmp=Path(tmp); env=os.environ.copy(); env['UV_PYTHON_INSTALL_DIR']=str(tmp/'managed')
-        run('uv','python','install','3.12',env=env)
-        managed=Path(subprocess.check_output(['uv','python','find','--managed-python','3.12'],env=env,text=True).strip())
-        base=Path(subprocess.check_output([str(managed),'-c','import sys; print(sys.base_prefix)'],text=True).strip())
-        bundle=tmp/('KCIA' if win else 'KCIA.app'); resources=bundle if win else bundle/'Contents'/'Resources'
-        resources.mkdir(parents=True); runtime=resources/'runtime'; app=resources/'app'; app.mkdir()
-        shutil.copytree(base,runtime,symlinks=True)
-        py=runtime/('python.exe' if win else 'bin/python3.12')
-        if not py.is_file(): raise RuntimeError('bundled interpreter not found: '+str(py))
-        archive=tmp/'source.zip'; source_archive(archive)
-        with zipfile.ZipFile(archive) as z:z.extractall(app)
-        # Requirements are installed inside the bundled interpreter rather than
-        # a non-relocatable venv or a frozen executable which breaks -m workers.
-        run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache','torch>=2.3',*(['--index-url',torch_index] if torch_index else []))
-        run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache', '-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5')
-        run(py,'-m','compileall','-q',app/'patchlib')
-        # Verify imports and native training dependencies on the target OS.
-        run(py,'-c','import torch, webview, aiortc, transformers, datasets; import patchlib.cli; print(torch.__version__, torch.cuda.is_available())',cwd=app)
-        run(py,app/'kcia.py','update','status',cwd=app)
-        run(py,'-m','pytest','-q','tests/test_v15115_update.py','tests/test_v15115_platform.py',cwd=app)
-        # Remove bytecode: the staged signed updater never trusts unsigned pyc.
-        for p in app.rglob('__pycache__'): shutil.rmtree(p)
-        if win:
-            # Convert the existing artwork without changing its design.
-            run(sys.executable, '-c', 'from PIL import Image; import sys; Image.open(sys.argv[1]).save(sys.argv[2], format="ICO", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])', app/'web/assets/kcia-icon.png', bundle/'KCIA.ico')
-            run('powershell','-NoProfile','-NonInteractive','-File',ROOT/'packaging'/'build_launcher.ps1',bundle)
-            run('iscc.exe','/Qp',f'/DSourceDir={bundle}',f'/DOutputDir={out}',f'/DVersion={update.VERSION}',ROOT/'packaging'/'windows.iss')
-        else:
-            macos=bundle/'Contents'/'MacOS'; macos.mkdir()
-            launcher=macos/'KCIA'; shutil.copyfile(ROOT/'packaging'/'mac_launcher.sh',launcher);launcher.chmod(0o755)
-            shutil.copyfile(app/'web/assets/kcia-icon.icns',resources/'KCIA.icns')
-            (bundle/'Contents'/'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'KCIA','CFBundleIdentifier':'com.arusyukuhai.kcia','CFBundleName':'KCIA','CFBundleDisplayName':'KCIA','CFBundlePackageType':'APPL','CFBundleShortVersionString':update.VERSION,'CFBundleVersion':update.VERSION,'CFBundleIconFile':'KCIA.icns','LSMinimumSystemVersion':'13.0','NSHighResolutionCapable':True}))
-            # Ad hoc only. Developer ID/notarization is a separate release step.
-            run('codesign','--force','--deep','--sign','-',bundle)
-            stage=tmp/'dmg';stage.mkdir();shutil.move(bundle,stage/'KCIA.app');(stage/'Applications').symlink_to('/Applications')
-            run('hdiutil','create','-volname','KCIA','-srcfolder',stage,'-ov','-format','UDZO',out/f'KCIA-{update.VERSION}-macos-arm64.dmg')
+        stage=Path(tmp)/'stage';prepare(stage,torch_index);finish(stage,out,signed)
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--out',type=Path,default=ROOT/'dist');p.add_argument('--source-only',action='store_true');p.add_argument('--torch-index',default='');a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
+    p=argparse.ArgumentParser();p.add_argument('--out',type=Path,default=ROOT/'dist');p.add_argument('--source-only',action='store_true');p.add_argument('--torch-index',default='');p.add_argument('--prepare',type=Path);p.add_argument('--finish',type=Path);p.add_argument('--signed',action='store_true');a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
+    if sum(bool(x) for x in (a.source_only,a.prepare,a.finish))>1:p.error('Choose one build phase')
     if a.source_only:source_archive(a.out/f'KCIA-{update.VERSION}-source.zip')
-    else:build(a.out,a.torch_index)
+    elif a.prepare:prepare(a.prepare.resolve(),a.torch_index)
+    elif a.finish:finish(a.finish.resolve(),a.out,a.signed)
+    else:build(a.out,a.torch_index,a.signed)
