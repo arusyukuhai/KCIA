@@ -1,5 +1,5 @@
 <p align="center"><img src="web/assets/kcia.svg" alt="KCIA" width="260"></p>
-<h1 align="center">団結するってことは、革新の王道なんだ。</h1>
+<h1 align="center">団結は革新の王道だ。</h1>
 <p align="center">P2P分散学習プラットフォーム。自分のPCからモデルの学習に参加できます。</p>
 <p align="center"><a href="https://kcia.tech">公式サイト</a> · <a href="https://github.com/arusyukuhai/KCIA/releases">ダウンロード</a> · <a href="docs/INDEX.md">ドキュメント</a> · <a href="README_EN.md">English</a></p>
 <p align="center"><img src="docs/images/kcia-training.webp" width="920" alt="KCIAの学習画面。損失の推移、学習設定、ローカル学習の統計を表示"><br><sub>旧バージョンの実際の学習画面</sub></p>
