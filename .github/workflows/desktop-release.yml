@@ -89,6 +89,9 @@ jobs:
         run: |
           cd dist
           sha256sum -- *-windows-x64-setup.exe *-windows-x64-setup-*.bin > windows-assets.sha256
+      - name: Check release asset sizes
+        shell: bash
+        run: python -c 'from pathlib import Path; files=list(Path("dist").glob("*")); assert files and all(p.is_file() and 0<p.stat().st_size<2*1024**3 for p in files), "invalid release asset"'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -122,7 +125,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           test -s "dist/KCIA-${version}-windows-x64-setup.exe"
           test -s "dist/KCIA-${version}-macos-arm64.dmg"
-          (cd dist && sha256sum -c windows-assets.sha256 && rm windows-assets.sha256)
+          (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
           compgen -G "dist/KCIA-${version}-windows-x64-setup-*.bin" >/dev/null
           python packaging/build_desktop.py --source-only --out dist
           python packaging/sign_github_release.py --out dist --tag "$GITHUB_REF_NAME"
@@ -161,7 +164,7 @@ jobs:
           version="${exe[0]#dist/KCIA-}"
           version="${version%-windows-x64-setup.exe}"
           [[ "${dmg[0]}" == "dist/KCIA-${version}-macos-arm64.dmg" ]]
-          (cd dist && sha256sum -c windows-assets.sha256 && rm windows-assets.sha256)
+          (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
           (cd dist && sha256sum -- *.exe *.dmg *.bin > SHA256SUMS.txt)
           tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \

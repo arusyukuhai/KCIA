@@ -3,10 +3,12 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 static class Launcher {
-    [STAThread] static void Main() {
+    [STAThread] static void Main(string[] args) {
         try {
             string root = AppDomain.CurrentDomain.BaseDirectory;
             var start = new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"), "\""+Path.Combine(root,"app","kcia.py")+"\"");
+            if (args.Length == 1 && args[0] == "--gui-safe") start.Arguments += " --gui-safe";
+            else if (args.Length != 0) throw new ArgumentException("Supported launcher argument: --gui-safe");
             start.UseShellExecute=false; start.CreateNoWindow=true;
             start.WorkingDirectory=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             start.EnvironmentVariables.Remove("PYTHONHOME");start.EnvironmentVariables.Remove("PYTHONPATH");

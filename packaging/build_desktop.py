@@ -49,16 +49,31 @@ def prepare(tmp, torch_index):
     with zipfile.ZipFile(archive) as z:z.extractall(app)
     # Requirements are installed inside the bundled interpreter rather than
     # a non-relocatable venv or a frozen executable which breaks -m workers.
-    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache',('torch>=2.7' if cuda128 else 'torch>=2.3'),*(['--index-url',torch_index] if torch_index else []))
-    constraint=tmp/'torch-constraint.txt'
-    version=subprocess.check_output([str(py),'-c','import torch; print(torch.__version__)'],text=True).strip()
-    constraint.write_text('torch=='+version+'\n',encoding='utf-8')
-    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache','--constraint',constraint,*(['--extra-index-url',torch_index] if torch_index else []), '-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5')
+    install=['uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache']
+    requirements=['-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5']
+    if cuda128:
+        # The PyTorch CUDA index also contains outdated non-torch packages.
+        # Use an explicit Windows CPython 3.12 CUDA wheel and resolve all other
+        # packages from PyPI, in one transaction. Avoid unsafe global index merging.
+        wheel='https://download.pytorch.org/whl/cu128/torch-2.11.0%2Bcu128-cp312-cp312-win_amd64.whl'
+        run(*install,'--index-url','https://pypi.org/simple','torch @ '+wheel,*requirements)
+    elif torch_index:
+        # Optional custom index is an explicit local builder choice. Permit
+        # fallback for packages absent at a compatible version on that index.
+        run(*install,'torch>=2.3','--extra-index-url',torch_index,'--index-strategy','unsafe-first-match')
+        version=subprocess.check_output([str(py),'-c','import torch; print(torch.__version__)'],text=True).strip()
+        constraint=tmp/'torch-constraint.txt'
+        constraint.write_text('torch=='+version+'\n',encoding='utf-8')
+        run(*install,'--constraint',constraint,'--extra-index-url',torch_index,'--index-strategy','unsafe-first-match',*requirements)
+    else:
+        run(*install,*requirements)
+    run('uv','pip','check','--python',py)
     if cuda128:
         run(py,'-c',"""
 import torch
 from patchlib.mps_policy_v92 import safe_auto_device
 assert torch.backends.cuda.is_built() and torch.version.cuda == '12.8'
+assert torch.__version__ == '2.11.0+cu128', torch.__version__
 assert safe_auto_device(cuda=False,mps=False) == 'cpu'
 assert safe_auto_device(cuda=True,mps=False) == 'cuda'
 for device in ['cpu'] + (['cuda'] if torch.cuda.is_available() else []):
@@ -91,6 +106,9 @@ def finish(tmp, out, signed=False):
     if not bundle.is_dir(): raise ValueError('Prepare the bundle first')
     out.mkdir(parents=True,exist_ok=True)
     if win:
+        setup=out/f'KCIA-{update.VERSION}-windows-x64-setup.exe'
+        if setup.exists() or any(out.glob(setup.stem+'-*.bin')):
+            raise RuntimeError('Use a fresh output directory: existing Windows installer assets could be mixed with this build')
         sign_options=[]
         if signed:
             from sign_windows import sign, verify, inno_sign_tool
@@ -114,6 +132,8 @@ def finish(tmp, out, signed=False):
         dmg=out/f'KCIA-{update.VERSION}-macos-arm64.dmg'
         run('hdiutil','create','-volname','KCIA','-srcfolder',stage,'-ov','-format','UDZO',dmg)
         if signed: sign_and_notarize_dmg(dmg)
+        if not 0<dmg.stat().st_size<2*1024**3:
+            raise RuntimeError('Invalid GitHub release DMG size: '+str(dmg))
 
 
 def build(out,torch_index,signed=False):
