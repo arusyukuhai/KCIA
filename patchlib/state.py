@@ -73,9 +73,14 @@ def _tensor_chunks(tensor: torch.Tensor, chunk_bytes: int = CHUNK_BYTES):
         raise PatchError('sparse/meta/non-strided tensors are not supported')
     if str(tensor.dtype) not in DTYPES:
         raise PatchError(f'unsupported dtype {tensor.dtype}')
+    if not tensor.is_contiguous():
+        # reshape(-1) would clone the whole non-contiguous tensor. The
+        # sharded exporter already provides bounded logical-order gathers.
+        from .shard_runtime import effective_chunks
+        yield from effective_chunks(tensor, chunk_bytes=chunk_bytes)
+        return
     with torch.no_grad():
-        # For a contiguous tensor reshape is a view; this also supports bf16.
-        flat = tensor.detach().reshape(-1)
+        flat = tensor.detach().view(-1)
         count = max(1, chunk_bytes // tensor.element_size())
         for pos in range(0, flat.numel(), count):
             raw = flat[pos:pos+count].to(device='cpu').contiguous().view(torch.uint8).numpy().tobytes()
@@ -227,6 +232,11 @@ def semantic_state_sha256(path: str | Path, *, verify: bool = False) -> str:
     importing untrusted data must verify before trusting the identity.
     """
     meta = verify_state(path) if verify else inspect_state(path)
+    return semantic_state_manifest_sha256(meta)
+
+
+def semantic_state_manifest_sha256(meta: dict) -> str:
+    """Compute semantic identity from an already validated state manifest."""
     tensors = [{'name':t['name'],'dtype':t['dtype'],'shape':t['shape'],
                 'sha256':t['sha256']} for t in meta['tensors']]
     return hashlib.sha256(_canonical_json({'model_id':meta['model_id'],
@@ -254,6 +264,8 @@ def apply_state(model: torch.nn.Module, path: str | Path, *, model_id: str,
             raise PatchError('snapshot dtype/shape/device mismatch: '+spec['name'])
     _verify_members(Path(path), meta['tensors'])
     # Load in bounded chunks. This avoids allocating a second entire model.
+    from .layer_offload import invalidate_model_weight_caches
+    invalidate_model_weight_caches(model)
     with zipfile.ZipFile(path) as z, torch.no_grad():
         for spec in meta['tensors']:
             t = own[spec['name']]
@@ -301,6 +313,8 @@ def apply_effective_state(model: torch.nn.Module, adapter: 'UniversalAdapter', p
             dest=mapped[spec['name']]
             if tuple(dest.shape)!=tuple(spec['shape']) or str(dest.dtype)!=spec['dtype']:
                 raise PatchError('snapshot dtype/shape mismatch: '+spec['name'])
+        from .layer_offload import invalidate_model_weight_caches
+        invalidate_model_weight_caches(model)
         with zipfile.ZipFile(path) as z,torch.no_grad():
             for spec in meta['tensors']:
                 dest=mapped[spec['name']]

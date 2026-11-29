@@ -177,6 +177,7 @@ def test_need_repair_coalesces_three_source_events(monkeypatch):
     n.requested_events=OrderedDict((x,None) for x in requested)
     wires={(p,1):b'FPEL1\0'+(p.encode()+b'0'*2000) for p in sources}
     n.lookup_requested_event=lambda origin,seq:wires[(origin,seq)]
+    n.lookup_requested_event_size=lambda origin,seq:len(wires[(origin,seq)])
     sent=[]
     async def fake_transmit(channel, data, **kwargs):
         sent.append(data)
@@ -221,6 +222,7 @@ def test_failed_aggregate_repair_requeues_all_and_does_not_count_sent(monkeypatc
     ids=[(f'p{i:032x}',1) for i in range(3)]
     n.requested_events=OrderedDict((x,None) for x in ids)
     n.lookup_requested_event=lambda origin,seq:b'FPEL1\0'+(origin.encode()+b'0'*2000)
+    n.lookup_requested_event_size=lambda origin,seq:6+len(origin.encode())+2000
     async def fail_transmit(*args,**kwargs):
         raise ConnectionError('simulated disconnected datachannel')
     monkeypatch.setattr(net,'transmit',fail_transmit)

@@ -25,6 +25,10 @@ class DiskAdamW(torch.optim.Optimizer):
             raise ValueError('invalid AdamW settings')
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=True)
         self.entries=[]
+        # Avoid reopening + mmap'ing two moment files for *every* parameter
+        # on *every* optimizer step. File mappings stay writable; they must be
+        # discarded before a crash-safe restore replaces their inodes.
+        self._moment_maps={}
         for name,p in named:
             if p.layout!=torch.strided or p.dtype not in (torch.float32,torch.float16,torch.bfloat16) or p.device.type=='meta':
                 raise ValueError('unsupported optimizer parameter')
@@ -34,7 +38,11 @@ class DiskAdamW(torch.optim.Optimizer):
         self.iteration=0
         manifest_path=self.directory/'optimizer.json'
         desc=[{'name':name,'shape':list(p.shape),'dtype':str(p.dtype),'hash':key} for name,p,key in self.entries]
+        self._dirty_path=self.directory/'optimizer.dirty'
+        self._dirty=False
         if resume:
+            if os.path.lexists(self._dirty_path):
+                raise ValueError('unflushed disk optimizer; recover a verified checkpoint instead')
             manifest=json.loads(manifest_path.read_text())
             if manifest.get('params')!=desc:
                 raise ValueError('optimizer state layout mismatch')
@@ -89,7 +97,49 @@ class DiskAdamW(torch.optim.Optimizer):
             f.write(data);f.flush();os.fsync(f.fileno())
         os.replace(staging,self.directory/'optimizer.json')
 
+    def clear_moment_maps(self):
+        """Release cached mmap references before replacing optimizer files."""
+        self._moment_maps.clear()
+
+    def _mapped_moments(self, parameter, key):
+        maps=self._moment_maps.get(key)
+        if maps is None:
+            maps=tuple(torch.from_file(
+                str(self.directory / f'{key}.{suffix}.f32'), shared=True,
+                size=parameter.numel(), dtype=torch.float32).view(parameter.shape)
+                for suffix in ('m', 'v'))
+            self._moment_maps[key]=maps
+        return maps
+
+    def _sync_directory(self):
+        fd=os.open(self.directory,os.O_RDONLY | getattr(os,'O_DIRECTORY',0))
+        try:os.fsync(fd)
+        finally:os.close(fd)
+
+    def _mark_dirty(self):
+        # LiveDiskAdamW scratch is never resumed. Its verified immutable
+        # snapshots supply the recovery boundary instead.
+        if self._dirty or getattr(self,'live_disk_optimizer_v59',False):return
+        with self._dirty_path.open('xb') as stream:
+            stream.write(b'unflushed\n');stream.flush();os.fsync(stream.fileno())
+        self._sync_directory()
+        self._dirty=True
+
     def flush(self):
+        from .mutation_guard import require_optimizer_healthy, mark_optimizer_failed
+        require_optimizer_healthy(self)
+        try:
+            self._flush()
+            if self._dirty:
+                self._sync_directory()  # persist manifest rename before clearing marker
+                self._dirty_path.unlink()
+                self._sync_directory()
+                self._dirty=False
+        except BaseException:
+            mark_optimizer_failed(self)
+            raise
+
+    def _flush(self):
         """Flush current mapped moment files and write current step counter."""
         for _,_,key in self.entries:
             for suffix in ('m','v'):
@@ -98,6 +148,16 @@ class DiskAdamW(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
+        from .mutation_guard import require_optimizer_healthy, mark_optimizer_failed
+        require_optimizer_healthy(self)
+        try:
+            self._mark_dirty()
+            return self._step_impl(closure)
+        except BaseException:
+            mark_optimizer_failed(self)
+            raise
+
+    def _step_impl(self, closure=None):
         loss=None
         if closure is not None:
             with torch.enable_grad():loss=closure()
@@ -111,8 +171,7 @@ class DiskAdamW(torch.optim.Optimizer):
             state=self.state[p]
             state['step']=state.get('step',0)+1
             step=state['step']
-            m_cpu=torch.from_file(str(self.directory/f'{key}.m.f32'),shared=True,size=p.numel(),dtype=torch.float32).view(p.shape)
-            v_cpu=torch.from_file(str(self.directory/f'{key}.v.f32'),shared=True,size=p.numel(),dtype=torch.float32).view(p.shape)
+            m_cpu, v_cpu=self._mapped_moments(p,key)
             m=m_cpu.to(device=p.device);v=v_cpu.to(device=p.device)
             g=grad.detach().float()
             m.mul_(b1).add_(g,alpha=1-b1)
@@ -121,8 +180,13 @@ class DiskAdamW(torch.optim.Optimizer):
             param.mul_(1-lr*wd)
             denom=v.sqrt().div_(math.sqrt(1-b2**step)).add_(eps)
             param.addcdiv_(m,denom,value=-lr/(1-b1**step))
-            p.copy_(param)
-            m_cpu.copy_(m.to('cpu'));v_cpu.copy_(v.to('cpu'))
+            # float32 parameters and CPU mmap moments already alias their
+            # destination. Avoid self-copies and temporary CPU staging tensors.
+            if p.dtype != torch.float32:
+                p.copy_(param)
+            if p.device.type != 'cpu':
+                m_cpu.copy_(m)
+                v_cpu.copy_(v)
         return loss
 
 

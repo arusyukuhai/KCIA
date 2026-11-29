@@ -14,20 +14,28 @@ import secrets
 import shlex
 import signal
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 import torch
 
+from .error_diagnostics import detached_error
 from .core import PEER_ID, PatchError, _canonical_json
 from .elastic import EventJournal
-from .aggregate_wire import adaptive_publish_steps, pack_aggregate
+from .aggregate_wire import adaptive_publish_steps, pack_aggregate, MAX_RAW_BYTES
 from .snapshot_boundary import (SnapshotBoundaryAssembler, boundary_pages,
                                 validate_cutoffs)
 from .identity import signer_from_pem, verifier_from_pem
 from .livefed import parse_links, parse_peer_keys
-from .p2p import FrameReceiver, PatchNode, WINDOW, transmit, bulk_rate
+from .p2p import FrameReceiver, PatchNode, WINDOW, transmit, bulk_rate, patch_window
+from .adaptive_gossip import GossipBudget, queue_budget, allow_speculative_push, queued_payload_bytes
+from .transport_recovery_v15019 import RetryPath
+from .receive_budget import ReceiveBudget, BudgetedReceiveQueue
+from .send_budget import SendBudget, BudgetedSendQueue, payload
+from .mps_runtime_v91 import await_worker_boundary
+from .model_lock_order import auxiliary_model_fence, await_live_eval_worker
+from .startup_guard import guard_startup, startup_scope
 
 log = logging.getLogger('kcia.elastic')
 from .elastic_control_v110 import (
@@ -45,11 +53,39 @@ from .elastic_control_v110 import (
 
 
 
+
+class SharedWire:
+    """One immutable signed event and one digest across multiple fanout peers.
+
+    The queue contains a reference to the SAME bytes, never an extra 158-MB
+    copy, and the digest runs only if a transport actually starts sending.
+    """
+    __slots__ = ('data', '_digest_task')
+
+    def __init__(self, data: bytes):
+        if not isinstance(data, bytes):
+            raise TypeError('signed event must be immutable bytes')
+        self.data = data
+        self._digest_task = None
+
+    async def digest(self) -> str:
+        if self._digest_task is None:
+            self._digest_task = asyncio.create_task(
+                asyncio.to_thread(_shared_wire_digest, self.data),
+                name='kcia-shared-wire-digest')
+        return await await_worker_boundary(self._digest_task)
+
+
+def _shared_wire_digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 class ElasticNode(PatchNode):
     def __init__(self, *args, origin: str, remote: str, genesis: str, unsafe=False,
                  public_key: str | None = None, on_authenticated=None, snapshot_store=None,
-                 enable_generation=False, generation_root=None,
-                 snapshot_recv=None, snapshot_limit=32*1024**3, snapshot_offer_store=None, **kwargs):
+                 enable_generation=False, generation_root=None, enable_delta_first=False,
+                 snapshot_recv=None, snapshot_limit=32*1024**3, snapshot_offer_store=None,
+                 genesis_bootstrap=None, gossip_budget=None, receive_budget=None, send_budget=None, **kwargs):
         super().__init__(*args,**kwargs)
         self.origin,self.remote,self.genesis,self.unsafe=origin,remote,genesis,unsafe
         self.expert_bridge=None
@@ -58,7 +94,22 @@ class ElasticNode(PatchNode):
         self.hello_sent=False
         self.hello_received=False
         # Small bounded batch buffer; never accumulate unbounded large updates.
-        self.outgoing = asyncio.Queue(maxsize=3)
+        self.send_budget = send_budget if send_budget is not None else SendBudget(self.max_bytes)
+        self.outgoing = BudgetedSendQueue(self.send_budget, maxsize=3, max_bytes=self.max_bytes)
+        self.gossip_budget = gossip_budget if gossip_budget is not None else GossipBudget(max_links=1)
+        self.receive_budget = receive_budget if receive_budget is not None else ReceiveBudget(self.max_bytes)
+        self.incoming = BudgetedReceiveQueue(self.receive_budget, maxsize=8)
+        self._receiving_retired = False
+        self._old_send_tasks = set()
+        self.gossip_queue_bytes = queue_budget()
+        self.gossip_window = patch_window()
+        self.gossip_pacer = None
+        self.gossip_deferred_pushes = 0
+        # The older 8-slot queue used only a COUNT limit. With 512-MiB+
+        # events this could hold multiple complete signed wires in addition
+        # to an in-flight FrameReceiver and the trainer's verification copy.
+        # Signed frontier/need repairs a dropped delivery from durable SQLite.
+        self.incoming_soft_bytes = min(128 * 1024**2, max(16 * 1024**2, self.max_bytes))
         self.aggregate_sent_batches = 0
         self.aggregate_sent_events = 0
         self.aggregate_bytes_avoided = 0
@@ -75,7 +126,29 @@ class ElasticNode(PatchNode):
         self.generation_root = generation_root
         self.remote_genesis = None
         self.bridge_only = False
+        # Separate, owner-attested *data-only* recovery path. A mismatched
+        # root never becomes eligible for signed updates or snapshot replay.
+        boot=genesis_bootstrap or {}
+        self.bootstrap_manifest=boot.get('manifest_sha')
+        self.bootstrap_room=boot.get('room')
+        self.bootstrap_source=boot.get('attestation')
+        self.bootstrap_source_file=boot.get('source_file')
+        self.bootstrap_destination=boot.get('destination')
+        self.bootstrap_manifest_data=boot.get('manifest_data')
+        self.bootstrap_genesis_input=boot.get('genesis_input')
+        self.bootstrap_max_bytes=boot.get('max_bytes',0)
+        self.bootstrap_only=False
+        self.bootstrap_remote_attestation=None
+        self.bootstrap_downloaded=None
+        self.bootstrap_pending=False
+        self.bootstrap_sent=False
+        self.bootstrap_requested=False
+        self.bootstrap_channel=None
+        self.bootstrap_receiver=None
+        self.bootstrap_send_task=None
         self.remote_supports_generation = False
+        self.remote_supports_delta_first = False
+        self.enable_delta_first = bool(enable_delta_first and enable_generation)
         self.remote_supports_critic = False
         self.remote_supports_rollout = False
         self.last_rollout_frontier = 0.0
@@ -86,6 +159,7 @@ class ElasticNode(PatchNode):
         self.remote_counter = -1
         self.ready = False
         self.verified_at = 0.0
+        self.last_authenticated_at = 0.0  # retained after DataChannel close for path diagnostics
         self.pending: set[tuple[str,int]] = set()
         self.need_cursor = 0  # prevent an undeliverable low-ID prefix starving the rest
         self.backpressure_drops = 0  # only retryable traffic is discarded
@@ -112,6 +186,7 @@ class ElasticNode(PatchNode):
         self.requested_events = OrderedDict()
         self.lookup_requested_event = None
         self.lookup_requested_event_async = None
+        self.lookup_requested_event_size = None
         self.request_backlog_overflow = 0
         self.request_responses_sent = 0
         self.connected_since = 0.0
@@ -121,12 +196,19 @@ class ElasticNode(PatchNode):
         self.remote_can_serve_snapshot = False
         self.remote_supports_frontier = False
         self.remote_supports_aggregate = False
+        self.remote_supports_wire_compress = False
         self.snapshot_link = None
         self.snapshot_tip = None
         # At most one signed full-state offer is in flight per RTC link.
         # A critical manifest boundary must never be discarded merely because
         # the slow model-training reader filled the normal control queue.
         self.snapshot_tip_latch = None
+        # Orphaned complete downloads may ask the same-genesis source to
+        # resend its ORIGINAL signed cut, without transferring bytes again.
+        self.snapshot_offered_boundary = None
+        self.snapshot_tip_request_at = 0.0
+        self.snapshot_tip_request_first_at = 0.0
+        self.snapshot_boundary_request_latch = None
         self.snapshot_boundary_assembler = SnapshotBoundaryAssembler()
         self.remote_supports_snapshot_pages = False
         # Signed snapshot progress is only relevant to the current request.
@@ -148,32 +230,146 @@ class ElasticNode(PatchNode):
         if snapshot_store is not None:
             from .snapshot_live import LiveSnapshotLink
             self.snapshot_link=LiveSnapshotLink(Path(snapshot_store),Path(snapshot_recv),
-                snapshot_limit,lambda: self.verifier if self.verified_at else None,
-                outgoing_store=snapshot_offer_store)
+                snapshot_limit,lambda: (self.verifier if self.verified_at and not self.bootstrap_only else None),
+                outgoing_store=snapshot_offer_store, egress_budget=self.gossip_budget,
+                egress_peer=self.remote)
 
     def _attach_extra_channel(self,ch):
-        if self.snapshot_link is None:
+        if self._receiving_retired or self.stopped.is_set() or self.snapshot_link is None:
             ch.close()
         else:
             self.snapshot_link.attach(ch)
 
+    def _bootstrap_hello(self):
+        if not self.bootstrap_manifest:
+            return {}
+        return {'genesis_bootstrap_v1':True,'room_manifest_sha256':self.bootstrap_manifest,
+                **({'owner_genesis_attestation':self.bootstrap_source}
+                   if self.bootstrap_source else {})}
+
+    def _attach_genesis_channel(self,ch):
+        """Bounded, peer-signed .fstate transfer isolated from training data."""
+        from .p2p import DiskFrameReceiver
+        if self._receiving_retired or self.stopped.is_set() or not self.bootstrap_manifest:
+            ch.close();return
+        if self.bootstrap_channel is ch:
+            return
+        previous=self.bootstrap_channel
+        self.bootstrap_channel=None
+        self._cancel_genesis_send()
+        if self.bootstrap_receiver is not None:
+            self.bootstrap_receiver.close()
+        if previous is not None and previous.readyState != 'closed':
+            previous.close()
+        self.bootstrap_sent=False
+        self.bootstrap_channel=ch
+        receiver=(DiskFrameReceiver(self.bootstrap_destination,self.bootstrap_max_bytes,
+                  lambda header:self._verify_bootstrap_frame(header))
+                  if self.bootstrap_destination is not None else None)
+        self.bootstrap_receiver=receiver
+        opened_once=False
+        @ch.on('open')
+        def opened():
+            nonlocal opened_once
+            if self.bootstrap_channel is not ch or opened_once:return
+            opened_once=True
+            self._maybe_send_genesis()
+        @ch.on('close')
+        def closed():
+            if self.bootstrap_channel is not ch:return
+            if receiver is not None:receiver.close()
+            self.bootstrap_channel=None
+            self._cancel_genesis_send()
+            self.bootstrap_sent=False
+        @ch.on('message')
+        def message_received(data):
+            if self._receiving_retired or self.bootstrap_channel is not ch or ch.readyState!='open':return
+            if not (self.bootstrap_only and self.bootstrap_remote_attestation
+                    and self.verified_at and receiver is not None):
+                self.last_error=HandshakeError('unauthorized Genesis bytes before owner proof')
+                self.protocol_failure.set();ch.close();return
+            try:
+                path=receiver.feed(data)
+                if path is not None:
+                    self.bootstrap_downloaded=path
+                    print('GENESIS AUTO-SYNC: received signed archive; verifying owner root and tensor hashes',flush=True)
+            except (PatchError,OSError,ValueError,KeyError,TypeError) as exc:
+                self.last_error=HandshakeError('Genesis transfer rejected: '+str(exc))
+                self.protocol_failure.set();ch.close()
+        if ch.readyState=='open':opened()
+
+    def _verify_bootstrap_frame(self,header):
+        if not self.verified_at or self.verifier is None:
+            raise HandshakeError('Genesis archive before signed peer authentication')
+        self.verifier(header)
+        proof=self.bootstrap_remote_attestation
+        payload=proof['payload'] if isinstance(proof,dict) else None
+        if not isinstance(payload,dict) or header['size']!=payload['file_bytes'] or header['sha256']!=payload['file_sha256']:
+            raise HandshakeError('Genesis frame size/hash does not match owner proof')
+
+    def _maybe_send_genesis(self):
+        channel=self.bootstrap_channel
+        if (self._receiving_retired or not self.bootstrap_pending or self.bootstrap_sent or not self.bootstrap_only
+                or not self.hello_received or self.verified_at==0
+                or channel is None or channel.readyState!='open'
+                or self.bootstrap_source is None or self.bootstrap_source_file is None):
+            return
+        from .p2p import transmit_file
+        self.bootstrap_sent=True
+        async def transmit_owner_genesis():
+            try:
+                await transmit_file(channel,Path(self.bootstrap_source_file),
+                                    max_bytes=self.bootstrap_max_bytes,signer=self.signer,
+                                    pacer=self.gossip_budget.link(bulk_rate(
+                                        'KCIA_SNAPSHOT_RATE_MIB',default='auto',
+                                        initial_mib=64.0,default_max_mib=256.0),traffic='genesis',peer=self.remote))
+                print('GENESIS AUTO-SYNC: owner-attested source archive sent',flush=True)
+            except asyncio.CancelledError:
+                raise
+            except (OSError,RuntimeError,ValueError,PatchError,ConnectionError,TimeoutError) as exc:
+                if self.bootstrap_channel is channel and not self._receiving_retired:
+                    self.last_error=ConnectionError(str(exc))
+                    log.warning('GENESIS AUTO-SYNC: transfer interrupted; retry on reconnect: %s',exc)
+                    self.protocol_failure.set()
+        self.bootstrap_send_task=asyncio.create_task(transmit_owner_genesis())
+
     def control(self, kind, **data) -> bool:
         ch=self._channel
-        if ch is None or ch.readyState!='open' or ch.bufferedAmount > WINDOW:
+        # Small liveness frames can enter a bounded reserve above the patch
+        # window. They do not jump the ordered SCTP queue; keep other controls
+        # on the legacy threshold so large control pages cannot fill it.
+        limit = self.gossip_window + 64*1024 if kind in ('hello','hello-ack','heartbeat','frontier','need') and self.hello_sent and self.hello_received else WINDOW
+        if self._receiving_retired or ch is None or ch.readyState!='open' or ch.bufferedAmount > limit:
             return False
         # SCTP delivery is ordered, but a failed first send must never be
         # followed by a heartbeat or inventory before the signed hello.
+        # Importantly, sending OUR HELLO does not tell us whether the remote
+        # peer belongs to our live epoch, a certified generation bridge, or an
+        # owner-attested, read-only Genesis bootstrap session.  Sending a
+        # generation/snapshot/inventory control before receiving and verifying
+        # THEIR HELLO can queue a cross-Genesis frame *behind* our HELLO.
+        # The receiver then correctly rejects the forbidden frame and closes
+        # the only channel that could transfer the attested Genesis.  Defer
+        # all non-heartbeat controls until the remote HELLO has been validated.
+        if kind not in ('hello','heartbeat') and not self.hello_received:
+            return False
+        if self.bootstrap_only and kind not in ('hello','heartbeat','genesis-request'):
+            return False  # Read-only bootstrap path; never send a model delta.
         if self.bridge_only and kind not in ('hello','heartbeat','generation-auto-roster',
                 'generation-head','generation-need','generation-wire',
                 'generation-have','generation-snapshot-request',
                 'generation-compact-have','generation-compact-snapshot-request',
+                'generation-compact-delta-request',
                 'generation-compact-head','generation-compact-need',
                 'generation-carry-offer','generation-carry-need','generation-carry-chunk'):
             return False  # A signed v1 update must never cross epochs.
+        if kind=='generation-compact-delta-request' and not self.remote_supports_delta_first:
+            return False
         if kind != 'hello' and not self.hello_sent:
-            if not self.control('hello',serves_snapshot=self.can_serve_snapshot, frontier_v1=True, aggregate_v1=True, snapshot_tip_pages_v1=True, generation_v1=self.enable_generation, critic_v78=True, trajectory_v82=True,
+            if not self.control('hello',serves_snapshot=self.can_serve_snapshot, frontier_v1=True, aggregate_v1=True, wire_compress_v1=True, snapshot_tip_pages_v1=True, generation_v1=self.enable_generation, delta_first_v15048=self.enable_delta_first, critic_v78=True, trajectory_v82=True,
                     **({'generation_root':self.generation_root} if self.generation_root else {}),
-                    **({'pub':self.public_key} if self.public_key else {})):
+                    **({'pub':self.public_key} if self.public_key else {}),
+                    **self._bootstrap_hello()):
                 return False
         self.counter+=1
         try:
@@ -182,7 +378,7 @@ class ElasticNode(PatchNode):
             if kind == 'hello':
                 self.hello_sent=True
         except (ConnectionError, OSError, RuntimeError) as exc:
-            self.last_error=exc
+            self.last_error=detached_error(exc)
             # A transient SCTP backpressure error is not proof that ICE died.
             # Keep the link eligible for heartbeat-driven hello retry as long
             # as the DataChannel itself remains open.
@@ -291,163 +487,331 @@ class ElasticNode(PatchNode):
                 break  # sender will retry via periodic inventory/need
             self.requested_events[key] = None
 
-    async def _pump(self):
-        """Service durable anti-entropy demands before speculative fanout.
-
-        Bound per-peer memory to IDs, fetch signed blobs from the durable
-        journal only as needed, and send one normal gossip message after each
-        eight requested messages so live fanout never starves completely.
-        """
-        priority_streak=0
-        deferred=deque()
-        pacer=bulk_rate('KCIA_PATCH_RATE_MIB',default=1.0)
-        def snapshot_busy():
-            return bool(self.snapshot_link and self.snapshot_link.bulk_transfer_active)
+    def try_enqueue(self, item):
+        """All producers treat shared-budget rejection as retryable fanout."""
         try:
-            while True:
-                # A mixed-generation link transports ONLY signed certificate
-                # controls. Keep v1 events in the durable journal for same-epoch
-                # peers; never send them to a differently keyed optimizer.
-                if not self.hello_received or self.bridge_only or snapshot_busy():
+            self.outgoing.put_nowait(item)
+            return True
+        except asyncio.QueueFull:
+            self.backpressure_drops += 1
+            return False
+
+    def _restore_demands(self, ids):
+        # Requests arriving during an awaited read/send may have filled the
+        # backlog. Prioritize the interrupted prefix without exceeding its cap.
+        for ident in reversed(ids):
+            if ident not in self.requested_events and len(self.requested_events)>=REQUEST_BACKLOG_LIMIT:
+                self.requested_events.popitem(last=True)
+                self.request_backlog_overflow += 1
+            self.requested_events[ident]=None
+            self.requested_events.move_to_end(ident,last=False)
+
+    async def _pump(self):
+        """One owned batch at a time; reserve before journal reads or packing."""
+        priority_streak=0
+        pacer=self.gossip_budget.link(bulk_rate('KCIA_PATCH_RATE_MIB',default='auto',
+                        initial_mib=16.0,default_max_mib=64.0),peer=self.remote)
+        self.gossip_pacer=pacer
+        send_window=self.gossip_window
+        log.info('PATCH BULK peer=%s initial_mib_s=%.1f max_mib_s=%.1f window_kib=%d burst_kib=%d',
+                 self.remote,pacer.bytes_per_second/1048576,
+                 getattr(pacer,'max_bytes_per_second',pacer.bytes_per_second)/1048576,
+                 send_window//1024,256)
+        last_tx_log=time.monotonic()
+        # Capture this generation; a cancelled old pump must never send on
+        # the replacement DataChannel while its worker is draining.
+        channel=self._channel
+
+        async def send(data, shared, *, count, repair, aggregate_stats=None):
+            nonlocal last_tx_log
+            self.sent.clear()
+            conservative=pacer.conservative_rate
+            timeout=max(600.0,60.0+len(data)/conservative*2)
+            started=time.monotonic()
+            digest=await shared.digest() if shared is not None else None
+            transfer=asyncio.create_task(transmit(
+                channel,data,max_bytes=self.max_bytes,signer=self.signer,
+                pacer=pacer,known_digest=digest,
+                compress=self.remote_supports_wire_compress and
+                    os.environ.get('KCIA_WIRE_COMPRESSION','1')=='1',window=send_window))
+            try:
+                done,_=await asyncio.wait({transfer},timeout=timeout)
+                if not done:
+                    raise TimeoutError('signed gossip transfer deadline exceeded')
+                sent_bytes=transfer.result()
+            finally:
+                if not transfer.done():
+                    transfer.cancel()
+                    # Repeated caller cancellation must not free the logical
+                    # reservation while compression still holds the bytes.
+                    await await_worker_boundary(asyncio.gather(transfer,return_exceptions=True))
+                elif not transfer.cancelled():
+                    transfer.exception()
+            if sent_bytes is None:
+                sent_bytes=len(data)
+            now=time.monotonic()
+            if now-last_tx_log>=5.0:
+                log.info('PATCH TX peer=%s logical_mib=%.2f physical_mib=%.2f '
+                         'saving_pct=%.1f paced_mib_s=%.2f observed_mib_s=%.2f',
+                         self.remote,len(data)/1048576,sent_bytes/1048576,
+                         100*(1-sent_bytes/max(1,len(data))),pacer.bytes_per_second/1048576,
+                         sent_bytes/max(.001,now-started)/1048576)
+                last_tx_log=now
+            if aggregate_stats is not None:
+                self.aggregate_sent_batches+=1
+                self.aggregate_sent_events+=count
+                self.aggregate_bytes_avoided+=aggregate_stats
+            if repair:
+                self.request_responses_sent+=count
+                self.repair_sent_events+=count
+                self.repair_sent_wire_bytes+=sent_bytes
+            else:
+                self.push_sent_events+=count
+                self.push_sent_wire_bytes+=sent_bytes
+            self.sent.set()
+
+        async def one_batch():
+            nonlocal priority_streak
+            budget=self.send_budget
+            owned=[]  # queue reservations survive dequeue, including packing
+            demanded=[]  # removed IDs, restored on any interrupted phase
+            repair_bytes=0
+            scratch=0
+            wires=[]
+            repair=False
+
+            async def read_next():
+                nonlocal repair_bytes
+                if not self.requested_events:
+                    return False
+                ident=next(iter(self.requested_events))
+                # The production journal exposes exact indexed size without
+                # fetching the BLOB. Older/test callbacks reserve worst case.
+                size=(self.lookup_requested_event_size(*ident)
+                      if self.lookup_requested_event_size is not None else self.max_bytes)
+                if size is None or not 0 < size <= self.max_bytes:
+                    self.requested_events.pop(ident,None)
+                    return False
+                if not budget.reserve_repair(size):
+                    return False
+                repair_bytes+=size
+                self.requested_events.pop(ident,None)
+                demanded.append(ident)
+                if self.lookup_requested_event_async is not None:
+                    # Cancelling a thread-backed read does not stop its RAM
+                    # allocation; retain the reservation through its boundary.
+                    wire=await await_worker_boundary(asyncio.ensure_future(
+                        self.lookup_requested_event_async(*ident)))
+                else:
+                    wire=self.lookup_requested_event(*ident)
+                if wire is None:
+                    demanded.pop()
+                    budget.release_repair(size)
+                    repair_bytes-=size
+                    return False
+                if (not isinstance(wire,bytes) or not 0 < len(wire) <= size or
+                        (self.lookup_requested_event_size is not None and len(wire)!=size)):
+                    raise PatchError('journal NEED response exceeds indexed reservation')
+                if len(wire)<size:
+                    budget.release_repair(size-len(wire))
+                    repair_bytes-=size-len(wire)
+                wires.append(wire)
+                return True
+
+            def eligible(data):
+                return data.startswith(b'FPEL1\0') and len(data)+4 < MAX_RAW_BYTES
+
+            try:
+                if (self.requested_events and self.lookup_requested_event is not None
+                        and (priority_streak<8 or self.outgoing.empty())):
+                    repair=await read_next()
+                    if repair:
+                        priority_streak+=1
+                        if self.remote_supports_aggregate and eligible(wires[0]):
+                            for _ in range(2):
+                                # Avoid fetching an extra oversize payload when
+                                # its indexed length is already known.
+                                if not self.requested_events:break
+                                if self.lookup_requested_event_size is not None:
+                                    size=self.lookup_requested_event_size(*next(iter(self.requested_events)))
+                                    if size is None or sum(len(w)+4 for w in wires)+size+4>min(MAX_RAW_BYTES,self.max_bytes*8):break
+                                if not await read_next():break
+                                if (not eligible(wires[-1]) or sum(len(w)+4 for w in wires)>min(MAX_RAW_BYTES,self.max_bytes*8)):
+                                    self._restore_demands([demanded.pop()])
+                                    extra=wires.pop()
+                                    budget.release_repair(len(extra));repair_bytes-=len(extra)
+                                    del extra
+                                    break
+                if not repair:
+                    if self.outgoing.empty():
+                        return False
+                    priority_streak=0
+                    owned.append(self.outgoing.take())
+                    wires.append(payload(owned[0]))
+                    if self.remote_supports_aggregate and eligible(wires[0]):
+                        while len(wires)<3 and not self.outgoing.empty():
+                            nxt=payload(self.outgoing.peek())
+                            if (not eligible(nxt) or sum(len(w)+4 for w in wires)+len(nxt)+4>min(MAX_RAW_BYTES,self.max_bytes*8)):
+                                break  # leave the next wire in its original queue position
+                            owned.append(self.outgoing.take());wires.append(nxt)
+                        # Do not hold an uncharged peek reference during send.
+                        nxt=None
+                packed=None
+                if len(wires)>1:
+                    total=sum(map(len,wires))
+                    # Budget the compressed bytearray and final bytes; fixed
+                    # headroom covers headers and small codec scratch.
+                    estimate=2*min(self.max_bytes,total+4*len(wires))+1048576
+                    if budget.reserve_workspace(estimate):
+                        scratch=estimate
+                        try:
+                            packed=await await_worker_boundary(asyncio.create_task(asyncio.to_thread(
+                                pack_aggregate,wires,max_bytes=self.max_bytes)))
+                        except (ValueError,PatchError):
+                            packed=None
+                    if packed is not None and len(packed)<total:
+                        await send(packed,None,count=len(wires),repair=repair,
+                                   aggregate_stats=total-len(packed))
+                        demanded.clear()
+                        return True
+                # If compression gives no benefit, send the owned originals in
+                # order. They remain accounted even while another send awaits.
+                packed=None
+                if scratch:
+                    budget.release_workspace(scratch);scratch=0
+                if repair:
+                    # Retain the legacy demand fairness boundary: send one,
+                    # requeue the remaining IDs, not a backlog of raw bytes.
+                    self._restore_demands(demanded[1:]);del demanded[1:]
+                    while len(wires)>1:
+                        extra=wires.pop();budget.release_repair(len(extra));repair_bytes-=len(extra)
+                        del extra
+                    await send(wires[0],None,count=1,repair=True)
+                    demanded.clear()
+                else:
+                    for item,wire in zip(owned,wires):
+                        await send(wire,item if isinstance(item,SharedWire) else None,count=1,repair=False)
+                return True
+            finally:
+                if demanded and self._channel is channel and not self._receiving_retired:
+                    self._restore_demands(demanded)
+                if scratch:budget.release_workspace(scratch)
+                if repair_bytes:budget.release_repair(repair_bytes)
+                for item in owned:self.outgoing.finish(item)
+                # one_batch's frame dies before the next idle await.
+
+        try:
+            while self._channel is channel and not self._receiving_retired:
+                if not self.hello_received or self.bridge_only or self.bootstrap_only:
                     await asyncio.sleep(.05)
                     continue
-                data=None
-                demand_selected=False
-                demanded=[]
-                aggregate_stats=None  # count only successfully transmitted bundles
-                if (self.requested_events and self.lookup_requested_event is not None
-                        and (priority_streak < 8 or
-                             (self.outgoing.empty() and not deferred))):
-                    ident,_=self.requested_events.popitem(last=False)
-                    if self.lookup_requested_event_async is not None:
-                        data=await self.lookup_requested_event_async(*ident)
-                    else:
-                        data=self.lookup_requested_event(*ident)
-                    if data is None:
-                        continue  # upstream has not received it: requester retries
-                    demanded=[ident]
-                    priority_streak += 1
-                    demand_selected=True
-                    # Cross-origin NEED repair also benefits from aggregation.
-                    # Preserve independently signed constituent events, and
-                    # restore every unsent ID on fallback/cancellation.
-                    if (self.remote_supports_aggregate and
-                            data.startswith(b'FPEL1\0') and self.requested_events):
-                        collected=[data]
-                        for _ in range(2):
-                            if not self.requested_events:
-                                break
-                            next_ident,_=self.requested_events.popitem(last=False)
-                            if self.lookup_requested_event_async is not None:
-                                nxt=await self.lookup_requested_event_async(*next_ident)
-                            else:
-                                nxt=self.lookup_requested_event(*next_ident)
-                            if nxt is None:
-                                continue
-                            if not nxt.startswith(b'FPEL1\0'):
-                                self.requested_events[next_ident]=None
-                                self.requested_events.move_to_end(next_ident,last=False)
-                                break
-                            collected.append(nxt)
-                            demanded.append(next_ident)
-                        if len(collected)>1:
-                            try:
-                                combined=await asyncio.to_thread(
-                                    pack_aggregate,collected,max_bytes=self.max_bytes)
-                            except (ValueError,PatchError):
-                                combined=None
-                            if combined is not None and len(combined)<sum(map(len,collected)):
-                                data=combined
-                                aggregate_stats=(len(collected),sum(map(len,collected))-len(combined))
-                            else:
-                                for excess in reversed(demanded[1:]):
-                                    self.requested_events[excess]=None
-                                    self.requested_events.move_to_end(excess,last=False)
-                                demanded=demanded[:1]
-                else:
-                    try:
-                        data=(deferred.popleft() if deferred else
-                              await asyncio.wait_for(self.outgoing.get(),timeout=.10))
-                        priority_streak=0
-                    except asyncio.TimeoutError:
-                        continue
-                # Coalesce original independently signed events across ANY
-                # origins. Relay adds no authority: receivers authenticate
-                # every constituent and only apply previously unseen IDs.
-                event_count=1
-                if (not demand_selected and self.remote_supports_aggregate
-                        and data.startswith(b'FPEL1\0')):
-                    collected=[data]
-                    while len(collected)<3 and not self.outgoing.empty():
-                        nxt=self.outgoing.get_nowait()
-                        if not nxt.startswith(b'FPEL1\0'):
-                            deferred.append(nxt)
-                            break
-                        collected.append(nxt)
-                    if len(collected)>1:
-                        try:
-                            aggregate=await asyncio.to_thread(
-                                pack_aggregate,collected,max_bytes=self.max_bytes)
-                        except (ValueError,PatchError):
-                            aggregate=None
-                        if aggregate is not None and len(aggregate)<sum(map(len,collected)):
-                            data=aggregate
-                            event_count=len(collected)
-                            aggregate_stats=(event_count,sum(map(len,collected))-len(data))
-                        else:
-                            deferred.extendleft(reversed(collected[1:]))
-                self.sent.clear()
-                # A permanently wedged SCTP send buffer must not keep this
-                # authenticated-looking link unable to respond indefinitely.
-                # Snapshot traffic has priority even if a 158 MiB patch was
-                # already being sent when the full-model offer began. The
-                # transfer's stall watchdog still catches genuine SCTP stalls.
-                timeout=max(600.0, 60.0 + len(data)/pacer.bytes_per_second*2)
-                try:
-                    await asyncio.wait_for(
-                        transmit(self._channel,data,max_bytes=self.max_bytes,
-                                 signer=self.signer,pacer=pacer,pause_when=snapshot_busy),
-                        timeout=timeout)
-                except BaseException:
-                    # The response has been removed from the NEED backlog,
-                    # but SCTP might not have delivered even its first frame.
-                    # Restore its ID so a recovered channel on the same node
-                    # can retry; a replacement node is repaired by frontiers.
-                    if demand_selected:
-                        for excess in reversed(demanded):
-                            self.requested_events[excess]=None
-                            self.requested_events.move_to_end(excess,last=False)
-                    raise
-                if aggregate_stats is not None:
-                    self.aggregate_sent_batches+=1
-                    self.aggregate_sent_events+=aggregate_stats[0]
-                    self.aggregate_bytes_avoided+=aggregate_stats[1]
-                if demand_selected:
-                    self.request_responses_sent += len(demanded)
-                    self.repair_sent_wire_bytes += len(data)
-                    self.repair_sent_events += len(demanded)
-                else:
-                    self.push_sent_wire_bytes += len(data)
-                    self.push_sent_events += event_count
-                self.sent.set()
+                if not await one_batch():
+                    await asyncio.sleep(.05)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # An uncaught pump exception used to leave a seemingly connected
-            # channel unable to send another update indefinitely.
-            self.last_error=exc
+            # Keep a lightweight diagnosis, never a traceback retaining an
+            # entire batch (including decompressed/aggregate bytes).
+            if self._channel is channel and not self._receiving_retired:
+                self.last_error=ConnectionError(f'{type(exc).__name__}: {exc}')
             log.warning('signed gossip transmit failed peer=%s error=%s: %s',
                         self.remote,type(exc).__name__,exc)
-            self.protocol_failure.set()
-            self.link_closed.set()
+            if self._channel is channel and not self._receiving_retired:
+                self.protocol_failure.set()
+                self.link_closed.set()
+
+    def _admit_completed_event(self, event: bytes) -> bool:
+        """Limit queued full-event RAM, not merely the number of queue slots.
+
+        A single large authenticated event is allowed even above the soft
+        ceiling; repeated concurrent large payloads must use signed NEED
+        recovery from the durable journal instead of piling up in memory.
+        """
+        queued_bytes=sum(len(w.data if isinstance(w, SharedWire) else w)
+                         for w in self.incoming._queue if isinstance(w, (bytes, SharedWire)))
+        if (self.incoming.full() or
+            (queued_bytes and queued_bytes+len(event)>self.incoming_soft_bytes)):
+            self.backpressure_drops += 1
+            return False
+        try:
+            self.incoming.put_nowait(event)
+        except asyncio.QueueFull:
+            self.backpressure_drops += 1
+            return False
+        return True
+
+    def _track_cancelled(self, task):
+        if task is None:
+            return
+        self._old_send_tasks.add(task)
+        def finished(done):
+            self._old_send_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        if not task.done():
+            task.cancel()
+
+    def _cancel_send(self):
+        task,self._send_task=self._send_task,None
+        self._track_cancelled(task)
+
+    def _cancel_genesis_send(self):
+        task,self.bootstrap_send_task=self.bootstrap_send_task,None
+        self._track_cancelled(task)
+
+    async def run(self):
+        try:
+            await super().run()
+        finally:
+            try:
+                self.retire_receive(preserve_completed=True)
+            finally:
+                tasks=list(self._old_send_tasks)
+                if self.snapshot_link is not None:
+                    tasks.append(self.snapshot_link.wait_retired())
+                if tasks:
+                    await await_worker_boundary(asyncio.gather(*tasks,return_exceptions=True))
+
+    def retire_receive(self, *, preserve_completed=False):
+        # Invalidate callbacks first, even if closing a spool file fails.
+        from contextlib import ExitStack
+        self._receiving_retired = True
+        receiver,self.bootstrap_receiver=self.bootstrap_receiver,None
+        channel,self.bootstrap_channel=self.bootstrap_channel,None
+        self.requested_events.clear()
+        with ExitStack() as cleanup:
+            if not preserve_completed:
+                cleanup.callback(self.incoming.discard)
+            if self._framer is not None:
+                cleanup.callback(self._framer.close)
+            if self.snapshot_link is not None:
+                cleanup.callback(self.snapshot_link.retire)
+            if channel is not None and channel.readyState!='closed':
+                cleanup.callback(channel.close)
+            if receiver is not None:
+                cleanup.callback(receiver.close)
+            cleanup.callback(self._cancel_genesis_send)
+            cleanup.callback(self._cancel_send)
+            cleanup.callback(self.outgoing.discard,retire=True)
 
     def _attach_channel(self, ch):
+        if self._receiving_retired or self.stopped.is_set():
+            ch.close()
+            return
+        if self._channel is ch:
+            return
+        previous=self._channel
         if self._channel is not ch:
             self.connected.clear()
-            if self._send_task is not None:
-                self._send_task.cancel()
-                self._send_task=None
+            self._cancel_send()
+            # Close the previous incomplete wire even if aiortc omits its
+            # close callback after a replacement channel is attached.
+            if self._framer is not None:
+                self._framer.close()
         self._channel=ch
+        if previous is not None and previous.readyState!='closed':
+            previous.close()
         self.ready=False
         self.inventory_done=False
         self.link_closed.clear()
@@ -458,6 +822,8 @@ class ElasticNode(PatchNode):
         self.hello_received=False
         self.verified_at=0.0
         self.snapshot_tip_latch=None
+        self.snapshot_boundary_request_latch=None
+        self.snapshot_offered_boundary=None
         self.snapshot_boundary_assembler.clear()
         self.remote_supports_snapshot_pages=False
         self.snapshot_status_latch=None
@@ -474,33 +840,55 @@ class ElasticNode(PatchNode):
         self.remote_can_serve_snapshot=False
         self.remote_supports_frontier=False
         self.remote_supports_aggregate=False
+        self.remote_supports_wire_compress=False
+        if self.snapshot_link is not None:
+            self.snapshot_link.compress_outgoing=False
         self.remote_supports_generation=False
+        self.remote_supports_critic=False
+        self.remote_supports_rollout=False
+        self.remote_supports_delta_first=False
         self.remote_genesis=None
         self.bridge_only=False
+        self.bootstrap_only=False
+        self.bootstrap_remote_attestation=None
+        self.bootstrap_pending=False
+        self.bootstrap_sent=False
+        self.bootstrap_requested=False
+        self.bootstrap_downloaded=None
         while not self.generation_controls.empty():
             self.generation_controls.get_nowait()
         # A new transport generation must be allowed to re-request missing
         # events immediately; the previous channel's NEEDs may be lost.
         self.need_in_flight.clear()
+        self.requested_events.clear()
+        self.remote_frontiers.clear()
+        self.frontier_cursors.clear()
+        self.inventory_cursor=0
+        self.next_inventory_at=0.0
+        self.next_frontier_at=0.0
+        self.next_frontier_scan_at=0.0
         self.remote_counter=-1
-        framer=FrameReceiver(self.max_bytes,self.verifier)
+        framer=FrameReceiver(self.max_bytes,self.verifier,receive_budget=self.receive_budget)
+        self._framer=framer
 
         @ch.on('open')
         def on_open():
             nonlocal opened_once
-            if self._channel is not ch or opened_once:
+            if self._channel is not ch or self._receiving_retired or opened_once or ch.readyState!='open':
                 return
             opened_once=True
             self.connected.set()
             self.set_phase('datachannel-open')
             self.connected_since=time.monotonic()
             self._send_task=asyncio.create_task(self._pump())
-            if not self.control('hello',serves_snapshot=self.can_serve_snapshot, frontier_v1=True, aggregate_v1=True, snapshot_tip_pages_v1=True, generation_v1=self.enable_generation, **({'generation_root':self.generation_root} if self.generation_root else {}), **({'pub':self.public_key} if self.public_key else {})):
+            if not self.control('hello',serves_snapshot=self.can_serve_snapshot, frontier_v1=True, aggregate_v1=True, wire_compress_v1=True, snapshot_tip_pages_v1=True, generation_v1=self.enable_generation, delta_first_v15048=self.enable_delta_first, critic_v78=True, trajectory_v82=True, **({'generation_root':self.generation_root} if self.generation_root else {}), **({'pub':self.public_key} if self.public_key else {}),
+                    **self._bootstrap_hello()):
                 log.warning('signed hello initial send deferred peer=%s',self.remote)
 
         @ch.on('close')
         def on_close():
-            if self._channel is not ch: return
+            framer.close()  # release the incomplete multi-MiB event buffer
+            if self._channel is not ch or self._receiving_retired: return
             self.connected.clear()
             self.link_closed.set()
             if self.last_error is None:
@@ -510,11 +898,12 @@ class ElasticNode(PatchNode):
             self.hello_sent=False
             self.hello_received=False
             self.verified_at=0.0
-            if self._send_task: self._send_task.cancel()
+            self._cancel_send()
+            self.outgoing.discard()
 
         @ch.on('message')
         def on_message(message):
-            if self._channel is not ch: return
+            if self._channel is not ch or self._receiving_retired or self.stopped.is_set() or ch.readyState != 'open': return
             try:
                 if isinstance(message,str) and message.startswith('FP-EXPERT1:'):
                     if self.verifier is None or not self.connected.is_set():
@@ -545,20 +934,61 @@ class ElasticNode(PatchNode):
                         raise HandshakeError('HELLO PEER ID MISMATCH (room peer identity differs from signed frame)')
                     if not self.hello_received:
                         if decoded.get('genesis') != self.genesis:
-                            if (decoded.get('type')!='hello' or not self.enable_generation
-                                    or self.generation_root is None
-                                    or decoded.get('generation_v1') is not True
-                                    or decoded.get('generation_root') != self.generation_root):
+                            # Certified epoch bridging takes precedence over
+                            # original-Genesis import. After a successful owner
+                            # import, the peer already has the canonical root
+                            # but may still be behind the founder's live epoch.
+                            # Treating that case as another bootstrap causes an
+                            # endless re-import/restart loop. Epoch update
+                            # messages remain subject to their certificate
+                            # checks; the owner Genesis file is not a license
+                            # to accept cross-epoch training events.
+                            if (decoded.get('type')=='hello' and self.enable_generation
+                                    and self.generation_root is not None
+                                    and decoded.get('generation_v1') is True
+                                    and decoded.get('generation_root') == self.generation_root):
+                                self.bridge_only=True
+                            elif (decoded.get('type')=='hello' and self.bootstrap_manifest is not None
+                                    and decoded.get('genesis_bootstrap_v1') is True
+                                    and decoded.get('room_manifest_sha256')==self.bootstrap_manifest):
+                                proof=decoded.get('owner_genesis_attestation')
+                                if self.bootstrap_destination is not None and proof is not None:
+                                    from .genesis_autosync_v1509 import validate_attestation
+                                    try:
+                                        validate_attestation(proof,
+                                            manifest=self.bootstrap_manifest_data,
+                                            room=self.bootstrap_room,
+                                            genesis_input=self.bootstrap_genesis_input,
+                                            max_bytes=self.bootstrap_max_bytes,
+                                            announced_genesis=decoded.get('genesis'),
+                                            announced_generation_root=decoded.get('generation_root'),
+                                            announced_generation_v1=decoded.get('generation_v1') is True)
+                                    except PatchError as exc:
+                                        raise HandshakeError('GENESIS MISMATCH: '+str(exc)) from exc
+                                    self.bootstrap_remote_attestation=proof
+                                elif self.bootstrap_source is None:
+                                    raise HandshakeError('GENESIS MISMATCH: peer lacks owner-attested bootstrap')
+                                self.bootstrap_only=True
+                                log.info('GENESIS AUTO-SYNC: signed HELLO accepted in read-only bootstrap mode peer=%s',self.remote)
+                            else:
                                 raise HandshakeError('GENESIS MISMATCH: different model or unverified generation root')
-                            self.bridge_only=True
                         self.remote_genesis=decoded.get('genesis')
                     elif decoded.get('genesis') != self.remote_genesis:
                         raise HandshakeError('peer changed genesis inside an authenticated connection')
+                    if self.bootstrap_only and decoded.get('type') not in ('hello','heartbeat','genesis-request'):
+                        # Never accept patch, inventory, epoch or snapshot data
+                        # from a peer with a different active training genesis.
+                        # Keep fail-closed semantics for truly noncompliant
+                        # peers. Expose only the bounded frame kind in logs.
+                        kind=str(decoded.get('type',''))[:64]
+                        raise HandshakeError(
+                            f'cross-genesis training control forbidden during bootstrap: {kind}')
                     if self.bridge_only and decoded.get('type') not in (
                             'hello','heartbeat','generation-auto-roster','generation-head','generation-need',
                             'generation-wire','generation-have','generation-snapshot-request',
                             'generation-compact-head','generation-compact-need',
                             'generation-compact-have','generation-compact-snapshot-request',
+                'generation-compact-delta-request',
                             'generation-carry-offer','generation-carry-need',
                             'generation-carry-chunk'):
                         raise PatchError('cross-generation v1 traffic forbidden')
@@ -580,12 +1010,19 @@ class ElasticNode(PatchNode):
                         self.remote_supports_rollout = decoded.get('trajectory_v82') is True
                         self.remote_supports_frontier = decoded.get('frontier_v1') is True
                         self.remote_supports_aggregate = decoded.get('aggregate_v1') is True
+                        self.remote_supports_wire_compress = decoded.get('wire_compress_v1') is True
+                        if self.snapshot_link is not None:
+                            self.snapshot_link.compress_outgoing = (self.remote_supports_wire_compress
+                                and os.environ.get('KCIA_WIRE_COMPRESSION','1')=='1')
                         self.remote_supports_snapshot_pages = decoded.get('snapshot_tip_pages_v1') is True
                         self.remote_supports_generation = self.enable_generation and decoded.get('generation_v1') is True
+                        self.remote_supports_delta_first = bool(self.enable_delta_first and self.remote_supports_generation and decoded.get('delta_first_v15048') is True)
                         if self.bridge_only and (not self.remote_supports_generation
                                 or decoded.get('generation_root')!=self.generation_root):
                             raise HandshakeError('unauthenticated generation bridge')
-                        log.info('SIGNED HELLO OK peer=%s',self.remote)
+                        self.last_authenticated_at = time.monotonic()
+                        log.info('SIGNED HELLO OK peer=%s%s',self.remote,
+                                 ' bootstrap-only' if self.bootstrap_only else '')
                     if new_verifier is not None:
                         self.verifier=new_verifier
                         framer.verifier=new_verifier
@@ -597,6 +1034,17 @@ class ElasticNode(PatchNode):
                         self.remote_can_serve_snapshot = decoded.get('serves_snapshot') is True
                     if self.phase != 'authenticated':
                         self.set_phase('authenticated')
+                    if decoded.get('type')=='hello' and self.bootstrap_only and self.bootstrap_remote_attestation:
+                        # Request only AFTER authenticating remote key and owner
+                        # signature; retries are allowed on reconnect.
+                        if self.control('genesis-request'):
+                            self.bootstrap_requested=True
+                    if decoded.get('type')=='genesis-request' and self.bootstrap_only:
+                        if self.bootstrap_source is None:
+                            raise HandshakeError('Genesis request sent to a peer without owner authority')
+                        self.bootstrap_pending=True
+                        self._maybe_send_genesis()
+                        return
                     # NEED does not depend on model/GPU operations. Servicing
                     # it via the bounded trainer control queue used to silently
                     # drop legitimate retransmission requests under pressure.
@@ -614,12 +1062,18 @@ class ElasticNode(PatchNode):
                             self.remote_frontiers[origin]=max(
                                 seq,self.remote_frontiers.get(origin,0))
                         return
-                    if decoded.get('type') in ('generation-head','generation-need','generation-wire','generation-have','generation-snapshot-request','generation-compact-head','generation-compact-need',
+                    if decoded.get('type') in ('generation-head','generation-need','generation-wire',
+                           'generation-have','generation-snapshot-request',
+                           'generation-compact-head','generation-compact-need',
+                           'generation-compact-have','generation-compact-snapshot-request',
+                'generation-compact-delta-request',
                            'generation-carry-offer','generation-carry-need',
                            'generation-carry-chunk'):
                         if not self.remote_supports_generation:
                             raise PatchError('generation frame without mutual negotiated capability')
                         fields={k:v for k,v in decoded.items() if k not in ('type','peer','genesis','counter','v')}
+                        if decoded['type']=='generation-compact-delta-request' and not self.remote_supports_delta_first:
+                            raise PatchError('unnegotiated delta-first frame')
                         if decoded['type'].startswith('generation-carry-'):
                             from .epoch_carry_gossip_v53 import validate_carry_control
                             validate_carry_control(decoded['type'],fields)
@@ -637,6 +1091,17 @@ class ElasticNode(PatchNode):
                         assembled=self.snapshot_boundary_assembler.accept(decoded)
                         if assembled is not None:
                             self.snapshot_tip_latch=assembled
+                        return
+                    if decoded.get('type')=='snapshot-boundary-request':
+                        # The request is signed/authenticated by the same HELLO
+                        # pin as normal controls, but may never cause a fresh
+                        # arbitrary boundary to be invented.
+                        digest=decoded.get('manifest_sha256')
+                        if (not isinstance(digest,str) or
+                            re.fullmatch('[a-f0-9]{64}',digest) is None or
+                            self.bridge_only or self.bootstrap_only):
+                            raise PatchError('invalid snapshot boundary retry request')
+                        self.snapshot_boundary_request_latch=decoded
                         return
                     if decoded.get('type')=='snapshot-tip' and self.controls.full():
                         # Snapshot boundaries are non-droppable: when the
@@ -660,6 +1125,20 @@ class ElasticNode(PatchNode):
                     # snapshot export is scheduled later in the training loop.
                     if decoded.get('type')=='snapshot-request':
                         self.accept_snapshot_request(decoded.get('request_id',''))
+                    # Reject unsupported signed types at the link boundary.
+                    # Otherwise an unknown control enters the ordinary FIFO
+                    # and `read_peer_events()` raises an uncaught PatchError,
+                    # terminating the *entire* trainer, not just this peer.
+                    # Keep this list aligned with the handled elastic FIFO
+                    # kinds below. Do not silently ignore unknown traffic.
+                    if decoded.get('type') not in (
+                            'hello','hello-ack','heartbeat','inventory','need',
+                            'epoch-v2-wire','snapshot-request','snapshot-status',
+                            'snapshot-tip','generation-auto-roster',
+                            'critic-frontier','critic-need',
+                            'trajectory-frontier','trajectory-need'):
+                        raise PatchError('unsupported elastic control type: '
+                                         + str(decoded.get('type'))[:64])
                     # The signature has already been checked and verified_at
                     # refreshed. During a long GPU step, the application-level
                     # queue can fill with redundant keepalives. Dropping a
@@ -685,17 +1164,12 @@ class ElasticNode(PatchNode):
                         raise PatchError('cross-generation signed data frame forbidden')
                     event=framer.feed(message)
                     if event is not None:
-                        if self.incoming.full():
-                            # Complete, signed journal events are replayable via
-                            # anti-entropy. Never kill the good connection for
-                            # a transiently saturated application queue.
-                            self.backpressure_drops+=1
-                        else:
-                            self.incoming.put_nowait(event)
+                        self._admit_completed_event(event)
             except (PatchError,ValueError,asyncio.QueueFull,TypeError,RuntimeError,OSError,KeyError) as e:
                 if not self.hello_received and not isinstance(e,HandshakeError):
                     e=HandshakeError('SIGNED HELLO FAILED: '+str(e))
-                self.last_error=e
+                framer.close()  # never retain rejected half-deliveries
+                self.last_error=detached_error(e)
                 log.warning('SIGNED HELLO / peer frame rejected peer=%s phase=%s reason=%s',self.remote,self.phase,e)
                 self.protocol_failure.set()  # wake signaling receive loop now, not in 120s
                 ch.close()
@@ -747,6 +1221,7 @@ class PeerSlot:
     blocked_reason: str = ''
     heartbeat_warned: bool = False
     retiring: asyncio.Task | None = None
+    retry_path: RetryPath = field(default_factory=RetryPath)
 
 
 async def send_snapshot_boundary(node, manifest_sha, inventory_sha, count, cutoffs, *, timeout=60.0):
@@ -801,7 +1276,7 @@ async def service_snapshot_requests(slots, *, source_allowed: bool, send_snapsho
                 if await send_snapshot(slot):
                     node.snapshot_pending=False
             except Exception as exc:
-                node.last_error=exc
+                node.last_error=detached_error(exc)
                 node.protocol_failure.set()
                 print(f'SNAPSHOT SEND FAILED peer={slot.peer}: '
                       f'{type(exc).__name__}: {exc}',flush=True)
@@ -832,7 +1307,7 @@ def read_roster(path: Path, myself: str) -> dict[str, tuple[str,Path|None]]:
     return result
 
 
-async def run_step_offloop(run_step, model, adapter, optimizer, batch_iter, args, *, supplied_batch=None):
+async def run_step_offloop(run_step, model, adapter, optimizer, batch_iter, args, *, supplied_batch=None, prefetch=None, on_batch=None):
     """Run both dataset fetch and optimization off the WebRTC event loop.
 
     Remote Parquet streaming legitimately issues repeated HTTP 302/206 requests.
@@ -852,39 +1327,94 @@ async def run_step_offloop(run_step, model, adapter, optimizer, batch_iter, args
     async def worker():
         # Remote HF dataset I/O is independent of Metal. Never hold the single
         # GPU worker hostage while a streaming HTTP request blocks.
-        batch=await asyncio.to_thread(fetch_batch)
+        batch=(await prefetch.get() if prefetch is not None and supplied_batch is None
+               else await await_worker_boundary(asyncio.create_task(asyncio.to_thread(fetch_batch))))
         fetched=time.monotonic()
         if fetched-started >= 5:
             print(f'DATA BATCH READY fetch_s={fetched-started:.1f}',flush=True)
         stage.update(name='model-step',since=fetched)
+        # Every text path uses the effective runtime cap. The v150.31 MPS
+        # recovery may lower it after this batch was prefetched.
+        from .mps_memory_v15031 import cap_text_batch
+        limit=getattr(args,'max_length',None)
+        if isinstance(batch,dict) and limit is not None:
+            batch=cap_text_batch(batch, int(limit),
+                                 str(getattr(args,'hf_task','causal-lm')))
+        ids=batch.get('input_ids') if isinstance(batch,dict) else None
+        if args is not None and isinstance(ids,torch.Tensor) and ids.ndim==2:
+            args._kcia_last_batch_tokens=int(ids.shape[-1])
+            mask=batch.get('attention_mask')
+            args._kcia_last_valid_tokens=(int(mask.sum().item())
+                if isinstance(mask,torch.Tensor) and mask.shape==ids.shape
+                else None)
+            if not getattr(args,'_kcia_context_first_observed',False):
+                args._kcia_context_first_observed=True
+                print(f'KCIA CONTEXT FIRST BATCH effective_max_tokens={limit} '
+                      f'batch_tokens={args._kcia_last_batch_tokens} '
+                      f'valid_tokens={args._kcia_last_valid_tokens}',flush=True)
+        if on_batch is not None:
+            on_batch(batch)
+        # Overlap fetching one next batch with this GPU/CPU optimizer step.
+        # The fallback remains strictly sequential in distributed Critic mode.
+        if prefetch is not None and supplied_batch is None:
+            prefetch.start()
         return await model_task(run_step,model,adapter,optimizer,batch,args,
                                 device=execution_device(args),model=model)
 
     # One in-flight iterator operation, even while the application reports
     # slow network requests. wait() does not cancel the underlying task.
-    from .mps_runtime_v91 import model_task, execution_device
-    task=asyncio.create_task(worker(),name='kcia-data-and-model-step')
+    from .mps_runtime_v91 import model_task, execution_device, await_worker_boundary
     report_seconds=float(getattr(args,'data_wait_report_seconds',15.0))
-    if report_seconds <= 0:
-        return await task
-    while True:
-        done,_=await asyncio.wait({task},timeout=report_seconds)
-        if done:
-            return task.result()
-        elapsed=time.monotonic()-stage['since']
-        print(f'DATA WAIT stage={stage["name"]} seconds={elapsed:.1f} '
-              f'network_stream={stage["name"] == "data-fetch"} '
-              f'peer={getattr(args,"peer_id",None) or "standalone"}',flush=True)
+    task=asyncio.create_task(worker(),name='kcia-data-and-model-step')
+    try:
+        if report_seconds <= 0:
+            return await asyncio.shield(task)
+        while True:
+            done,_=await asyncio.wait({task},timeout=report_seconds)
+            if done:
+                return task.result()
+            elapsed=time.monotonic()-stage['since']
+            print(f'DATA WAIT stage={stage["name"]} seconds={elapsed:.1f} '
+                  f'network_stream={stage["name"] == "data-fetch"} '
+                  f'peer={getattr(args,"peer_id",None) or "standalone"}',flush=True)
+    except asyncio.CancelledError:
+        # asyncio.wait does not cancel its input task. Drain a running fetch
+        # or model mutation before allowing the trainer to release ownership.
+        if not task.done():
+            task.cancel()
+        try:
+            await await_worker_boundary(task)
+        except asyncio.CancelledError:
+            pass
+        raise
 
 
+@guard_startup
 async def train_elastic(args, *, load_model:Callable, training_batches:Callable, run_step:Callable):
     """Train regardless of absent peers; signed event gossip eventually reconciles.
 
     This is asynchronous additive model-delta SUM, not synchronized FedSum.
     No consensus under network partition: peers can temporarily diverge.
     """
+    startup = startup_scope()
     from .mps_runtime_v91 import model_task, execution_device
     from .mps_policy_v92 import guard_training_devices
+    from .release_provenance_v15110 import emit_runtime_source_status
+    emit_runtime_source_status()
+    # Never start another trainer while an offline checkpoint retirement has
+    # temporarily moved effective manifests/shards into quarantine.
+    from .checkpoint_retention_v15059 import assert_no_pending_retention
+    assert_no_pending_retention(args.journal)
+    # Accept/cancel queued EVAL even during slow model bootstrap.
+    from .live_eval import LiveEvalService
+    live_eval = LiveEvalService.from_environment(args)
+    if live_eval is not None:
+        def abort_live_eval():
+            try:
+                live_eval.close()
+            finally:
+                args._live_eval_service = None
+        startup.defer("live eval", abort_live_eval, priority=80)
     # Set per-worker ICE preferences before constructing any PatchNode.
     # Production GUI defaults to the verified auto candidate selection.
     if getattr(args,'turn_transport',None) is not None:
@@ -899,6 +1429,25 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         raise ValueError('--min-publish-steps must be 0..10000')
     if min_publish:
         args.local_steps=max(args.local_steps,min_publish)
+    if (type(getattr(args,'diloco_inner_steps',0)) is not int or
+            not 0 <= getattr(args,'diloco_inner_steps',0) <= 8192):
+        raise ValueError('--diloco-inner-steps must be 0..8192')
+    if getattr(args,'diloco_inner_steps',0):
+        args.local_steps=max(args.local_steps,args.diloco_inner_steps)
+    fraction=getattr(args,'partial_loha_fraction',1.0)
+    if not isinstance(fraction,(int,float)) or not math.isfinite(fraction) or not 0 < fraction <= 1:
+        raise ValueError('--partial-loha-fraction must be in (0,1]')
+    half_life=getattr(args,'staleness_half_life_events',0.0)
+    if not isinstance(half_life,(int,float)) or not math.isfinite(half_life) or half_life < 0:
+        raise ValueError('--staleness-half-life-events must be >=0')
+    args.diloco_inner_steps=getattr(args,'diloco_inner_steps',0)
+    args.partial_loha_fraction=fraction
+    args.staleness_half_life_events=half_life
+    from .large_event_budget_v15020 import event_limit_bytes
+    args._effective_patch_bytes=event_limit_bytes(args.max_patch_mb)
+    print(f'KCIA SCALABLE SYNC patch_admission_mib={args._effective_patch_bytes/1024**2:.0f} '
+          f'partial_loha={fraction:.3g} diloco_inner_steps={args.diloco_inner_steps} '
+          f'staleness_half_life={half_life:g}; RAM headroom protected',flush=True)
     if (not math.isfinite(getattr(args,'bandit_wire_cost',.08)) or
         not 0 <= getattr(args,'bandit_wire_cost',.08) <= 10 or
         not math.isfinite(getattr(args,'bandit_exploration',.04)) or
@@ -914,6 +1463,19 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     # objective. Report effective Actor placement before any HF downloads.
     from .cli import resolve_device
     actor_device = resolve_device(getattr(args, 'device', 'auto'))
+    # Allocate trainer-only CPU/GPU quotas before the first model load.
+    # Limits are local preferences; they NEVER modify the signed room manifest.
+    from .participant_resources import ResourceGuard, ResourcePolicy, ResourceBudgetExceeded
+    resource_guard = ResourceGuard(ResourcePolicy(
+        max_cpu_threads=getattr(args,'resource_cpu_threads',4),
+        max_memory_gib=getattr(args,'resource_max_memory_gib',0.),
+        gpu_memory_fraction=getattr(args,'resource_gpu_fraction',.8),
+        max_training_minutes=0.))
+    resource_guard.configure(device=str(actor_device),torch_module=torch)
+    print(f'KCIA RESOURCE GUARD cpu_threads={resource_guard.effective_cpu_threads} '
+          f'ram_budget_gib={resource_guard.max_rss_bytes/1024**3:.2f} '
+          f'gpu_fraction={resource_guard.policy.gpu_memory_fraction} '
+          'active_training_minutes=unlimited',flush=True)
     reward_device = (getattr(args,'reward_model_device','cpu')
                      if getattr(args,'ppo_reward',None)=='hf_model' else 'not-used')
     critic_device = (getattr(args,'critic_hf_device','cpu')
@@ -942,6 +1504,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     if (type(getattr(args,'fast_resume_every',32)) is not int or
             getattr(args,'fast_resume_every',32) < 0):
         raise ValueError('--fast-resume-every must be non-negative')
+    if not math.isfinite(getattr(args,'max_global_delta_rms',1.0)) or not 0 < getattr(args,'max_global_delta_rms',1.0) <= 10:
+        raise ValueError('--max-global-delta-rms must be finite in (0,10]')
     if not 0 <= getattr(args,'min_free_disk_mib',1024) <= 1024*1024:
         raise ValueError('--min-free-disk-mib must be between 0 and 1048576')
     if args.peers is not None:
@@ -987,7 +1551,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         args.grad_accum=max(args.grad_accum,policy.grad_accum)
         args.gradient_checkpointing |= policy.gradient_checkpointing
         args.wire_dtype=policy.wire_dtype
-        args.local_steps=max(min_publish,min(getattr(args,'max_sync_steps',64),policy.local_steps))
+        args.local_steps=max(min_publish,args.diloco_inner_steps,
+                             min(getattr(args,'max_sync_steps',64),policy.local_steps))
         print('adaptive local policy:',json.dumps(policy.json()),flush=True)
 
     room_manifest=None
@@ -1024,6 +1589,16 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         # Legacy manifests do not pin this and keep their previous semantics.
         if room_manifest.get('optimization'):
             args.reinit_every=room_manifest['optimization']['reinit_every']
+        # Old signed rooms pin their adapter layout (implicit old auto is kept).
+        # Only genuinely new room-only sessions default to Architecture.
+        from .architecture_targets import resolve_live_target_scope
+        args.target_scope = resolve_live_target_scope(
+            getattr(args, "target_scope", None), room_manifest,
+            existing=bool(getattr(args, 'room_manifest', None)))
+    else:
+        from .architecture_targets import resolve_live_target_scope
+        args.target_scope = resolve_live_target_scope(
+            getattr(args, "target_scope", None), room_only=False)
 
     signer=room_signer if room_only else (signer_from_pem(Path(args.signing_key)) if args.signing_key else None)
     # Trust keys retained for peers which permanently left: their signed history
@@ -1041,6 +1616,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     trust_db.parent.mkdir(parents=True,exist_ok=True)
     if trust_db.is_symlink():raise PatchError('trusted identity database must not be a symlink')
     reg=sqlite3.connect(trust_db,timeout=20)
+    startup.own("trusted registry", reg, priority=-200, always=True)
     reg.execute('PRAGMA journal_mode=WAL')
     reg.execute('PRAGMA synchronous=FULL')
     reg.execute('CREATE TABLE IF NOT EXISTS trusted(peer TEXT PRIMARY KEY, pem BLOB NOT NULL)')
@@ -1105,30 +1681,42 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     model,adapter=await model_task(load_model,args,device=execution_device(args))
     # Count parameters without materializing large disk-backed frozen tensors.
     # The result never enters genesis; WAN cadence is purely a local setting.
-    from .wan_cadence_v138 import recommend_steps as _wan_recommend
+    from .wan_cadence_v138 import recommend_steps as _wan_recommend, RecoverableCadenceFloor
     _wan_cadence_enabled=bool(getattr(args,'auto_model_cadence',False))
     _wan_bandit_enabled=_wan_cadence_enabled and getattr(args,'cost_bandit',True)
     _wan_parameter_count=(sum(p.numel() for p in model.parameters())
                           if _wan_cadence_enabled else 0)
     _wan_baseline=max(args.local_steps,int(getattr(args,'min_publish_steps',0)))
-    _wan_cadence_target=(_wan_recommend(parameters=_wan_parameter_count,
-                        baseline=_wan_baseline,maximum=max(1024,_wan_baseline))
+    # Signed wire is dominated by actual physical factors, not room maximum.
+    # Use float16 factor bytes as a lower-bound estimate; real events can be
+    # larger, and observed wire bytes raise the floor after the first event.
+    _wan_predicted_bytes=(adapter.counts()['patch']*2 if _wan_cadence_enabled else 0)
+    _wan_cadence_floor=(_wan_recommend(parameters=_wan_parameter_count,
+                         observed_patch_bytes=_wan_predicted_bytes,
+                         baseline=_wan_baseline,maximum=max(1024,_wan_baseline))
                          if _wan_cadence_enabled else 0)
+    _wan_floor_tracker=RecoverableCadenceFloor(_wan_cadence_floor)
+    _wan_cadence_target=_wan_cadence_floor
     _wan_bandit=None
     if _wan_bandit_enabled:
-        from .wan_bandit_v139 import WanCostBandit
+        from .wan_bandit import WanCostBandit, training_context_key
         _wan_bandit=WanCostBandit(
-            baseline=_wan_cadence_target,ceiling=max(1024,_wan_cadence_target),
+            baseline=_wan_recommend(parameters=_wan_parameter_count, baseline=_wan_baseline,
+                                    maximum=max(1024,_wan_baseline)),
+            ceiling=max(1024,_wan_cadence_target,
+                        min(10000,getattr(args,'max_sync_steps',64))),
             wire_cost=getattr(args,'bandit_wire_cost',.08),
             exploration=getattr(args,'bandit_exploration',.04),
             path=Path(str(args.journal)+'.wan-bandit-v139.json'))
-        _wan_cadence_target=_wan_bandit.selected
+        _wan_cadence_target=_wan_bandit.constrain(_wan_cadence_floor)
         print('KCIA WAN COST BANDIT active base=%d selected=%d trials=%d cost_per_MiB_step=%.3g'
               % (_wan_bandit.baseline,_wan_bandit.selected,_wan_bandit.samples,
                  _wan_bandit.wire_cost),flush=True)
     if _wan_cadence_enabled:
         print(f'KCIA WAN AUTO CADENCE parameters={_wan_parameter_count} '
-              f'initial_steps={_wan_cadence_target} base={_wan_baseline}',flush=True)
+              f'initial_steps={_wan_cadence_target} base={_wan_baseline} '
+              f'physical_patch_estimated_mib={_wan_predicted_bytes/(1024**2):.2f} '
+              f'min_steps={_wan_cadence_floor}',flush=True)
     genesis_input={'model_id':adapter.model_id,'revision':adapter.revision,
                    'layout':adapter.layout,'kind':adapter.kind,'rank':adapter.rank,
                    'alpha':adapter.alpha}
@@ -1169,6 +1757,11 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         genesis_input['muon_momentum']=getattr(args,'muon_momentum',.9)
         genesis_input['muon_weight_decay']=getattr(args,'muon_weight_decay',0.)
     genesis=hashlib.sha256(_canonical_json(genesis_input)).hexdigest()
+    if getattr(args,'_genesis_owner_pin',None) is not None:
+        from .genesis_autosync_v1509 import validate_attestation
+        validate_attestation(args._genesis_owner_pin,manifest=room_manifest,
+            room=args.room_id,genesis_input=genesis_input,
+            max_bytes=args.max_state_gb*1024**3,announced_genesis=genesis)
     # The root identity is immutable even after a verified hot epoch switch.
     # The active event genesis, by contrast, changes with each certificate.
     # NEVER open the genesis journal after a durable successor pointer exists.
@@ -1229,17 +1822,64 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     Path(str(args.journal)+'.generation-compact.sqlite3'),
                     room=args.room_id,peer=args.peer_id,committee=boot_committee,
                     signer=signer,trusted=trusted,genesis=root_genesis)
-                store_boot=AutonomousPagedEpoch(compact_boot,
-                    Path(str(args.journal)+'.generation-compact-stage.sqlite3'),
-                    local_checkpoint=lambda _p:None,
-                    local_export_verified=lambda _p:False)
+                store_boot=None
                 try:
+                    store_boot=AutonomousPagedEpoch(compact_boot,
+                        Path(str(args.journal)+'.generation-compact-stage.sqlite3'),
+                        local_checkpoint=lambda _p:None,
+                        local_export_verified=lambda _p:False)
+                    # Only if explicitly configured, repair a missing (never a
+                    # corrupted) certified active shard from its pinned parent
+                    # and a quorum-verified, externally stored delta archive.
+                    # Recover an opt-in certified child from its already
+                    # persisted local delta and certified full parent before
+                    # the ordinary v52 boot process validates the pointer.
+                    if getattr(args,'generation_v2_delta_first',False):
+                        from .epoch_trainer_boot_v52 import read_durable_epoch_pointer
+                        from .epoch_delta_live_v15048 import (
+                            candidate_path,restore_certified_candidate)
+                        from .epoch_local_stage_v53 import stage_verified_local_view
+                        pointer=read_durable_epoch_pointer(epoch_dir/'active-epoch.json')
+                        if pointer and pointer['epoch']>=2:
+                            signed=compact_boot.certified_epoch(pointer['epoch'])
+                            if (signed is None or
+                                signed['proposal']['manifest']!=pointer['checkpoint']):
+                                raise PatchError('delta boot lacks certified pointer')
+                            proposal=signed['proposal']
+                            root=Path(str(args.journal)+'.snapshots')
+                            delta=candidate_path(root/'delta-first-candidates',proposal)
+                            target=epoch_dir/'checkpoints'/'views'/proposal['manifest']
+                            if delta.is_dir() and not delta.is_symlink() and not (target/'checkpoint.fmanifest').is_file():
+                                restore_certified_candidate(compact_boot,proposal,delta,
+                                    views_root=epoch_dir/'checkpoints'/'views',
+                                    incoming=root/'incoming',snapshot_store=root/'objects')
+                                stage_verified_local_view(proposal,root=epoch_dir,
+                                    incoming=root/'incoming',objects=root/'objects',
+                                    max_state_bytes=args.max_state_gb*1024**3)
+                                print(f'KCIA DELTA CRASH RECOVERY epoch={pointer["epoch"]}',flush=True)
+                    archive_root=getattr(args,'live_delta_archive_dir',None)
+                    if archive_root is not None:
+                        from .epoch_trainer_boot_v52 import read_durable_epoch_pointer
+                        pointer=read_durable_epoch_pointer(epoch_dir/'active-epoch.json')
+                        if pointer and pointer['epoch']>=2:
+                            from .live_delta_archive_v15046 import recover_certified_head_from_delta
+                            recovered=recover_certified_head_from_delta(
+                                ledger=compact_boot,epoch=pointer['epoch'],
+                                views_root=epoch_dir/'checkpoints'/'views',
+                                archive_root=archive_root,
+                                max_state_bytes=args.max_state_gb*1024**3)
+                            if recovered:
+                                print('KCIA LIVE DELTA VERIFIED RECOVERY '
+                                      f'epoch={pointer["epoch"]} source=external-archive',flush=True)
                     v2_boot_ledger=CertifiedCompactTrainerLedger(compact_boot,store_boot)
                     epoch_boot=resolve_certified_boot(root=epoch_dir,journal_base=Path(args.journal),
                         ledger=v2_boot_ledger,root_genesis=root_genesis,
                         max_state_bytes=args.max_state_gb*1024**3)
                 finally:
-                    store_boot.close();compact_boot.close()
+                    try:
+                        if store_boot is not None: store_boot.close()
+                    finally:
+                        compact_boot.close()
             else:
                 epoch_boot=resolve_certified_boot(root=epoch_dir,journal_base=Path(args.journal),
                     ledger=boot_ledger,root_genesis=root_genesis,
@@ -1248,6 +1888,13 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             boot_ledger.close()
         if epoch_boot is None:
             raise PatchError('committed epoch pointer disappeared during safe recovery')
+        # A new participant may adopt a *quorum-certified* checkpoint directly,
+        # without possessing the old network's event cut. Its signed local
+        # receipt is valid ONLY while its original journal stays empty/unready.
+        from .certified_cold_join_v15015 import validated_newcomer_boot
+        certified_cold_boot=validated_newcomer_boot(epoch_boot,
+            epoch_dir=epoch_dir,root_journal=Path(args.journal),room=args.room_id,
+            peer=args.peer_id,root_genesis=root_genesis,verifier=room_verify)
         from .shards import apply_sharded_effective_state
         await model_task(apply_sharded_effective_state,
             model,adapter,epoch_boot.manifest,epoch_boot.store,
@@ -1273,23 +1920,80 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     except (PatchError,OSError,ValueError) as exc:
         log.warning('outgoing snapshot startup GC deferred: %s',exc)
     snapshot_recv=snapshot_root/'incoming'
+    delta_live_enabled=bool(getattr(args,'generation_v2_delta_first',False))
+    if delta_live_enabled and (not getattr(args,'generation_v2_trainer',False) or
+            not room_only or args.unsafe_unsigned or signer is None):
+        raise PatchError('live delta-first requires signed v2 trainer and a pinned room')
+    delta_root=snapshot_root/'delta-first-candidates'
+    from .epoch_delta_live_v15048 import (candidate_path as delta_candidate_path,
+        parent_location as delta_parent_location,
+        verify_received_candidate,restore_certified_candidate,DeltaRetention)
+    delta_retention=DeltaRetention(delta_root)
+    if delta_live_enabled:
+        from .epoch_delta_candidate_v15047 import reclaim_abandoned_delta_candidates
+        try:reclaim_abandoned_delta_candidates(delta_root)
+        except (PatchError,OSError) as exc:
+            log.warning('delta-first stage recovery deferred: %s',exc)
     if epoch_boot is not None:
         # The new-genesis writer must have been fsynced BEFORE the pointer.
         # Inventing an empty journal here could lose locally signed steps.
         if journal_path.is_symlink() or not journal_path.is_file():
             raise PatchError('certified epoch journal is missing after pointer publication')
-        if epoch_boot.source_path.is_symlink():
-            raise PatchError('unsafe old certified source journal symlink')
-        if (not epoch_boot.source_path.is_file() and
-                not Path(str(epoch_boot.source_path)+'.retired.json').is_file()):
-            raise PatchError('old certified source journal missing without verified retirement')
+        if not certified_cold_boot:
+            if epoch_boot.source_path.is_symlink():
+                raise PatchError('unsafe old certified source journal symlink')
+            if (not epoch_boot.source_path.is_file() and
+                    not Path(str(epoch_boot.source_path)+'.retired.json').is_file()):
+                raise PatchError('old certified source journal missing without verified retirement')
     journal=EventJournal(journal_path,genesis,max_bytes=args.max_journal_gb*1024**3,
                          sync=getattr(args,'journal_sync','full').upper(),
                          min_free_mib=getattr(args,'min_free_disk_mib',1024))
+    startup.own("journal", journal)
+    # Recheck after acquiring the writer lock. Startup owns it on failure.
+    assert_no_pending_retention(args.journal)
     print(f'journal durability={journal.sync}; FULL=power-loss-safe, NORMAL=process-crash-safe only', flush=True)
-    from .disk_health_v86 import cleanup_working_orphans, require_space, DiskPressureError
+    from .online_storage_gc_v15057 import OnlinePeerCapability
+    from .storage_budget_v15057 import StorageBudgetManager
+    _online_gc_peer=OnlinePeerCapability(journal,base_journal=args.journal)
+    startup.own("online GC lease", _online_gc_peer, priority=-100)
+    _storage_budget=StorageBudgetManager(journal,canonical_journal=args.journal,
+        reserve_mib=getattr(args,'min_free_disk_mib',512),
+        estimated_signed_bytes=max(8*1024**2, min(128*1024**2,
+            int(getattr(args,'_effective_patch_bytes',96*1024**2) or 96*1024**2))))
+    print(f'KCIA ONLINE STORAGE GC enabled={int(_online_gc_peer.marker is not None)} '
+          'protected=signed-journal,epoch,fast-resume,snapshots '
+          'scope=unreferenced-GUI-shards min_age_hours=24',flush=True)
+    # Repair failed *external* archive scratch even if no new certified epoch
+    # is produced in this session; never scan or delete canonical model data.
+    archive_root=getattr(args,'live_delta_archive_dir',None)
+    if archive_root is not None:
+        from .epoch_delta_archive_v15045 import reclaim_abandoned_delta_builds
+        try:
+            recovered_n,recovered_bytes=reclaim_abandoned_delta_builds(archive_root)
+            if recovered_n:
+                print(f'KCIA LIVE DELTA ORPHAN GC count={recovered_n} '
+                      f'freed_mib={recovered_bytes//1048576}',flush=True)
+        except (PatchError,OSError,ValueError) as exc:
+            log.warning('optional external delta cleanup deferred: %s',exc)
+    from .disk_health_v86 import cleanup_working_orphans, cleanup_working_temps, require_space, DiskPressureError
+    # Recover only private, failed certified-export scratch objects.  This
+    # cannot remove certificates, signed journals or referenced model shards.
+    from .epoch_shard_stage_v15044 import reclaim_abandoned_stages
+    try:
+        staged_count,staged_bytes=reclaim_abandoned_stages(snapshot_store)
+        if staged_count:
+            print(f'KCIA COMPACT STAGING RECOVERY count={staged_count} '
+                  f'freed_mib={staged_bytes//1048576}',flush=True)
+    except (PatchError,OSError,ValueError) as exc:
+        log.warning('compact export scratch cleanup deferred: %s',exc)
+    print(f'KCIA DISK POLICY signed_reserve_mib={journal.min_free_mib} '
+          'full_model_saves=independently_space_checked; signed_history=retained',
+          flush=True)
     try:
         stale_count=cleanup_working_orphans(journal_path)
+        temp_count=cleanup_working_temps(journal_path)
+        if temp_count:
+            print(f'KCIA reclaimed {temp_count} unpublished working checkpoint files',flush=True)
         if stale_count:
             print(f'KCIA V86 reclaimed {stale_count} orphan disk optimizer backup folders',flush=True)
         # Crash recovery can always use signed history; a stale optional cache
@@ -1311,6 +2015,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     engine=ContinualElasticEngine(adapter,args.peer_id,genesis,journal,
                                   reinit_every=getattr(args,'reinit_every',20),signer=signer,trusted=trusted,
                                   unsafe=args.unsafe_unsigned,max_delta_rms=args.max_delta_rms,
+                                  max_global_delta_rms=getattr(args,'max_global_delta_rms',1.0),
+                                  staleness_half_life_events=args.staleness_half_life_events,
                                   event_public=room_pub if room_only else None)
     print(f'elastic optimization=FedSum+ReLoRA-mixed-async-v6 reinit_every={engine.reinit_every} local events',flush=True)
     # Journal replay uses the SQLite owner thread; this still touches the model
@@ -1329,14 +2035,23 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         retired_marker=Path(str(epoch_boot.source_path)+'.retired.json')
         old_source=(EventJournal(epoch_boot.source_path,epoch_boot.previous_genesis,
             max_bytes=0,sync=getattr(args,'journal_sync','full').upper())
-            if epoch_boot.source_path.is_file() and not retired_marker.exists() else None)
+            if (not certified_cold_boot and epoch_boot.source_path.is_file()
+                and not retired_marker.exists()) else None)
         try:
             carry_archive=CrossEpochCarryArchive(epoch_boot.carry_path,
                 source_genesis=epoch_boot.previous_genesis,
                 target_genesis=genesis,
                 certified_manifest=epoch_boot.manifest_hash,
                 epoch=epoch_boot.epoch,cutoffs=epoch_boot.proposal['cutoffs'])
-            verify_boot_carry(epoch_boot,carry_archive,old_journal=old_source)
+            startup.own('carry archive', carry_archive)
+            if not certified_cold_boot:
+                verify_boot_carry(epoch_boot,carry_archive,old_journal=old_source)
+            else:
+                # Quorum-certified checkpoint replaces pre-admission history.
+                # Do not claim to have locally witnessed the old event cut;
+                # the empty carry archive tracks only later signed suffixes.
+                print(f'CERTIFIED COLD-JOIN RECOVERY epoch={epoch_boot.epoch} '
+                      'quorum checkpoint and locally signed admission verified',flush=True)
         finally:
             if old_source is not None: old_source.close()
     from .fast_resume_v85 import restore as restore_committed_base
@@ -1364,7 +2079,19 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     # Retry interrupted retirement after crashes/restarts. This is deliberately
     # scheduled ONLY after the full locally certified snapshot, carry receipt,
     # signed carry replay and current journal replay all succeeded.
-    if auto_committee is not None and epoch_boot is not None:
+    certified_gc_tasks=set()  # old signed journal retirement workers
+    def track_certified_gc(coro, name):
+        task=asyncio.create_task(coro,name=name)
+        certified_gc_tasks.add(task)
+        def finished(done):
+            certified_gc_tasks.discard(done)
+            if not done.cancelled():
+                error=done.exception()
+                if error is not None:
+                    log.warning('certified journal GC worker failed: %s',error)
+        task.add_done_callback(finished)
+    recover_compact_gc=None
+    if auto_committee is not None and epoch_boot is not None and not certified_cold_boot:
         from .compact_journal_gc_v88 import collect_certified_compact_source
         async def recover_compact_gc():
             try:
@@ -1376,7 +2103,6 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                           f'{epoch_boot.source_path}',flush=True)
             except (PatchError,OSError,ValueError,sqlite3.Error) as exc:
                 log.warning('v88 restarted certified GC deferred: %s',exc)
-        asyncio.create_task(recover_compact_gc(),name='kcia-v88-recover-certified-gc')
     # Epoch-v2 signed crash-fault agreement PROBE. This is deliberately
     # isolated from v1 optimization: no v1 delta may be reinterpreted as an
     # epoch-anchored v2 proposal. A genuine v2 trainer requires pinned local
@@ -1402,6 +2128,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         epoch_paxos=EpochPaxos(Path(str(args.journal)+'.epoch-v2.sqlite3'),
                                peer=args.peer_id,committee=committee,epoch=epoch_id,base=base,
                                signer=signer,trusted=trusted)
+        startup.own('epoch paxos', epoch_paxos)
         print(f'EPOCH V2 PROBE ARMED peer={args.peer_id} committee={len(committee)} '
               f'quorum={epoch_paxos.majority} epoch={epoch_id[:16]} '
               f'(no model mutation)',flush=True)
@@ -1493,8 +2220,15 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             return generation_compact_control.has_export_receipt(p)
         def compact_local_files(p):
             path=snapshot_recv/(p['manifest']+'.fmanifest')
-            if path.is_symlink() or not path.is_file():return None
-            return path,snapshot_store,journal.db
+            if path.is_symlink():raise PatchError('unsafe compact manifest')
+            if path.is_file():return path,snapshot_store,journal.db
+            # A pinned v150.48 delta candidate can be voted after full
+            # independent verification, without writing any child full shards.
+            if delta_live_enabled and p['epoch']>=2:
+                candidate=delta_candidate_path(delta_root,p)
+                if candidate.is_dir() and not candidate.is_symlink():
+                    return candidate,None,journal.db
+            return None
         generation_compact_control=AutonomousPagedEpoch(generation_compact_ledger,
             Path(str(args.journal)+'.generation-compact-stage.sqlite3'),
             local_checkpoint=compact_local_files,
@@ -1533,13 +2267,39 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             try:return runtime.poll()
             finally:runtime.close()
         finally:local_ledger.close()
+    delta_send_tasks=set()
+    delta_receive_tasks=set()
+    delta_last_requested={}
+    delta_carrier_root=snapshot_root/'delta-first-carriers'
+    # Never remove an active transfer's candidate or its carrier Shards.
+    # Retention additionally requires a verified active epoch.
+    delta_last_collect=0.0
     slots:dict[str,PeerSlot]={}
+    # Account for patch, snapshot and bootstrap streams in deadline estimates.
+    gossip_budget=GossipBudget(max_links=3*(getattr(args,'max_neighbors',8)+len(roster)))
+    # Freeze the RAM-aware event admission limit once per trainer, rather
+    # than granting that same headroom independently to every connection.
+    receive_budget=ReceiveBudget(args._effective_patch_bytes)
+    send_budget=SendBudget(args._effective_patch_bytes)
+    print(f'KCIA SHARED SEND fanout_mib={send_budget.limit/1048576:.2f} '
+          f'repair_mib={send_budget.limit/1048576:.2f} workspace_mib={send_budget.workspace_limit/1048576:.2f}',flush=True)
+    print(f'KCIA SHARED RECEIVE budget_mib={receive_budget.limit/1048576:.2f} '
+          'scope=elastic-rtc-partial-and-completed',flush=True)
+    print(f'KCIA ADAPTIVE GOSSIP total_mib_s={gossip_budget.bytes_per_second/1048576:.2f} '
+          f'auto={gossip_budget.auto} max_mib_s={gossip_budget.max_bytes_per_second/1048576:.2f} '
+          f'queue_mib={queue_budget()/1048576:.0f} scope=trainer-bulk-payload',flush=True)
     room_stop=asyncio.Event() if room_only else None
     lobby=RoomDiscovery(args.ws,args.room_id,args.peer_id,args.token,
                          manifest=room_manifest,backup_urls=getattr(args,'ws_backup',[]),
                          publish=getattr(args,'room_public',False),
                          max_degree=getattr(args,'max_neighbors',8)) if room_only else None
     lobby_task=asyncio.create_task(lobby.run(room_stop)) if room_only else None
+    if lobby_task is not None:
+        async def abort_lobby():
+            room_stop.set()
+            lobby_task.cancel()
+            await asyncio.gather(lobby_task, return_exceptions=True)
+        startup.defer("lobby", abort_lobby, priority=100)
     def new_optimizer(target_adapter=None, target_genesis=None):
         selected=target_adapter if target_adapter is not None else adapter
         if getattr(args,'disk_optimizer_dir',None):
@@ -1559,14 +2319,29 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
               if getattr(args,'optimizer','adamw')=='lora-muon' else args.weight_decay),
             muon_momentum=getattr(args,'muon_momentum',.9))
     optimizer=new_optimizer()
+    startup.own("optimizer", optimizer)
     optimizer.zero_grad(set_to_none=True)
-    from .localprogress import restore_working, save_working, AsyncWorkingSaver
+    # Created per training generation; CPU replay never retains GPU graphs.
+    from .mps_memory_v15031 import MpsPTGradientReplay
+    mps_replay=MpsPTGradientReplay(args,device=str(actor_device))
+    from .mps_capacity_hold_v15049 import (
+        MpsOOMExhausted, MpsNumericExhausted, MpsNumericsHold,
+        MpsCapacityHold, handle_uncommitted_mps_failure,
+        rewind_discarded_telemetry_steps)
+    mps_capacity_hold=MpsCapacityHold(
+        fraction=float(getattr(args,'resource_gpu_fraction',.8)))
+    mps_numeric_hold=MpsNumericsHold()
+    from .gpu_headroom import PTContextPressure, mps_headroom
+    context_pressure=PTContextPressure(
+        configured_context=getattr(args,'max_length',None),
+        configured_accum=getattr(args,'grad_accum',None))
+    from .localprogress import restore_working, save_working, AsyncWorkingSaver, _tip
     from .paired_checkpoint_v75 import AsyncPairedSaver, snapshot_path as paired_path
     from .paired_recovery_v76 import recover as recover_paired_v76
     from .hf_mixed_datasets_v68 import source_selected as _v75_has_source
     # The paired v75 format is local-only. Non-AdamW and disk-backed actor
     # optimizers need a separately designed atomic moment protocol.
-    _v75_paired_active=bool(_v75_has_source(args,'ppo') and
+    _v75_paired_active=bool(getattr(args,'rl_algorithm','ppo')!='grpo' and _v75_has_source(args,'ppo') and
         getattr(args,'optimizer','adamw')=='adamw' and
         not getattr(args,'disk_optimizer_dir',None))
     if getattr(args,'critic_rollout_gossip',False):
@@ -1585,6 +2360,10 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     critic_gossip=None
     trajectory_gossip=None
     critic_baseline=None
+    def clear_startup_mixer_refs():
+        args._v65_mixer = None
+        args._v65_mixer_adapter = None
+    startup.defer("startup mixer refs", clear_startup_mixer_refs, priority=-10)
     distributed_critic=bool(getattr(args,'distributed_critic',False))
     critic_journal_path=Path(str(args.journal)+'.critic-v78.sqlite3')
     if distributed_critic and Path(str(args.journal)+'.critic-v77.sqlite3').exists():
@@ -1598,15 +2377,16 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             with _v77_torch.random.fork_rng(devices=[]):
                 _v77_torch.manual_seed(int(root_genesis[:16],16) % (2**63-1))
                 initial_mixer=_v77_build_mixer(args)
+                if initial_mixer is not None:
+                    startup.defer("initial critic", lambda: initial_mixer.close(save=False))
         finally:
             args._v75_skip_legacy_critic=False
         if initial_mixer is None or initial_mixer.critic is None:
             raise PatchError('distributed Critic requires an active PPO dataset')
-        critic_baseline=[p.detach().cpu().clone() for p in _v78_params(initial_mixer)]
+        critic_baseline=[p.detach().to(device="cpu",copy=True) for p in _v78_params(initial_mixer)]
         # Disallow silently upgrading a local-only v76 pair: unpublished
         # local value steps have no signed journal to reconstruct from.
         if paired_path(journal).exists() and not critic_journal_path.exists():
-            initial_mixer.close()
             raise PatchError('cannot adopt an old local-only Critic checkpoint in place; start a new v78 room')
         args._v65_mixer=initial_mixer
         args._v65_mixer_adapter=adapter
@@ -1621,30 +2401,30 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         args._v75_skip_legacy_critic=True
         try:
             pair_mixer=(initial_mixer if distributed_critic else _v75_build_mixer(args))
+            if pair_mixer is not None and not distributed_critic:
+                startup.defer("paired critic", lambda: pair_mixer.close(save=False))
             if pair_mixer is None or pair_mixer.critic is None:
                 raise PatchError('paired v75 checkpoint requires a local PPO Critic')
             pair_mixer._v75_paired=True
-            try:
-                restored_steps,paired_recovery= recover_paired_v76(
-                    journal,adapter,optimizer,pair_mixer,verified_replay=True)
-                if paired_recovery is not None and paired_recovery.mode=='reset':
-                    print('PAIRED AUTO-RECOVERY: signed history advanced '
-                          f'{paired_recovery.previous_event_count} -> '
-                          f'{paired_recovery.current_event_count}; '
-                          'resetting uncommitted Actor optimizer and local Critic; '
-                          f'old_checkpoint_local_steps={paired_recovery.previous_checkpoint_local_steps}',
-                          flush=True)
-            except BaseException:
-                # Even on a rejected mismatched WAL tip, release HF readers
-                # without publishing an unrelated v66/v69 legacy snapshot.
-                pair_mixer.close()
-                raise
+            restored_steps,paired_recovery= recover_paired_v76(
+                journal,adapter,optimizer,pair_mixer,verified_replay=True)
+            if paired_recovery is not None and paired_recovery.mode=='reset':
+                print('PAIRED AUTO-RECOVERY: signed history advanced '
+                      f'{paired_recovery.previous_event_count} -> '
+                      f'{paired_recovery.current_event_count}; '
+                      'resetting uncommitted Actor optimizer and local Critic; '
+                      f'old_checkpoint_local_steps={paired_recovery.previous_checkpoint_local_steps}',
+                      flush=True)
             args._v65_mixer=pair_mixer
             args._v65_mixer_adapter=adapter
         finally:
             args._v75_skip_legacy_critic=False
     else:
-        restored_steps=restore_working(journal,adapter,optimizer)
+        # SQLite remains on its owning event-loop thread; only tensor
+        # restoration is sent to the model worker before training starts.
+        restored_steps=await model_task(restore_working,journal,adapter,optimizer,
+                                        journal_tip=_tip(journal),
+                                        device=execution_device(args),model=model)
     if distributed_critic:
         from .distributed_critic_v78 import CriticGossip
         # Actor replay has already verified the signed genesis and events.
@@ -1679,6 +2459,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             trusted=trusted,unsafe=False,max_bytes=args.max_journal_gb*1024**3,
             baseline=critic_baseline,lock=adapter.lock,
             allowed_actor_epochs=critic_known_epochs,actor_epoch=genesis)
+        startup.own("critic gossip", critic_gossip)
+        critic_baseline=None  # CriticGossip owns an independent CPU baseline
         args._v65_mixer._v75_paired=_v75_paired_active
         if getattr(args,'critic_rollout_gossip',False):
             from .trajectory_gossip_v82 import LohaVerifiedTrajectoryGossip
@@ -1686,35 +2468,76 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 Path(str(args.journal)+'.trajectory-v82.sqlite3'),critic_gossip.genesis,args._v65_mixer,
                 args.peer_id,signer,pub=room_pub if room_only else None,
                 trusted=trusted,allowed_epochs=critic_gossip.known_actor_epochs,
-                actor_epoch=genesis,max_bytes=min(args.max_journal_gb*1024**3,512*1024**2))
+                actor_epoch=genesis,max_bytes=min(args.max_journal_gb*1024**3,args._effective_patch_bytes) if args.max_journal_gb else args._effective_patch_bytes)
+            startup.own('trajectory gossip', trajectory_gossip)
             print('V82 LOHA CHECKPOINT-VERIFIED TRAJECTORY REPLAY active; only fully reproduced behavior probabilities update Critic',flush=True)
         print('DISTRIBUTED CRITIC active signed_events='
               f'{critic_gossip.journal.count()} lane={critic_gossip.genesis[:16]}',flush=True)
     critic_step_lock=asyncio.Lock()
+    # Initial RSS budget was measured before loading HF weights and adapters.
+    # Rebase AUTO policy only if actual host/cgroup RAM has safe headroom.
+    if resource_guard.refresh_auto_budget():
+        print('KCIA RSS AUTO BUDGET recalibrated after model load: '
+              f'{resource_guard.max_rss_bytes/1024**3:.2f} GiB',flush=True)
+    # Once model/adapter and optimizer restoration have settled, the budget
+    # must never grow simply because RSS continues growing over hours.
+    resource_guard.freeze_auto_budget()
     working_saver=AsyncWorkingSaver()
     if restored_steps:
         print(f'elastic restored unfinished local block: {restored_steps} steps and AdamW state',flush=True)
     batch_iter=training_batches(args)
+    from .batch_prefetch import OneAheadBatches
+    # Critic steps fetch explicitly outside their lock; never prefetch a
+    # separate stream that would reorder signed rollout / value observations.
+    batch_prefetch=(OneAheadBatches(batch_iter) if
+                    os.environ.get('KCIA_BATCH_PREFETCH','1') == '1' and
+                    critic_gossip is None else None)
+    if batch_prefetch is not None:
+        startup.own("batch prefetch", batch_prefetch)
+    else:
+        startup.own("training iterator", batch_iter)
     loop=asyncio.get_running_loop()
     local_steps=restored_steps
     emitted=journal.next_seq(args.peer_id)-1  # do not display a false zero after restart
+    from .scalable_sync_v15020 import partial_target_indices, apply_training_mask
+    partial_selected=partial_target_indices(
+        len(adapter.groups),args.partial_loha_fraction,emitted+1)
+    apply_training_mask(adapter,partial_selected)
+    if partial_selected is not None:
+        print(f'KCIA SPARSE LOHA active_groups={len(partial_selected)}/{len(adapter.groups)} '
+              f'next_event={emitted+1}; all P2P participants MUST run v150.20',flush=True)
     recent_loss=float('nan')
+    # The GUI's auto-policy is a ceiling, not the observed training length.
+    # v150.31 can lower this ceiling after an MPS OOM, without changing the
+    # signed room manifest. Keep the original value for accurate diagnostics.
+    configured_context_tokens=getattr(args,'max_length',None)
+    if configured_context_tokens is not None:
+        configured_context_tokens=int(configured_context_tokens)
+        print(f'KCIA CONTEXT configured_max_tokens={configured_context_tokens} '
+              f'effective_max_tokens={int(args.max_length)} '
+              'batch_tokens=awaiting-first-batch',flush=True)
     from .live_telemetry import LocalTelemetry
     telemetry=LocalTelemetry(getattr(args,'telemetry_file',None),append=True)
+    startup.own('telemetry', telemetry)
     total_steps=0
     last_local_seal_ms=0.0
     last_local_lock_ms=0.0
     last_local_stages_ms=(0.0,0.0,0.0,0.0)
     last_working_save_ms=0.0
+    wan_last_egress=0
     if _wan_bandit is not None:
-        from .wan_bandit_v139 import WireEgressTracker
-        wire_egress_tracker=WireEgressTracker()
+        # Shared monotonic charged-byte counter survives RTC generation churn.
+        wan_last_egress=gossip_budget.traffic_bytes["gossip"]
     def record_telemetry(state='training', force=False):
         telemetry.record(steps=total_steps,loss=recent_loss,emitted=emitted,
             inbound_applied=inbound_pipeline.applied,
             inbox=inbound_pipeline.queue.qsize(),
             channels=sum(bool(s.node and s.node.connected.is_set()) for s in slots.values()),
             state=state,force=force,
+            context_configured_tokens=configured_context_tokens,
+            context_effective_tokens=(int(args.max_length) if getattr(args,'max_length',None) is not None else None),
+            context_batch_tokens=getattr(args,'_kcia_last_batch_tokens',None),
+            context_valid_tokens=getattr(args,'_kcia_last_valid_tokens',None),
             verify_ms=inbound_pipeline.last_check_ms,
             apply_ms=inbound_pipeline.last_commit_ms,
             inbound_duplicates=inbound_pipeline.duplicates,
@@ -1730,11 +2553,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             local_journal_ms=last_local_stages_ms[2],
             local_apply_ms=last_local_stages_ms[3],
             working_save_ms=working_saver.disk_ms,
-            publish_steps=max(
-                (adaptive_publish_steps(args.local_steps,living_count(),
-                 max_steps=getattr(args,'max_sync_steps',64))
-                 if getattr(args,'adaptive_sync',True) else args.local_steps),
-                _wan_cadence_target),
+            publish_steps=max(runtime_publish_floor(),_wan_cadence_target),
             bandit_trials=(_wan_bandit.samples if _wan_bandit else 0),
             bandit_gain_per_1000=(_wan_bandit.last_improvement if _wan_bandit else None),
             bandit_signed_mib_per_step=(_wan_bandit.last_wire_per_step if _wan_bandit else None),
@@ -1766,11 +2585,22 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                              if slot.node and slot.node.connected.is_set()][:8])
     shutdown=asyncio.Event()
     previous_signals={}
+    installed_signals=set()
+    def restore_signals():
+        for sig in installed_signals:
+            try: loop.remove_signal_handler(sig)
+            except (RuntimeError, NotImplementedError): pass
+        for sig, handler in previous_signals.items():
+            if handler is None: continue
+            try: signal.signal(sig,handler)
+            except ValueError: pass
+    startup.defer("signal handlers", restore_signals)
     for sig in (signal.SIGTERM, signal.SIGINT):
+        previous_signals[sig]=signal.getsignal(sig)
         try:
             loop.add_signal_handler(sig, shutdown.set)
+            installed_signals.add(sig)
         except (NotImplementedError, RuntimeError):
-            previous_signals[sig]=signal.getsignal(sig)
             signal.signal(sig,lambda _signum,_frame: shutdown.set())
     last_control=0.0; last_config=0.0; first_boot=loop.time()
     # A cold join may NEVER optimize from genesis before the current network
@@ -1793,6 +2623,17 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     # reactivate the cold-join guard (this was the old-window deadlock).
     from .join_guard import BootstrapState
     bootstrap=BootstrapState.restored(persisted_ready if room_only else True)
+    # The room creator has the immutable generation-owner private key; its
+    # attestation lets a clean Colab peer auto-import exact .fstate bytes rather
+    # than guessing a hash based on seed/model name.  Owner private keys never
+    # leave the source machine.
+    from .genesis_autosync_v1509 import attest_source, context_digest
+    genesis_attestation=None
+    if room_only and args.state_base and getattr(args,'room_manifest',None) and 'generation' in room_manifest:
+        genesis_attestation=await asyncio.to_thread(attest_source,
+            manifest=room_manifest,manifest_path=Path(args.room_manifest),room=args.room_id,
+            genesis_input=genesis_input,genesis=root_genesis,
+            archive=Path(args.state_base),max_bytes=args.max_state_gb*1024**3)
     snapshot_tips={}
     received_snapshots={}
     received_hashes={}
@@ -1865,6 +2706,12 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                      and s.node.connected.is_set() and s.node.ready
                      and now-s.node.verified_at < args.peer_timeout)
 
+    def runtime_publish_floor():
+        return max(args.diloco_inner_steps, _wan_cadence_floor,
+                   adaptive_publish_steps(args.local_steps,living_count(),
+                       max_steps=getattr(args,'max_sync_steps',64))
+                   if getattr(args,'adaptive_sync',True) else args.local_steps)
+
     async def fanout(wire: bytes, *, exclude_peer: str | None = None,
                      origin_peer: str | None = None):
         # V18: do NOT push every signed, multi-MiB update to every neighbor.
@@ -1872,7 +2719,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         # updates; signed frontier/NEED inventory performs lossless repair.
         # Exact replicas still eventually require each original event, so this
         # avoids redundant uploads rather than claiming sublinear information.
-        from .wan_bandit_v139 import eligible_live_push_slots
+        from .wan_bandit import eligible_live_push_slots
         eligible=eligible_live_push_slots(
             slots,now=time.monotonic(),peer_timeout=args.peer_timeout)
         fanout_limit=getattr(args,'push_fanout',PUSH_FANOUT_DEFAULT)
@@ -1880,54 +2727,125 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         chosen=selective_push_targets(args.peer_id,eligible,
                         exclude_peer=exclude_peer,origin_peer=origin_peer,
                         event_seed=seed,fanout=fanout_limit)
-        for peer in chosen:
+        # Share one hash computation for this signed payload across recipients.
+        # Do not copy the payload: SharedWire only holds the existing bytes.
+        shared = SharedWire(wire) if chosen else None
+        for index,peer in enumerate(chosen):
             node=eligible[peer].node
-            try:
-                node.outgoing.put_nowait(wire)
-            except asyncio.QueueFull:
-                # Journal frontier/NEED repair discovers this omitted event;
-                # never drop it from the durable history.
-                node.backpressure_drops+=1
+            if not allow_speculative_push(node,len(wire),shortcut=index>0):
+                node.gossip_deferred_pushes+=1
+                continue  # durable journal + frontier/NEED repair
+            # Journal frontier/NEED repair discovers an omitted event;
+            # never drop it from the durable history.
+            node.try_enqueue(shared)
 
     inbound_commit_lock=asyncio.Lock()
 
+    def check_live_mutations():
+        # A failed durable apply must not be followed by a signed seal/export.
+        inbound_pipeline.check()
+        if getattr(engine, "_mutation_failed", False):
+            raise RuntimeError("signed weight application failed; verified replay required")
+        if network_receiver_task is not None and network_receiver_task.done() and not network_receiver_task.cancelled():
+            network_receiver_task.result()
+        from .mutation_guard import require_optimizer_healthy
+        require_optimizer_healthy(optimizer)
+        mixer=getattr(args,'_v65_mixer',None)
+        if mixer is not None:
+            require_optimizer_healthy(getattr(mixer,'critic_optim',None))
+
     async def seal_if_needed():
         nonlocal local_steps,emitted,optimizer,last_local_seal_ms,last_local_lock_ms,last_local_stages_ms,last_working_save_ms
-        nonlocal _wan_cadence_target
-        if not local_steps: return
+        nonlocal _wan_cadence_target,_wan_cadence_floor,partial_selected,wan_last_egress
+        check_live_mutations()
+        if not local_steps: return True
         # Only unfinished accumulation needs one final optimizer step.
         if pending[0]:
             def finish_optimizer_step():
                 with adapter.lock:
-                    from .mixed_learning_v65 import clip_actor_grads
-                    clip_actor_grads(adapter,args)
-                    optimizer.step();optimizer.zero_grad(set_to_none=True)
+                    from .accumulation import commit_actor_window
+                    commit_actor_window(adapter,optimizer,args,pending[0])
             await model_task(finish_optimizer_step,device=execution_device(args),model=model)
             pending[0]=0
+            mps_replay.reset()
         seal_started=time.monotonic()
-        async with inbound_commit_lock:
-            last_local_lock_ms=(time.monotonic()-seal_started)*1000
-            wire=await engine.seal_local_responsive(1,dtype=args.wire_dtype,
-                                                    max_wire_bytes=args.max_patch_mb*1024**2)
+        # A prepared local update can be tens of MiB.  The earlier per-step
+        # 512-MiB check does not guarantee room for this *signed* append.
+        # The append's preflight raises DiskPressureError BEFORE any durable
+        # insert; do not let it unwind the whole P2P worker or drop this update.
+        # Re-export only after enough space exists, without making another
+        # optimizer step or changing the local sequence number.
+        seal_disk_wait_logged=0.
+        estimated_wire=max(8*1024**2,
+            min(int(args._effective_patch_bytes),
+                int(adapter.counts().get('patch',0))*8 + 8*1024**2))
+        while True:
+            try:
+                async with inbound_commit_lock:
+                    check_live_mutations()
+                    last_local_lock_ms=(time.monotonic()-seal_started)*1000
+                    wire=await engine.seal_local_responsive(1,dtype=args.wire_dtype,
+                                                            max_wire_bytes=args._effective_patch_bytes,
+                                                            selected_targets=partial_selected)
+                break
+            except DiskPressureError as exc:
+                estimated_wire=max(estimated_wire,int(getattr(exc,'additional_bytes',0)))
+                recovery=await _storage_budget.recover(force=True)
+                if recovery.get('status') not in ('cooldown','healthy'):
+                    print('KCIA SIGNED SEAL ONLINE GC: '+str(recovery)[:800],flush=True)
+                print(f'KCIA SIGNED SEAL DISK HOLD: {exc}; event retained in local '
+                      'adapter; signed history untouched; waiting for free space',flush=True)
+                from .signed_append_wait_v15049 import wait_for_signed_append_capacity
+                def report_seal_wait(_exc):
+                    nonlocal seal_disk_wait_logged
+                    now=time.monotonic()
+                    if now-seal_disk_wait_logged>=30.:
+                        seal_disk_wait_logged=now
+                        print('KCIA SIGNED SEAL STILL WAITING: insufficient '
+                              'space for pending signed event; keeping peers online',flush=True)
+                    record_telemetry('disk-pressure')
+                ready=await wait_for_signed_append_capacity(
+                    journal.path,reserve_mib=journal.min_free_mib,
+                    additional_bytes=estimated_wire,shutdown=shutdown,
+                    on_hold=report_seal_wait,
+                    on_pressure_async=live_eval_during_disk_hold)
+                if not ready:
+                    print('KCIA SIGNED SEAL DEFERRED ON SHUTDOWN: insufficient '
+                          'capacity; last successfully signed events remain durable',flush=True)
+                    return False
+        _storage_budget.observe_signed_wire(len(wire))
         last_local_seal_ms=(time.monotonic()-seal_started)*1000
         last_local_stages_ms=getattr(engine,'last_local_seal_stages_ms',(0.0,0.0,0.0,0.0))
         block_steps=local_steps
         emitted+=1;local_steps=0
+        # Only the NEXT local training block changes gradient admission.
+        partial_selected=partial_target_indices(
+            len(adapter.groups),args.partial_loha_fraction,emitted+1)
+        apply_training_mask(adapter,partial_selected)
+        if _wan_cadence_enabled:
+            # React immediately to larger patches, but recover after sustained
+            # smaller patches. Never mutate adapter shape or optimizer.
+            _wan_cadence_floor=_wan_floor_tracker.observe(_wan_recommend(
+                parameters=_wan_parameter_count,observed_patch_bytes=len(wire),
+                baseline=_wan_baseline,maximum=max(1024,_wan_baseline)))
         if _wan_bandit is not None:
             # Only count live, authenticated, ready recipients up to the
             # actual push fanout. A room with 8 neighbors but push_fanout=2
             # must NOT be charged for eight copies of every giant LoHA event.
-            from .wan_bandit_v139 import live_push_recipients
+            from .wan_bandit import live_push_recipients
             connected=live_push_recipients(
                 slots,fanout=getattr(args,'push_fanout',PUSH_FANOUT_DEFAULT),
                 now=time.monotonic(),peer_timeout=args.peer_timeout)
-            # Handle RTC channel replacement/disconnect without losing the
-            # original node's traffic or treating its counters as zero.
-            observed_egress=wire_egress_tracker.poll(slots)
+            # Account for actual charged gossip bursts, including partial
+            # transfers and retired channels, not only completed sends.
+            current_egress=gossip_budget.traffic_bytes['gossip']
+            observed_egress=current_egress-wan_last_egress
+            wan_last_egress=current_egress
+            next_minimum=runtime_publish_floor()
             valid=_wan_bandit.observe(steps=block_steps,signed_bytes=len(wire),
                                       inbound_applied=inbound_pipeline.applied,
                                       recipients=connected,
-                                      measured_egress_bytes=observed_egress)
+                                      measured_egress_bytes=observed_egress,minimum=next_minimum)
             next_steps=_wan_bandit.selected
             if next_steps!=_wan_cadence_target:
                 print(f'KCIA WAN BANDIT updated_steps={next_steps} '
@@ -1941,24 +2859,25 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                       f'valid_observation={valid} samples={_wan_bandit.samples} '
                       f'patch_mib={len(wire)/(1024**2):.2f}',flush=True)
         elif _wan_cadence_enabled:
-            new_target=_wan_recommend(parameters=_wan_parameter_count,
-                        observed_patch_bytes=len(wire),baseline=_wan_baseline,
-                        maximum=max(1024,_wan_baseline))
+            new_target=_wan_cadence_floor
             if new_target!=_wan_cadence_target:
                 print(f'KCIA WAN AUTO CADENCE updated_steps={new_target} '
                       f'patch_bytes={len(wire)} previous={_wan_cadence_target}',flush=True)
             _wan_cadence_target=new_target
         if engine.should_reinitialize(emitted):
-            # _apply_checked committed delta and deterministically refreshed
-            # local factors+anchors as part of this durable signed event.
-            # AdamW moments refer to the OLD factor coordinates: drop them.
-            old_optimizer=optimizer
-            optimizer=new_optimizer()
+            # The signed event has already merged the committed delta and
+            # deterministically refreshed factors/anchors. Factor Parameters
+            # retain their identity, so the optimizer can stay attached.
+            # v150.32: do NOT reconstruct AdamW/LoRA-Muon/DiskAdamW here.
+            # Keep step, exp_avg, exp_avg_sq, and optimizer-specific state.
+            # These moments refer to the previous factor coordinates: this
+            # is explicitly a continuity policy, NOT an exact geometric
+            # transport of the moment tensors into the new factor basis.
+            # In particular, signed event replay remains independent of these
+            # local-only moments. Clear completed gradients only.
             optimizer.zero_grad(set_to_none=True)
-            # Snapshot writer reads only immutable reflinks after capture.
-            if hasattr(old_optimizer,'close'):old_optimizer.close()
-            print(f'RELORA REFRESH event={emitted} factors=reset optimizer=reset '
-                  f'base=preserved',flush=True)
+            print(f'RELORA REFRESH event={emitted} factors=reset '
+                  f'optimizer=preserved moments=preserved base=preserved',flush=True)
         nonlocal_optimizer[0]=optimizer
         # The signed event is durable independently. Optimizer moments are
         # local-only; persist them less frequently than large signed updates.
@@ -1967,13 +2886,16 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         if emitted % getattr(args,'working_save_every',10) == 0:
             from .localprogress import _tip
             async with inbound_commit_lock:
+                check_live_mutations()
                 tip=_tip(journal)
                 mixer=getattr(args,'_v65_mixer',None)
                 if _v75_paired_active and mixer is not None and mixer.critic is not None:
-                    await paired_saver.checkpoint(journal,adapter,optimizer,mixer,0,journal_tip=tip)
+                    await paired_saver.checkpoint(journal,adapter,optimizer,mixer,0,
+                                                   journal_tip=tip,memory_guard=resource_guard)
                     last_working_save_ms=paired_saver.disk_ms
                 else:
-                    await working_saver.checkpoint(journal,adapter,optimizer,0,journal_tip=tip)
+                    await working_saver.checkpoint(journal,adapter,optimizer,0,journal_tip=tip,
+                                                    memory_guard=resource_guard)
                     last_working_save_ms=working_saver.disk_ms
         await fanout(wire)
         # A local materialization does NOT prune active signed gossip history.
@@ -1983,6 +2905,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             await save_fast_resume_cache()
         record_telemetry(force=True)
         print(f'elastic local event={emitted}, living={living_count()}, active={active_count()}, bytes={len(wire)}',flush=True)
+        return True
 
     async def save_fast_resume_cache():
         from .fast_resume_v85 import save as save_committed_base
@@ -1992,9 +2915,21 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             # event-loop thread. The model worker only serializes tensors and
             # must never call journal/carry SQLite methods (v98 fix).
             async with inbound_commit_lock:
+                check_live_mutations()
                 point=journal.fast_resume_cursor()
                 carry_point=(carry_archive.journal.fast_resume_cursor()
                              if carry_archive is not None else None)
+                # No signed changes means that a confirmed ORIGINAL GENESIS
+                # FOUNDER can reload the pinned genesis instead of spending
+                # ~2 GiB on an identical optional fast-resume copy.  This
+                # must NOT be applied to peers admitted via a full snapshot:
+                # their zero-event base may be the sole durable newer state.
+                from .disk_budget_v15043 import can_skip_empty_founder_resume
+                founder=journal.db.execute(
+                    "SELECT value FROM meta WHERE name='genesis_founder_v15043'").fetchone()
+                if can_skip_empty_founder_resume(point,carry_point,
+                                                  bool(founder and founder[0]=='1')):
+                    return
                 await model_task(
                     save_committed_base,journal,engine,device=execution_device(args),model=model,
                     max_state_bytes=args.max_state_gb*1024**3,
@@ -2041,6 +2976,12 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         current = journal.fast_resume_cursor()
         carried = (carry_archive.journal.fast_resume_cursor()
                    if carry_archive is not None else None)
+        from .disk_budget_v15043 import can_skip_empty_founder_resume
+        founder=journal.db.execute(
+            "SELECT value FROM meta WHERE name='genesis_founder_v15043'").fetchone()
+        if can_skip_empty_founder_resume(current,carried,
+                                         bool(founder and founder[0]=='1')):
+            return
         covered = (p is not None and p.get('genesis') == journal.genesis and
                    p.get('cursor') == current and
                    ((p.get('carry') is None and carried is None) or
@@ -2054,9 +2995,15 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         last_autosave_resume_attempt[0] = stamp
         await save_fast_resume_cache()
 
-    async def loop_stall_watchdog(stop, *, period=1.0, warn_after=4.0):
-        """Expose real asyncio starvation instead of blaming peer churn."""
+    async def loop_stall_watchdog(stop, *, period=.5, warn_after=.75):
+        """Spot ICE/DTLS scheduling stalls early, with bounded log volume.
+
+        A missed consent check can kill a functioning peer even though signed
+        model traffic is healthy. This is diagnostic: we never alter aiortc's
+        consent/authentication policy or fake a successful heartbeat.
+        """
         before=time.monotonic()
+        last_warning=float('-inf')
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(),timeout=period)
@@ -2064,9 +3011,11 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             except asyncio.TimeoutError:
                 pass
             current=time.monotonic()
-            lag=current-before-period
-            if lag>warn_after:
-                log.warning('TRAINER EVENT LOOP STALL %.2fs; WebRTC/signaling timers delayed',lag)
+            lag=max(0.0,current-before-period)
+            if lag>warn_after and (current-last_warning>=15.0 or lag>4.0):
+                log.warning('TRAINER EVENT LOOP STALL %.3fs; RTC ICE consent and '
+                            'signed gossip timers may be delayed',lag)
+                last_warning=current
             before=current
 
     async def heartbeat_daemon():
@@ -2074,39 +3023,65 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                               interval=args.heartbeat_interval,
                               peer_timeout=args.peer_timeout)
 
-    async def stop_slot(slot:PeerSlot):
+    async def stop_slot(slot:PeerSlot, *, preserve_completed=False):
         """Retire an RTC generation without blocking every other live peer.
 
         aiortc.close() can itself await ICE/SCTP shutdown. Keep the retirement
         tracked; do not start a new generation until the previous one has
-        closed (or its bounded cleanup deadline has elapsed). A stop/start
+        closed. A slow cleanup keeps only this slot unavailable. A stop/start
         racing with a callback cannot revive a stale slot.node.
         """
         previous=slot.task
+        previous_node=slot.node
         slot.task=None
         slot.node=None
         if previous is None:
+            if previous_node is not None:
+                previous_node.retire_receive(preserve_completed=preserve_completed)
             return
         previous.cancel()
-        if slot.retiring is not None and not slot.retiring.done():
-            # Normally impossible: a slot cannot reconnect while retiring.
-            # Do not let two stale connections outlive a new generation.
-            await asyncio.wait({slot.retiring},timeout=.1)
+        prior_retirement=slot.retiring
         async def retire():
             try:
                 done,pending=await asyncio.wait({previous},timeout=15.)
                 if pending:
-                    log.warning('RTC peer %s teardown exceeded 15s; abandoning stuck generation',slot.peer)
-                    previous.cancel()
-                else:
-                    await asyncio.gather(previous,return_exceptions=True)
+                    log.warning('RTC peer %s teardown exceeded 15s; waiting for old generation',slot.peer)
+                await await_worker_boundary(asyncio.gather(
+                    *([prior_retirement] if prior_retirement is not None else []),
+                    previous,return_exceptions=True))
             except asyncio.CancelledError:
-                previous.cancel()
+                # Do not abandon a worker on repeated teardown cancellation.
+                await await_worker_boundary(asyncio.gather(
+                    *([prior_retirement] if prior_retirement is not None else []),
+                    previous,return_exceptions=True))
                 raise
         slot.retiring=asyncio.create_task(retire(),name='rtc-retire-'+slot.peer)
+        if previous_node is not None:
+            previous_node.retire_receive(preserve_completed=preserve_completed)
         # Fast close finishes inline. A slow one is supervised, not awaited by
         # the entire training/gossip loop.
         await asyncio.wait({slot.retiring},timeout=.05)
+
+    # This feature is intentionally opt-in: a TURN relay may be slower or
+    # unavailable on restrictive hosts. Keep the currently working direct path
+    # unless three authenticated sub-90-second disconnections recur.
+    relay_fallback_env=os.environ.get('KCIA_RTC_RELAY_FALLBACK','0').strip().lower()
+    if relay_fallback_env not in ('0','1','false','true'):
+        raise ValueError('KCIA_RTC_RELAY_FALLBACK must be 0/1 or false/true')
+    relay_fallback_enabled=relay_fallback_env in ('1','true')
+
+    def note_transport_disconnected(slot:PeerSlot, node:ElasticNode, now:float) -> None:
+        if node.last_authenticated_at <= 0 or not node.connected_since:
+            return
+        authenticated_seconds=max(0.0,now-node.last_authenticated_at)
+        slot.retry_path.disconnected(now=now,
+                                     authenticated_seconds=authenticated_seconds,
+                                     was_relay=node.turn_only)
+        if relay_fallback_enabled and authenticated_seconds < 90:
+            log.info('RTC PATH HEALTH peer=%s age=%.1fs direct_short_drops=%d '
+                     'relay_cooldown_s=%.1f',slot.peer,authenticated_seconds,
+                     slot.retry_path.recent_direct_drops,
+                     max(0.,slot.retry_path.relay_cooldown_until-now))
 
     def retry_delay(slot:PeerSlot) -> float:
         # Per-direction deterministic jitter prevents symmetric peer resets.
@@ -2139,6 +3114,13 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 if slot.task: await stop_slot(slot)
                 continue
             node=slot.node
+            # Authentication failures must not be reclassified as transient
+            # negotiation/heartbeat timeouts while the signaling task unwinds.
+            if slot.task and node is not None and isinstance(node.last_error,HandshakeError):
+                slot.blocked_reason=str(node.last_error)
+                await stop_slot(slot)
+                print(f'PEER BLOCKED peer={slot.peer} error={slot.blocked_reason}',flush=True)
+                continue
             # A closed DataChannel is terminal even when the Mummy signaling
             # socket is still open. Do not wait for the initial 120s ICE
             # negotiation timeout before releasing this stale peer task.
@@ -2146,6 +3128,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     and not isinstance(node.last_error, HandshakeError)):
                 log.warning('peer %s SCTP DataChannel closed; scheduling reconnect: %s',
                             slot.peer, node.last_error or 'remote closed channel')
+                note_transport_disconnected(slot,node,now)
                 await stop_slot(slot)
                 slot.retries=min(slot.retries+1,6)
                 slot.retry_after=now+retry_delay(slot)
@@ -2197,6 +3180,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     error=slot.task.exception()
                     if error:log.warning('peer %s disconnected: %s',slot.peer,error)
                 fatal=slot.node.last_error if slot.node is not None else None
+                if node is not None and not isinstance(fatal,HandshakeError):
+                    note_transport_disconnected(slot,node,now)
                 await stop_slot(slot)
                 if isinstance(fatal,HandshakeError):
                     slot.blocked_reason=str(fatal)
@@ -2213,20 +3198,39 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                         raise RuntimeError('Detected another room peer, but aiortc is missing '
                                            'from this training Python environment. '
                                            'Install with: python -m pip install aiortc')
+                probe_relay=(room_only and not getattr(args,'relay_only',False) and
+                    slot.retry_path.next_relay(now=now,enabled=relay_fallback_enabled))
+                if probe_relay:
+                    log.warning('RTC PATH FALLBACK peer=%s three short authenticated drops; '
+                                'testing TURN-only for this reconnect',slot.peer)
                 node=ElasticNode((lobby.active_url if room_only and lobby.online else args.ws),slot.room,args.token,origin=args.peer_id,
+                    turn_only=probe_relay, gossip_budget=gossip_budget, receive_budget=receive_budget, send_budget=send_budget,
                     remote=slot.peer,genesis=genesis,unsafe=args.unsafe_unsigned,
-                    max_bytes=args.max_patch_mb*1024**2, signer=signer,
+                    max_bytes=args._effective_patch_bytes, signer=signer,
                     verifier=trusted.get(slot.peer),
                     public_key=room_pub if room_only else None,
                     on_authenticated=accept_authenticated_peer if room_only else None,
                     snapshot_store=snapshot_store if room_only else None,
                     snapshot_offer_store=outgoing_store if room_only else None,
                     enable_generation=(generation_committee is not None or auto_committee is not None),
+                    enable_delta_first=delta_live_enabled,
                     generation_root=root_genesis if (generation_committee is not None or auto_committee is not None) else None,
                     snapshot_recv=snapshot_recv if room_only else None,
-                    snapshot_limit=args.max_state_gb*1024**3)
+                    snapshot_limit=args.max_state_gb*1024**3,
+                    genesis_bootstrap=(dict(
+                        room=args.room_id,manifest_sha=manifest_digest(room_manifest),
+                        manifest_data=room_manifest,genesis_input=genesis_input,
+                        attestation=genesis_attestation,
+                        source_file=Path(args.state_base) if genesis_attestation is not None else None,
+                        destination=(Path(str(args.journal)+'.genesis-incoming')
+                            if (getattr(args,'auto_state',False) and bootstrap.fresh_join
+                                and journal.count()==0 and not persisted_ready)
+                            else None),
+                        max_bytes=args.max_state_gb*1024**3)
+                        if room_only and args.state_base and 'generation' in room_manifest else None))
                 node.lookup_requested_event=journal.get
                 node.lookup_requested_event_async=journal.get_async
+                node.lookup_requested_event_size=journal.wire_size
                 slot.node=node
                 slot.started_at=now
                 slot.task=asyncio.create_task(node.run(),name='elastic-'+slot.peer)
@@ -2240,6 +3244,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         if node.verified_at == 0:
             return False
         link=node.snapshot_link
+        offer_token=link.offer_token()
+        request_id=node.snapshot_pending_id
         if link.session.local_data is not None and not link.session.acked_local:
             # Never spin forever ignoring retry requests. The receiver also
             # checks progress, then reconnects to resume cached shards.
@@ -2256,8 +3262,10 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         node.snapshot_tx_stage='exporting'
         print(f'SNAPSHOT EXPORT START peer={slot.peer}',flush=True)
         # Seal every local step before capturing the full effective model.
-        await seal_if_needed()
+        if not await seal_if_needed():
+            return False
         async with inbound_commit_lock:
+            check_live_mutations()
             tip,count,cutoffs=snapshot_inventory(journal)
             from .shards import export_state_sharded
             # Include the snapshot shard layout in the immutable offer name.
@@ -2266,7 +3274,20 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             offer_tag=hashlib.sha256(f'{tip}:{args.shard_mb}'.encode('ascii')).hexdigest()[:16]
             path=outgoing_manifests/f'offer-{args.peer_id}-{count}-{offer_tag}.fmanifest'
             path.parent.mkdir(parents=True,exist_ok=True)
-            if not path.exists():
+            # A manifest is NOT proof that its content-addressed blobs still
+            # exist. In particular, a previous outgoing-offer GC/restart can
+            # leave a manifest with missing or damaged local objects. Never
+            # advertise it until ALL referenced hashes verify. Rebuild from
+            # the current model under the existing journal/weight boundary.
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise PatchError('outgoing manifest must be a regular non-symlink file')
+            prepared=None
+            if path.is_file():
+                try:
+                    prepared=await link.prepare_offer(path,store=outgoing_store,verify_objects=True)
+                except (PatchError,OSError,ValueError) as exc:
+                    log.warning('outgoing snapshot incomplete; re-export: %s',exc)
+            if prepared is None:
                 # Exporting a full model needs a new disk-resident copy, even
                 # with deduplicated sharding. Never consume journal reserve.
                 from .shard_runtime import effective_state_sources
@@ -2288,13 +3309,21 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                      model_id=adapter.model_id,revision=adapter.revision,
                      peer_id=args.peer_id,seq=count,adapter=adapter,
                      shard_bytes=args.shard_mb*1024**2,max_state_bytes=args.max_state_gb*1024**3,device=execution_device(args))
-            # Do not allocate a potentially 96 MiB manifest merely to hash it.
-            with path.open('rb') as manifest_stream:
-                digest=hashlib.file_digest(manifest_stream,'sha256').hexdigest()
+                # Verify the rebuilt export before advertising it.
+                prepared=await link.prepare_offer(path,store=outgoing_store,verify_objects=True)
+            # The boundary digest is computed from the exact bytes to be sent.
+            digest=prepared[2]
+        if (slot.node is not node or node.snapshot_link is not link or
+                node.snapshot_pending_id!=request_id or not link.offer_token_valid(offer_token)):
+            return False
         if not await send_snapshot_boundary(node, digest, tip, count, cutoffs):
             print(f'SNAPSHOT TIP BACKPRESSURE peer={slot.peer}: retry pending',flush=True)
             return False
-        node.snapshot_link.offer(path,signer)
+        if (slot.node is not node or node.snapshot_link is not link or
+                node.snapshot_pending_id!=request_id or not link.offer_token_valid(offer_token)):
+            return False
+        link.publish_prepared_offer(prepared,signer,store=outgoing_store,token=offer_token)
+        node.snapshot_offered_boundary=(digest,tip,count,dict(cutoffs))
         if os.environ.get('KCIA_SNAPSHOT_PRIORITY','0') == '1':
             snapshot_pilot_holds.setdefault(slot.peer,loop.time())
         node.control('snapshot-status', request_id=node.snapshot_pending_id,
@@ -2312,6 +3341,33 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     auto_roster_discovery_started=loop.time()
     auto_roster_last_change=auto_roster_discovery_started
     auto_roster_last_members=None
+    async def queue_auxiliary_repair(node, lane_journal, requests):
+        # Validate the whole request before any disk reads. Auxiliary lanes
+        # still use the normal send queue, but the transient read itself is
+        # charged against the shared repair pool, including cancellation.
+        from .core import PEER_ID
+        if not isinstance(requests,list) or len(requests)>16:
+            raise PatchError('invalid auxiliary NEED list')
+        for entry in requests:
+            if (not isinstance(entry,list) or len(entry)!=2 or
+                not isinstance(entry[0],str) or not PEER_ID.fullmatch(entry[0]) or
+                type(entry[1]) is not int or not 1<=entry[1]<2**63):
+                raise PatchError('invalid auxiliary NEED identity')
+        for origin,seq in dict.fromkeys(map(tuple,requests)):
+            size=lane_journal.wire_size(origin,seq)
+            if size is None:continue
+            if not 0<size<=node.max_bytes or not allow_speculative_push(node,size):continue
+            if not send_budget.reserve_repair(size):break
+            try:
+                wire=await await_worker_boundary(asyncio.ensure_future(lane_journal.get_async(origin,seq)))
+                if wire is None:continue
+                if not isinstance(wire,bytes) or len(wire)!=size:
+                    raise PatchError('auxiliary NEED size mismatch')
+                if not node.try_enqueue(wire):break
+            finally:
+                wire=None
+                send_budget.release_repair(size)
+
     async def read_peer_events():
         nonlocal carry_relay,auto_roster_last_change,auto_roster_last_members
         if auto_committee is not None:
@@ -2359,7 +3415,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 carry_relay=AdjacentEpochCarryGossip(
                     source_genesis=source.genesis,source_journal=source,
                     spool=epoch_dir/'carry-spool',carry_archive=carry_archive,
-                    max_event=min(args.max_patch_mb*1024**2,16*1024**2))
+                    max_event=args._effective_patch_bytes)
             if auto_committee.wire is not None:
                 now=loop.time()
                 for ps in slots.values():
@@ -2404,13 +3460,85 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     nd.last_rollout_frontier=now
         for slot in list(slots.values()):
             node=slot.node
-            if node is None or slot.disabled: continue
+            if node is None: continue
+            if node._framer is not None:
+                node._framer.expire_idle(time.monotonic())
+            if slot.disabled: continue
             if generation_bridge is not None:
                 for _ in range(16):
                     if node.generation_controls.empty():break
                     kind, fields=node.generation_controls.get_nowait()
                     try:
-                        if kind=='generation-compact-snapshot-request':
+                        if kind=='generation-compact-delta-request':
+                            if not (delta_live_enabled and node.remote_supports_delta_first
+                                    and generation_compact_ledger is not None
+                                    and node.snapshot_link is not None):
+                                continue
+                            epoch=fields['epoch'];manifest_sha=fields['manifest']
+                            local_proposal=None
+                            cert=generation_compact_ledger.certified_epoch(epoch)
+                            if cert is not None:
+                                local_proposal=cert['proposal']
+                            else:
+                                from .pending_snapshot_v90 import verified_pending_candidate
+                                local_proposal=verified_pending_candidate(
+                                    generation_compact_control,generation_compact_ledger,
+                                    epoch,manifest_sha)
+                            if local_proposal is None or local_proposal['manifest']!=manifest_sha:
+                                continue
+                            candidate=delta_candidate_path(delta_root,local_proposal)
+                            if not candidate.is_dir() or candidate.is_symlink():continue
+                            if any(not t.done() for t in delta_send_tasks):continue
+                            async def transmit_delta(link,proposal,source):
+                                from .epoch_delta_carrier_v15048 import export_candidate_carrier
+                                from .epoch_certificate_v46 import CompactEpochLedger
+                                def build():
+                                    ledger=CompactEpochLedger(
+                                        Path(str(args.journal)+'.generation-compact.sqlite3'),
+                                        room=args.room_id,peer=args.peer_id,
+                                        committee=generation_committee,signer=signer,
+                                        trusted=trusted,genesis=root_genesis)
+                                    try:
+                                        verify_received_candidate(ledger,proposal,source,
+                                            views_root=epoch_dir/'checkpoints'/'views',
+                                            incoming=snapshot_recv,snapshot_store=snapshot_store)
+                                    finally:ledger.close()
+                                    carrier=delta_carrier_root/(proposal['manifest']+'.fmanifest')
+                                    store=delta_carrier_root/'store'
+                                    if not carrier.is_file():
+                                        # A candidate carrier temporarily duplicates only
+                                        # compressed deltas, but ENOSPC during a live
+                                        # upload must never starve signed journal writes.
+                                        import shutil
+                                        delta_carrier_root.mkdir(parents=True,exist_ok=True)
+                                        candidate_bytes=sum(p.stat().st_size for p in source.rglob('*')
+                                                            if p.is_file() and not p.is_symlink())
+                                        if shutil.disk_usage(delta_carrier_root).free < candidate_bytes + 512*1024**2:
+                                            raise PatchError('delta carrier deferred: disk reserve <512 MiB')
+                                        export_candidate_carrier(source,store,carrier,
+                                            epoch=proposal['epoch'],manifest_hash=proposal['manifest'],
+                                            peer_id=args.peer_id,shard_bytes=args.shard_mb*1024**2,
+                                            max_total_bytes=args.max_state_gb*1024**3)
+                                    return carrier,store
+                                token=link.offer_token()
+                                delta_retention.pin(proposal['epoch'],proposal['manifest'])
+                                try:
+                                    carrier,store=await await_worker_boundary(asyncio.create_task(asyncio.to_thread(build)))
+                                    # The existing, signed DataChannel and
+                                    # backpressure-enabled ShardSession do the
+                                    # high-rate transport with dedup/reconnect.
+                                    if link.offer_token_valid(token):
+                                        prepared=await link.prepare_offer(carrier,store=store)
+                                        if not link.offer_token_valid(token):return
+                                        link.publish_prepared_offer(prepared,signer,store=store,token=token)
+                                        print(f'KCIA DELTA WEBRTC OFFER epoch={proposal["epoch"]} '
+                                              f'manifest={proposal["manifest"][:16]}',flush=True)
+                                finally:
+                                    delta_retention.unpin(proposal['epoch'],proposal['manifest'])
+                            task=asyncio.create_task(transmit_delta(node.snapshot_link,
+                                    local_proposal,candidate),name='kcia-delta-webrtc-offer')
+                            delta_send_tasks.add(task)
+                        elif kind=='generation-compact-snapshot-request':
                             # BEFORE a quorum cert exists, an authenticated
                             # signed candidate + fenced exporter receipt may
                             # authorize only a bounded data-only STAGING fetch.
@@ -2426,17 +3554,20 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                             if (p is not None and p['manifest']==fields['manifest']
                                     and node.snapshot_link is not None):
                                 path=snapshot_recv/(p['manifest']+'.fmanifest')
+                                source_store=snapshot_store
+                                if not path.is_file() and not path.is_symlink():
+                                    view=epoch_dir/'checkpoints'/'views'/p['manifest']
+                                    old=view/'checkpoint.fmanifest'
+                                    if old.is_file() and not old.is_symlink() and not view.is_symlink():
+                                        path=old;source_store=view
                                 if not path.is_symlink() and path.is_file():
-                                    from .shards import read_manifest,verify_shards,semantic_shard_sha256
-                                    with path.open('rb') as fp:
-                                        digest=hashlib.file_digest(fp,'sha256').hexdigest()
-                                    if digest!=p['manifest']:
-                                        raise PatchError('compact checkpoint manifest corrupted')
-                                    meta=read_manifest(path,max_state_bytes=args.max_state_gb*1024**3)
-                                    await asyncio.to_thread(verify_shards,meta,snapshot_store)
-                                    if semantic_shard_sha256(meta)!=p['semantic']:
-                                        raise PatchError('compact checkpoint semantic mismatch')
-                                    node.snapshot_link.offer(path,signer)
+                                    link=node.snapshot_link
+                                    token=link.offer_token()
+                                    prepared=await link.prepare_offer(path,store=source_store,
+                                        expected_digest=p['manifest'],expected_semantic=p['semantic'],
+                                        verify_objects=True)
+                                    if slot.node is node and node.snapshot_link is link and link.offer_token_valid(token):
+                                        link.publish_prepared_offer(prepared,signer,store=source_store,token=token)
                         elif kind=='generation-snapshot-request':
                             # Exact certified content only; never serve an
                             # arbitrary file path named by the requesting peer.
@@ -2452,17 +3583,18 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                                     candidates.append(Path(args.shard_state_manifest))
                                 for path in candidates:
                                     if not path.is_file() or path.is_symlink():continue
-                                    with path.open('rb') as fp:
-                                        digest=hashlib.file_digest(fp,'sha256').hexdigest()
-                                    if digest!=p['manifest']:continue
-                                    from .shards import read_manifest,verify_shards,semantic_shard_sha256
-                                    meta=read_manifest(path,max_state_bytes=args.max_state_gb*1024**3)
-                                    # The sender's shard store is the same
-                                    # content-addressed cache as the receiver's.
-                                    await asyncio.to_thread(verify_shards,meta,snapshot_store)
-                                    if semantic_shard_sha256(meta)!=p['semantic']:
-                                        raise PatchError('certified snapshot semantic mismatch')
-                                    node.snapshot_link.offer(path,signer)
+                                    link=node.snapshot_link
+                                    token=link.offer_token()
+                                    try:
+                                        prepared=await link.prepare_offer(path,store=snapshot_store,
+                                            expected_digest=p['manifest'],expected_semantic=p['semantic'],
+                                            verify_objects=True)
+                                    except PatchError as exc:
+                                        # A candidate may be a different manifest; try the next.
+                                        if str(exc)=='snapshot offer manifest digest mismatch':continue
+                                        raise
+                                    if slot.node is node and node.snapshot_link is link and link.offer_token_valid(token):
+                                        link.publish_prepared_offer(prepared,signer,store=snapshot_store,token=token)
                                     break
                         elif kind.startswith('generation-carry-'):
                             if carry_relay is not None:
@@ -2475,6 +3607,9 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 if node.snapshot_tip_latch is not None:
                     msg=node.snapshot_tip_latch
                     node.snapshot_tip_latch=None
+                elif node.snapshot_boundary_request_latch is not None:
+                    msg=node.snapshot_boundary_request_latch
+                    node.snapshot_boundary_request_latch=None
                 elif node.snapshot_status_latch is not None:
                     msg=node.snapshot_status_latch
                     node.snapshot_status_latch=None
@@ -2521,6 +3656,18 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                             # retransmission will retry after the key is pinned.
                             if 'not pinned' not in str(ex):
                                 log.warning('invalid epoch evidence from %s: %s',slot.peer,ex)
+                elif typ == 'snapshot-boundary-request':
+                    # Retry only the exact inventory/manifest digest that
+                    # THIS connection already offered. A snapshot-tip is a
+                    # signed statement about a particular journal cut, never
+                    # infer it from a later or unrelated export.
+                    boundary=node.snapshot_offered_boundary
+                    if (boundary is not None and not node.bridge_only and
+                        node.remote_genesis==genesis and
+                        msg.get('manifest_sha256')==boundary[0]):
+                        if await send_snapshot_boundary(node,*boundary):
+                            print(f'SNAPSHOT BOUNDARY RESENT peer={slot.peer} '
+                                  f'manifest={boundary[0][:16]}',flush=True)
                 elif typ == 'snapshot-request':
                     # Already authenticated, ACKed and latched in the aiortc
                     # receive callback. The slow training loop must not be
@@ -2566,91 +3713,78 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                             node.control('critic-need',events=[list(x) for x in needed])
                 elif typ == 'critic-need':
                     if critic_gossip is not None and node.remote_supports_critic:
-                        requests=msg.get('events')
-                        if not isinstance(requests,list) or len(requests)>16:
-                            raise PatchError('invalid critic need list')
-                        from .core import PEER_ID as _v77_PEER_ID
-                        for entry in requests:
-                            if (not isinstance(entry,list) or len(entry)!=2 or
-                                not isinstance(entry[0],str) or not _v77_PEER_ID.fullmatch(entry[0]) or
-                                type(entry[1]) is not int or not 1<=entry[1]<2**63):
-                                raise PatchError('invalid critic need identity')
-                            wire=critic_gossip.journal.get(*entry)
-                            if wire is not None and not node.outgoing.full():
-                                node.outgoing.put_nowait(wire)
+                        await queue_auxiliary_repair(node,critic_gossip.journal,msg.get('events'))
                 elif typ == 'trajectory-frontier':
                     if trajectory_gossip is not None and node.remote_supports_rollout:
                         needed=trajectory_gossip.need(msg.get('heads'),limit=16)
                         if needed:node.control('trajectory-need',events=[list(x) for x in needed])
                 elif typ == 'trajectory-need':
                     if trajectory_gossip is not None and node.remote_supports_rollout:
-                        requests=msg.get('events')
-                        if not isinstance(requests,list) or len(requests)>16:
-                            raise PatchError('invalid trajectory-need list')
-                        from .core import PEER_ID as _v80_PEER_ID
-                        for entry in requests:
-                            if (not isinstance(entry,list) or len(entry)!=2 or
-                                not isinstance(entry[0],str) or not _v80_PEER_ID.fullmatch(entry[0]) or
-                                type(entry[1]) is not int or not 1<=entry[1]<2**63):
-                                raise PatchError('invalid trajectory-need identity')
-                            wire=trajectory_gossip.journal.get(*entry)
-                            if wire is not None and not node.outgoing.full():
-                                node.outgoing.put_nowait(wire)
+                        await queue_auxiliary_repair(node,trajectory_gossip.journal,msg.get('events'))
                 elif typ in ('hello-ack','heartbeat'):
                     if controller is not None:
                         controller.observe(slot.peer,msg.get('cap'))
                 else:
-                    raise PatchError('unsupported elastic control')
+                    # This should be unreachable because the signed receive
+                    # callback enforces the FIFO allowlist. Preserve details
+                    # for diagnosing a version-skewed local queue.
+                    raise PatchError('unsupported elastic control type: '
+                                     + str(typ)[:64])
             # Never await signature verification / tensor application / disk IO
             # here: keep network and local training responsive to incoming data.
             for _ in range(16):
                 if node.incoming.empty() or inbound_pipeline.queue.full():
                     break
                 wire=node.incoming.get_nowait()
-                if not isinstance(wire,bytes):
-                    raise PatchError('nonbinary elastic event')
-                if wire.startswith((b'KTR82\0',b'KCP82\0')):
-                    if trajectory_gossip is None or not node.remote_supports_rollout:
-                        raise PatchError('unexpected v81 trajectory/checkpoint frame')
-                    async with critic_step_lock:
-                        with adapter.lock:
-                            fresh=trajectory_gossip.ingest(wire)
-                    if fresh:
-                        for ps in slots.values():
-                            other=ps.node
-                            if (ps.peer!=slot.peer and other is not None and
-                                    other.remote_supports_rollout and other.verified_at and
-                                    not other.outgoing.full() and not other.bridge_only):
-                                other.outgoing.put_nowait(wire)
-                    continue
-                if wire.startswith(b'KTR80\0') and trajectory_gossip is not None:
-                    raise PatchError('v81 room rejects unsigned-checkpoint v80 trajectory')
-                if wire.startswith(b'KVC78\0'):
-                    if trajectory_gossip is not None:
-                        raise PatchError('v81 rollout room must not ingest old Critic parameter deltas')
-                    if critic_gossip is None or not node.remote_supports_critic:
-                        raise PatchError('unexpected signed Critic frame in a non-v78 room')
-                    async with critic_step_lock:
-                        with adapter.lock:
-                            applied=critic_gossip.ingest(wire)
-                    if applied:
-                        # Relay on the same bounded RTC queues. A missed
-                        # broadcast is recovered via critic-frontier/need.
-                        for ps in slots.values():
-                            other=ps.node
-                            if (ps.peer!=slot.peer and other is not None and
-                                    other.remote_supports_critic and other.verified_at and
-                                    not other.outgoing.full() and not other.bridge_only):
-                                other.outgoing.put_nowait(wire)
-                    continue
-                if not inbound_pipeline.submit(slot.peer,wire):
-                    # The byte budget can reject an item even while the
-                    # queue has free *slots*. Retain its exact signed bytes
-                    # in the source's bounded receive queue for a later tick.
-                    # No await occurs between get and put, so the freed queue
-                    # slot cannot be stolen by another event-loop callback.
-                    node.incoming.put_nowait(wire)
-                    break
+                node.incoming.task_done()
+                try:
+                    if not isinstance(wire,bytes):
+                        raise PatchError('nonbinary elastic event')
+                    if wire.startswith((b'KTR82\0',b'KCP82\0')):
+                        if trajectory_gossip is None or not node.remote_supports_rollout:
+                            raise PatchError('unexpected v81 trajectory/checkpoint frame')
+                        async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                            # This path only verifies bytes and commits the auxiliary
+                            # journal; no model lock is needed across the worker await.
+                            fresh=await trajectory_gossip.ingest_responsive(wire)
+                        if fresh:
+                            for ps in slots.values():
+                                other=ps.node
+                                if (ps.peer!=slot.peer and other is not None and
+                                        other.remote_supports_rollout and other.verified_at and
+                                        allow_speculative_push(other,len(wire)) and not other.bridge_only):
+                                    other.try_enqueue(wire)
+                        continue
+                    if wire.startswith(b'KTR80\0') and trajectory_gossip is not None:
+                        raise PatchError('v81 room rejects unsigned-checkpoint v80 trajectory')
+                    if wire.startswith(b'KVC78\0'):
+                        if trajectory_gossip is not None:
+                            raise PatchError('v81 rollout room must not ingest old Critic parameter deltas')
+                        if critic_gossip is None or not node.remote_supports_critic:
+                            raise PatchError('unexpected signed Critic frame in a non-v78 room')
+                        async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                            with adapter.lock:
+                                applied=critic_gossip.ingest(wire)
+                        if applied:
+                            # Relay on the same bounded RTC queues. A missed
+                            # broadcast is recovered via critic-frontier/need.
+                            for ps in slots.values():
+                                other=ps.node
+                                if (ps.peer!=slot.peer and other is not None and
+                                        other.remote_supports_critic and other.verified_at and
+                                        allow_speculative_push(other,len(wire)) and not other.bridge_only):
+                                    other.try_enqueue(wire)
+                        continue
+                    if not inbound_pipeline.submit(slot.peer,wire):
+                        # The byte budget can reject an item even while the
+                        # queue has free *slots*. Retain its exact signed bytes
+                        # in the source's bounded receive queue for a later tick.
+                        # No await occurs between get and put, so the freed queue
+                        # slot cannot be stolen by another event-loop callback.
+                        node.incoming.put_nowait(wire)
+                        break
+                finally:
+                    del wire
 
     async def inbound_committed(info,wire,source_peer,was_applied):
         # An event may arrive from any relay. A verified receipt satisfies all
@@ -2686,10 +3820,11 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         carry_relay=AdjacentEpochCarryGossip(source_genesis=relay_genesis,
             source_journal=relay_source,spool=epoch_dir/'carry-spool',
             carry_archive=carry_archive,
-            max_event=min(args.max_patch_mb*1024**2,16*1024**2))
+            max_event=args._effective_patch_bytes)
+        startup.defer("carry relay", carry_relay.close_async)
 
     from .async_ingest import AsyncInboundPipeline
-    engine.max_wire_bytes=args.max_patch_mb*1024**2
+    engine.max_wire_bytes=args._effective_patch_bytes
     inbound_pipeline=AsyncInboundPipeline(engine,inbound_committed,
         max_queue=getattr(args,'inbound_queue',32),commit_lock=inbound_commit_lock,
         carry_archive=carry_archive)
@@ -2713,6 +3848,16 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     auto_epoch_candidate={}
     auto_epoch_prepared={}
     epoch_writer_frozen=False
+    # On Apple Metal do NOT allocate a second 0.8B model in either GPU or
+    # unified CPU memory. The successor is a verified on-disk checkpoint and
+    # authenticated raw Carry until the old writer has been irrevocably
+    # fenced. The single live model is rehydrated in-place at that boundary.
+    single_resident_epoch=(str(actor_device).startswith('mps') and
+        os.environ.get('KCIA_MPS_SINGLE_RESIDENT_EPOCH','1')!='0')
+    if single_resident_epoch:
+        print('KCIA EPOCH SINGLE RESIDENT enabled: staged shards + signed '
+              'carry only; in-place certified switch AFTER old writer fence '
+              '(restart required on any post-fence error)',flush=True)
     original_epoch=epoch_boot.epoch if epoch_boot is not None else 0
     original_checkpoint=epoch_boot.manifest_hash if epoch_boot is not None else root_genesis
     trainer_router=TrainerStepRouter(TrainerGeneration(original_epoch,genesis,
@@ -2723,11 +3868,84 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         # merely incomplete during its first preparation attempt.
         already=auto_epoch_prepared.get(certified_genesis(proposal))
         if already is not None:return already
+        # For opt-in certified delta-first, convert the compressed local
+        # candidate to ordinary verified Shards BEFORE invoking the existing
+        # v52 step-boundary shadow switch/carry logic. Full manifests remain
+        # the only inputs to the current model loader.
+        if (delta_live_enabled and proposal['epoch']>=2 and
+                generation_compact_ledger is not None):
+            missing_manifest=snapshot_recv/(proposal['manifest']+'.fmanifest')
+            child_delta=delta_candidate_path(delta_root,proposal)
+            if (not missing_manifest.is_file() and child_delta.is_dir()
+                    and not child_delta.is_symlink()):
+                # CompactEpochLedger owns a thread-affine SQLite connection.
+                # Open an independent connection inside the hydration worker.
+                ledger_path=Path(str(args.journal)+'.generation-compact.sqlite3')
+                def hydrate():
+                    from .epoch_certificate_v46 import CompactEpochLedger
+                    from contextlib import closing
+                    with closing(CompactEpochLedger(ledger_path,room=args.room_id,
+                        peer=args.peer_id,committee=generation_committee,signer=signer,
+                        trusted=trusted,genesis=root_genesis)) as ledger:
+                        return restore_certified_candidate(ledger,proposal,child_delta,
+                            views_root=epoch_dir/'checkpoints'/'views',
+                            incoming=snapshot_recv,snapshot_store=snapshot_store)
+                await await_worker_boundary(asyncio.create_task(asyncio.to_thread(hydrate)))
+                print(f'KCIA DELTA-FIRST CERTIFIED HYDRATED epoch={proposal["epoch"]}',flush=True)
         # Existing snapshot receiver delivers all objects by content digest.
         # Stage with hardlinks; no new remote API or untrusted file path.
-        candidate=await asyncio.to_thread(stage_verified_local_view,proposal,
-            root=epoch_dir,incoming=snapshot_recv,objects=snapshot_store,
-            max_state_bytes=args.max_state_gb*1024**3)
+        candidate=await await_worker_boundary(asyncio.create_task(asyncio.to_thread(
+            stage_verified_local_view,proposal, root=epoch_dir,incoming=snapshot_recv,
+            objects=snapshot_store,max_state_bytes=args.max_state_gb*1024**3)))
+        if single_resident_epoch:
+            # This path NEVER calls load_model(): the old GPU model stays the
+            # ONLY resident model until the certified writer boundary. The
+            # source is immutable only within the certified cut; suffix bytes
+            # are staged as original signed events, WITHOUT applying them.
+            from .epoch_deferred_carry_v15056 import DeferredCertifiedCarry
+            next_genesis=certified_genesis(proposal)
+            next_journal_path=epoch_dir/'journals'/f'epoch-{proposal["epoch"]:08d}.sqlite3'
+            if next_journal_path.is_symlink():
+                raise PatchError('unsafe in-place successor journal')
+            next_journal=EventJournal(next_journal_path,next_genesis,
+                max_bytes=args.max_journal_gb*1024**3,
+                sync=getattr(args,'journal_sync','full').upper())
+            archive=None
+            next_optimizer=None
+            try:
+                if next_journal.count():
+                    raise PatchError('uncommitted single-resident journal has updates')
+                archive=CrossEpochCarryArchive(
+                    epoch_dir/'carries'/f'epoch-{proposal["epoch"]:08d}.sqlite3',
+                    source_genesis=journal.genesis,target_genesis=next_genesis,
+                    certified_manifest=proposal['manifest'],epoch=proposal['epoch'],
+                    cutoffs=proposal['cutoffs'])
+                rebaser=DeferredCertifiedCarry(journal,archive,engine,proposal)
+                # A fresh optimizer has no moments and never steps before
+                # publication; the old optimizer is separately retained
+                # until the certified boundary completes.
+                next_optimizer=new_optimizer(adapter,next_genesis)
+                # CRITICAL: This shares ACTIVE parameters, so calling
+                # zero_grad here would erase uncommitted training gradients.
+                # Zeroing is permitted only after the old writer is fenced.
+                result=PreparedEpoch(proposal['epoch'],_epoch_proposal_digest(proposal),
+                    proposal['manifest'],TrainerGeneration(proposal['epoch'],next_genesis,
+                        proposal['manifest'],model,adapter,next_optimizer,next_journal),
+                    candidate.manifest,candidate.store,rebaser)
+                auto_epoch_candidate[next_genesis]=(archive,None,rebaser)
+                auto_epoch_prepared[next_genesis]=result
+                print(f'KCIA EPOCH SINGLE RESIDENT STAGED epoch={proposal["epoch"]} '
+                      'second_gpu_models=0 second_cpu_models=0 source_writer=active '
+                      'signed_history=retained',flush=True)
+                return result
+            except BaseException:
+                from .shutdown_steps import ShutdownSteps
+                steps=ShutdownSteps(log)
+                for label,resource in (("shadow optimizer",next_optimizer),
+                                       ("shadow archive",archive),("shadow journal",next_journal)):
+                    close=getattr(resource,"close",None)
+                    if callable(close): await steps.run(label,close)
+                raise
         fresh_model,fresh_adapter=await model_task(load_model,args,device=execution_device(args))
         await model_task(__import__('patchlib.shards',fromlist=['apply_sharded_effective_state']).apply_sharded_effective_state,
             fresh_model,fresh_adapter,candidate.manifest,candidate.store,
@@ -2739,13 +3957,16 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         next_journal=EventJournal(next_journal_path,next_genesis,max_bytes=args.max_journal_gb*1024**3,
                                   sync=getattr(args,'journal_sync','full').upper())
         archive=None
+        next_optimizer=None
         try:
             if next_journal.count():
                 raise PatchError('uncommitted new epoch journal already contains updates')
             next_engine=ContinualElasticEngine(fresh_adapter,args.peer_id,next_genesis,next_journal,
                 reinit_every=getattr(args,'reinit_every',20),signer=signer,trusted=trusted,
-                unsafe=False,max_delta_rms=args.max_delta_rms,event_public=room_pub)
-            next_engine.max_wire_bytes=args.max_patch_mb*1024**2
+                unsafe=False,max_delta_rms=args.max_delta_rms,event_public=room_pub,
+                max_global_delta_rms=getattr(args,'max_global_delta_rms',1.0),
+                staleness_half_life_events=args.staleness_half_life_events)
+            next_engine.max_wire_bytes=args._effective_patch_bytes
             archive=CrossEpochCarryArchive(epoch_dir/'carries'/f'epoch-{proposal["epoch"]:08d}.sqlite3',
                 source_genesis=journal.genesis,target_genesis=next_genesis,
                 certified_manifest=proposal['manifest'],epoch=proposal['epoch'],
@@ -2762,8 +3983,12 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             auto_epoch_prepared[next_genesis]=result
             return result
         except BaseException:
-            if archive is not None:archive.close()
-            next_journal.close()
+            from .shutdown_steps import ShutdownSteps
+            steps=ShutdownSteps(log)
+            for label,resource in (("shadow optimizer",next_optimizer),
+                                   ("shadow archive",archive),("shadow journal",next_journal)):
+                close=getattr(resource,"close",None)
+                if callable(close): await steps.run(label,close)
             raise
 
     def verify_epoch_local(prepared,proposal):
@@ -2773,9 +3998,18 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
 
     async def freeze_old_epoch(_old):
         nonlocal epoch_writer_frozen,network_receiver_task
+        # Finish earlier certified retirement before changing its active
+        # pointer or closing the successor journal that it verifies.
+        if certified_gc_tasks:
+            await await_worker_boundary(asyncio.gather(
+                *tuple(certified_gc_tasks),return_exceptions=True))
+        if generation_compact_vote_task is not None:
+            await await_worker_boundary(asyncio.gather(
+                generation_compact_vote_task,return_exceptions=True))
         # The main optimizer task calls activate_next ONLY between batches.
         # Seal every partial gradient before preventing future old ingress.
-        await seal_if_needed()
+        if not await seal_if_needed():
+            raise PatchError("cannot hand off epoch: local signed seal deferred")
         # Mark the fence as soon as irreversible source shutdown begins.
         # Any exception before pointer publication now terminates this trainer
         # instead of resuming with a half-closed old inbound pipeline.
@@ -2788,43 +4022,115 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         # stop_slot detaches slot.node, so save the bounded receive queues.
         received_nodes=[(slot.peer,slot.node) for slot in slots.values()
                         if slot.node is not None]
-        await asyncio.gather(*(stop_slot(s) for s in tuple(slots.values())))
-        retire=[s.retiring for s in slots.values() if s.retiring is not None]
-        if retire:await asyncio.gather(*retire)
-        if any(node._channel is not None and node._channel.readyState=='open'
-               for _,node in received_nodes):
-            raise PatchError('old generation WebRTC channel did not close')
-        # Deliver the bounded pending DataChannel queue through the ORIGINAL
-        # signed pipeline; future retransmissions will use carry anti-entropy.
-        for peer,node in received_nodes:
-            while not node.incoming.empty():
-                wire=node.incoming.get_nowait()
-                if not isinstance(wire,bytes):
-                    raise PatchError('malformed old DataChannel event at handoff')
-                if wire.startswith((b'KTR82\0',b'KCP82\0')):
-                    if trajectory_gossip is None:
-                        raise PatchError('unexpected v81 trajectory/checkpoint at epoch handoff')
-                    async with critic_step_lock:
-                        with adapter.lock:
-                            trajectory_gossip.ingest(wire)
-                    continue
-                if wire.startswith(b'KTR80\0') and trajectory_gossip is not None:
-                    raise PatchError('v80 trajectory forbidden in v81 epoch handoff')
-                if wire.startswith(b'KVC78\0'):
-                    if trajectory_gossip is not None:
-                        raise PatchError('old-generation Critic delta in a v81 rollout room')
-                    if critic_gossip is None:
-                        raise PatchError('unexpected Critic frame at epoch handoff')
-                    async with critic_step_lock:
-                        with adapter.lock:
-                            critic_gossip.ingest(wire)
-                    continue
-                while not inbound_pipeline.submit(peer,wire):
-                    await inbound_pipeline.drain()
+        try:
+            await asyncio.gather(*(stop_slot(s,preserve_completed=True) for s in tuple(slots.values())))
+            retire=[s.retiring for s in slots.values() if s.retiring is not None]
+            if retire:
+                _,pending=await asyncio.wait(retire,timeout=15.0)
+                if pending:
+                    raise PatchError('old generation RTC cleanup still running; epoch handoff refused')
+                await asyncio.gather(*retire)
+            if any(node._channel is not None and node._channel.readyState=='open'
+                   for _,node in received_nodes):
+                raise PatchError('old generation WebRTC channel did not close')
+            # Deliver the bounded pending DataChannel queue through the ORIGINAL
+            # signed pipeline; future retransmissions will use carry anti-entropy.
+            for peer,node in received_nodes:
+                while not node.incoming.empty():
+                    wire=node.incoming.get_nowait()
+                    node.incoming.task_done()
+                    try:
+                        if not isinstance(wire,bytes):
+                            raise PatchError('malformed old DataChannel event at handoff')
+                        if wire.startswith((b'KTR82\0',b'KCP82\0')):
+                            if trajectory_gossip is None:
+                                raise PatchError('unexpected v81 trajectory/checkpoint at epoch handoff')
+                            async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                                with adapter.lock:
+                                    trajectory_gossip.ingest(wire)
+                            continue
+                        if wire.startswith(b'KTR80\0') and trajectory_gossip is not None:
+                            raise PatchError('v80 trajectory forbidden in v81 epoch handoff')
+                        if wire.startswith(b'KVC78\0'):
+                            if trajectory_gossip is not None:
+                                raise PatchError('old-generation Critic delta in a v81 rollout room')
+                            if critic_gossip is None:
+                                raise PatchError('unexpected Critic frame at epoch handoff')
+                            async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                                with adapter.lock:
+                                    critic_gossip.ingest(wire)
+                            continue
+                        while not inbound_pipeline.submit(peer,wire):
+                            await inbound_pipeline.drain()
+                    finally:
+                        del wire
+        finally:
+            for _, node in received_nodes:
+                node.retire_receive()
+        if delta_send_tasks or delta_receive_tasks:
+            await await_worker_boundary(asyncio.gather(
+                *tuple(delta_send_tasks | delta_receive_tasks),return_exceptions=True))
         await inbound_pipeline.drain()
         await inbound_pipeline.stop()
         await working_saver.drain()
         await paired_saver.drain()
+
+    async def materialize_epoch_in_place(old,new,prepared,proposal):
+        """ONE MPS model: destructive only after authenticated raw carry + fence.
+
+        If any shard read, Metal allocation, delta replay or optimizer schema
+        check fails, the router remains FATAL, and a new process rebuilds the
+        old model from the unchanged old active pointer and signed journal.
+        """
+        if (not single_resident_epoch or not epoch_writer_frozen or
+                old.model is not new.model or old.adapter is not new.adapter or
+                old.journal is new.journal or old.optimizer is new.optimizer):
+            raise PatchError('unsafe single-resident epoch materialization order')
+        bundle=auto_epoch_candidate.get(new.genesis)
+        if bundle is None or bundle[1] is not None or bundle[2] is not prepared.rebaser:
+            raise PatchError('single-resident successor changed before publication')
+        archive,_,deferred=bundle
+        receipt=deferred.verify_handoff_receipt()
+        source_rowid=old.journal.db.execute(
+            'SELECT COALESCE(MAX(rowid),0) FROM events').fetchone()[0]
+        if receipt['source_rowid']!=source_rowid:
+            raise PatchError('signed old source changed after irreversible writer fence')
+        # Verification and matching certificate have been checked by the
+        # service again immediately before entering this destructive phase.
+        # The model_task serializes mutations with other MPS worker jobs.
+        from .epoch_inplace_model_v15056 import (
+            replace_certified_model_in_place,replay_certified_carry_on_model_worker)
+        def import_on_single_model():
+            return replace_certified_model_in_place(old,new,prepared,archive,
+                max_state_bytes=args.max_state_gb*1024**3)
+        await model_task(import_on_single_model,device=execution_device(args),model=model)
+        # EventJournal.db was created by the EVENT LOOP thread. Reopening or
+        # reading that connection in the dedicated Metal worker is invalid on
+        # CPython SQLite. GPU anchors were already built by the import step.
+        fresh_engine=ContinualElasticEngine(new.adapter,args.peer_id,
+            new.genesis,new.journal,
+            reinit_every=getattr(args,'reinit_every',20),signer=signer,
+            trusted=trusted,unsafe=False,max_delta_rms=args.max_delta_rms,
+            event_public=room_pub,anchors_preinstalled=True,
+            max_global_delta_rms=getattr(args,'max_global_delta_rms',1.0),
+            staleness_half_life_events=args.staleness_half_life_events)
+        fresh_engine.max_wire_bytes=args._effective_patch_bytes
+        async def apply_signed_carry(info,parts):
+            return await model_task(fresh_engine._apply_checked,info,parts,
+                device=execution_device(args),model=model)
+        count=await replay_certified_carry_on_model_worker(
+            archive,fresh_engine,apply_async=apply_signed_carry)
+        def reclaim_mps_cache():
+            import gc
+            gc.collect()
+            if getattr(torch.backends,'mps',None) and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        await model_task(reclaim_mps_cache,device=execution_device(args),model=model)
+        auto_epoch_candidate[new.genesis]=(archive,fresh_engine,deferred)
+        print(f'KCIA EPOCH SINGLE RESIDENT MATERIALIZED epoch={new.epoch} '
+              f'carried={count} gpu_model_copies=1 source_frozen=1 '
+              'signed_history=retained',flush=True)
+        return True
 
     def attest_new_epoch(new,proposal):
         bundle=auto_epoch_candidate.get(new.genesis)
@@ -2841,14 +4147,36 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 "INSERT OR REPLACE INTO meta(name,value) VALUES('initial_ready','1')")
         return True
 
+    live_delta_tasks=set()  # optional read-only archives, never optimizer state
+    retiring_epoch_resources=[]
+    publication_attempted_genesis=None
+
+    async def close_retiring_epoch(label, resource, action):
+        if resource is not None:
+            result=action()
+            if asyncio.iscoroutine(result): await result
+            retiring_epoch_resources.remove((label,resource))
+
+    # The WAL worker owns separate SQLite connections. Do not let publication
+    # close/retire a journal while maintenance still holds one of them.
+    wal_cycle_lock=asyncio.Lock()
+
     async def publish_new_epoch(old,new,proposal):
+        async with wal_cycle_lock:
+            return await publish_new_epoch_locked(old,new,proposal)
+
+    async def publish_new_epoch_locked(old,new,proposal):
         nonlocal model,adapter,optimizer,journal,engine,genesis
-        nonlocal inbound_pipeline,carry_archive,carry_relay,local_steps,emitted
-        nonlocal network_receiver_task,next_checkpoint,epoch_writer_frozen
+        nonlocal inbound_pipeline,carry_archive,carry_relay,local_steps,emitted,partial_selected
+        nonlocal network_receiver_task,next_checkpoint,epoch_writer_frozen,publication_attempted_genesis
+        if publication_attempted_genesis==new.genesis:
+            raise PatchError("partial Epoch publication requires certified restart")
         if not epoch_writer_frozen:
             raise PatchError('cannot publish without frozen old epoch writers')
-        archive,new_engine,_=auto_epoch_candidate.pop(new.genesis)
-        auto_epoch_prepared.pop(new.genesis,None)
+        # Retain the prepared generation until publication succeeds. A
+        # failure before rebinding the active writer must not orphan it.
+        archive,new_engine,_=auto_epoch_candidate[new.genesis]
+        publication_attempted_genesis=new.genesis
         old_archive=carry_archive
         old_relay=carry_relay
         if critic_gossip is not None:
@@ -2862,8 +4190,19 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 # Keep the shared value head while resetting any optimizer
                 # history calculated for a previous Actor epoch.
                 trajectory_gossip.persist()
+        retiring_epoch_resources.extend((label,resource) for label,resource in (
+            ("old carry relay",old_relay),("old carry archive",old_archive),
+            ("old optimizer",old.optimizer),("old journal",old.journal))
+            if resource is not None)
         model,adapter,optimizer,journal=(new.model,new.adapter,new.optimizer,new.journal)
-        if hasattr(old.optimizer,'close'):old.optimizer.close()
+        for slot in slots.values():
+            if slot.node is not None:
+                slot.node.inventory_cursor=0
+                slot.node.frontier_advertisement_cursor=0
+        _storage_budget.journal=journal
+        _online_gc_peer.switch_journal(journal)
+        await close_retiring_epoch('old optimizer',old.optimizer,
+                                   getattr(old.optimizer,'close',lambda:None))
         engine=new_engine;genesis=new.genesis;carry_archive=archive
         if critic_gossip is not None:
             # Keep the independent Critic and its signed history across the
@@ -2871,10 +4210,20 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             args._v65_mixer_adapter=adapter
             critic_gossip.lock=adapter.lock
         local_steps=0;pending[0]=0;emitted=journal.next_seq(args.peer_id)-1
+        mps_replay.reset()
+        mps_replay.last_good_context=None
+        context_pressure.reset_evidence()
+        if _wan_bandit is not None:
+            _wan_bandit.set_training_context(training_context_key(args,genesis))
+        partial_selected=partial_target_indices(
+            len(adapter.groups),args.partial_loha_fraction,emitted+1)
+        apply_training_mask(adapter,partial_selected)
         nonlocal_optimizer[0]=optimizer
         next_checkpoint=(journal.count()//args.checkpoint_every+1)*args.checkpoint_every if args.checkpoint_every else None
-        if old_relay is not None:old_relay.close()
-        if old_archive is not None:old_archive.close()
+        if old_relay is not None:
+            await close_retiring_epoch("old carry relay",old_relay,old_relay.close_async)
+        if old_archive is not None:
+            await close_retiring_epoch("old carry archive",old_archive,old_archive.close)
         if carry_relay is not None:
             class _OldCarryView53:
                 genesis=archive.source_genesis
@@ -2884,7 +4233,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 has=archive.journal.has
             carry_relay=AdjacentEpochCarryGossip(source_genesis=archive.source_genesis,
                 source_journal=_OldCarryView53(),spool=epoch_dir/'carry-spool',
-                carry_archive=archive,max_event=min(args.max_patch_mb*1024**2,16*1024**2))
+                carry_archive=archive,max_event=args._effective_patch_bytes)
         inbound_pipeline=AsyncInboundPipeline(engine,inbound_committed,
             max_queue=getattr(args,'inbound_queue',32),commit_lock=inbound_commit_lock,
             carry_archive=carry_archive)
@@ -2893,7 +4242,9 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         network_receiver_task=asyncio.create_task(network_receiver_loop(),
             name='kcia-network-receiver')
         epoch_writer_frozen=False
-        old.journal.close()
+        await close_retiring_epoch("old journal",old.journal,old.journal.close)
+        auto_epoch_candidate.pop(new.genesis,None)
+        auto_epoch_prepared.pop(new.genesis,None)
         # V88: the durable new epoch pointer has already been published by
         # TrainerStepRouter. Resolve the locally verified QUORUM chain before
         # scheduling any destructive source-log retirement. A failure or
@@ -2918,9 +4269,33 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                                   f'{verified_gc_boot.source_path}',flush=True)
                     except (PatchError,OSError,ValueError,sqlite3.Error) as exc:
                         log.warning('v88 certified old journal GC safely deferred: %s',exc)
-                asyncio.create_task(gc_old_after_swap(),name='kcia-v88-certified-gc')
+                track_certified_gc(gc_old_after_swap(),'kcia-v88-certified-gc')
             except (PatchError,OSError,ValueError,sqlite3.Error) as exc:
                 log.warning('v88 certified source retirement skipped: %s',exc)
+        # Non-blocking, read-only archival of an ALREADY certified v2 pair.
+        # Never start it on the same disk: that would amplify ENOSPC. No
+        # quorum vote, serving behavior, or destructive GC depends on this.
+        delta_dir=getattr(args,'live_delta_archive_dir',None)
+        if delta_dir is not None and new.epoch>=2 and generation_compact_ledger is not None:
+            from .live_delta_archive_v15046 import archive_committed_pair
+            archive_trust={peer:generation_compact_ledger.trusted[peer]
+                for peer in generation_compact_ledger.committee}
+            async def save_committed_delta(epoch=new.epoch):
+                try:
+                    info=await asyncio.to_thread(
+                        archive_committed_pair,
+                        ledger_path=Path(str(args.journal)+'.generation-compact.sqlite3'),
+                        room=args.room_id,genesis=root_genesis,trusted=archive_trust,
+                        epoch=epoch,incoming=snapshot_recv,store=snapshot_store,
+                        archive_root=delta_dir)
+                    print(f'KCIA LIVE DELTA ARCHIVED epoch={epoch} '
+                          f'compressed_bytes={info.get("archive_bytes",0)} '
+                          f'status={info["status"]}',flush=True)
+                except Exception as exc:
+                    log.warning('optional external delta archive deferred: %s',exc)
+            task=asyncio.create_task(save_committed_delta(),name='kcia-v15046-external-delta')
+            live_delta_tasks.add(task)
+            task.add_done_callback(live_delta_tasks.discard)
         print(f'LIVE EPOCH ACTIVATED epoch={new.epoch} genesis={genesis[:16]} '
               f'carried={archive.journal.count()} (new optimizer, journal, WebRTC)',flush=True)
         return True
@@ -2942,7 +4317,9 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             verify_local=verify_epoch_local,
             flush_unpublished=freeze_old_epoch,carry_suffix=carry_complete,
             transport_handoff=publish_new_epoch,attest_journal=attest_new_epoch,
-            old_ingress_frozen=old_frozen)
+            old_ingress_frozen=old_frozen,
+            single_resident_materialize=(materialize_epoch_in_place
+                if single_resident_epoch else None))
 
     async def network_receiver_loop():
         # The trainer awaits model forward/backward in a worker thread.  This
@@ -2959,6 +4336,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 await carry_relay.flush_completed(inbound_pipeline.submit)
             await asyncio.sleep(.003)
 
+    certified_join_last_attempt={}
     async def maybe_install_snapshot():
         nonlocal optimizer, initial_complete
         if bootstrap.snapshot_installed or not bootstrap.fresh_join:
@@ -2966,7 +4344,52 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         from .shards import read_manifest
         for peer,manifest in list(received_snapshots.items()):
             tip=snapshot_tips.get(peer)
-            if tip is None:continue
+            if tip is None:
+                # Distinct transport routes exist: a generation-certified
+                # data-only checkpoint NEVER comes with a v1 snapshot-tip.
+                # The old path waited forever for a tip that may not exist.
+                # A completely NEW member may instead adopt this checkpoint
+                # via its independently verified QUORUM certificate, using a
+                # new generation journal and a crash-atomic pointer. No local
+                # signed history is ever discarded or reinterpreted.
+                ledger=(generation_trainer_ledger if
+                    getattr(args,'generation_v2_trainer',False)
+                    else generation_ledger)
+                if (room_only and ledger is not None and
+                    loop.time()-certified_join_last_attempt.get(peer,-100)>3):
+                    certified_join_last_attempt[peer]=loop.time()
+                    from .certified_cold_join_v15015 import (
+                        promote_certified_join,
+                        CertifiedColdJoinReady)
+                    # Ledger SQLite is bound to this trainer thread. Complete
+                    # shard SHA checks below are offloaded after proof lookup.
+                    from .certified_cold_join_v15015 import certified_proposal_for_manifest
+                    proposal=certified_proposal_for_manifest(ledger,manifest,
+                        original_journal=Path(args.journal),root_genesis=root_genesis,
+                        room=args.room_id)
+                    if proposal is not None:
+                        from types import SimpleNamespace
+                        from .live_epoch_switch_v48 import verify_candidate_files,certified_genesis
+                        from .shards import read_manifest
+                        await asyncio.to_thread(verify_candidate_files,
+                            SimpleNamespace(manifest=manifest,store=snapshot_store),proposal,
+                            max_state_bytes=args.max_state_gb*1024**3)
+                        meta=read_manifest(manifest,max_state_bytes=args.max_state_gb*1024**3)
+                        if meta['model_id']!=adapter.model_id or meta['revision']!=adapter.revision:
+                            raise PatchError('certified cold-join model identity mismatch')
+                        ready=CertifiedColdJoinReady(epoch=proposal['epoch'],
+                            genesis=certified_genesis(proposal),manifest=proposal['manifest'],
+                            room=args.room_id,root_genesis=root_genesis)
+                        # The exact same quorum certificate and all on-disk
+                        # shards are rechecked before the durable pointer.
+                        promote_certified_join(args,ready,signer=signer,
+                            verifier=room_verify,ledger=ledger,
+                            max_state_bytes=args.max_state_gb*1024**3)
+                        print(f'CERTIFIED COLD-JOIN: epoch={ready.epoch} '
+                              f'checkpoint={ready.manifest[:16]} verified; '
+                              'restarting in authenticated successor generation',flush=True)
+                        raise ready
+                continue
             expected_sha,events_digest,event_count,cutoffs=tip
             if received_hashes.get(peer)!=expected_sha:
                 continue  # Tip may describe a newer snapshot; request anew.
@@ -2999,8 +4422,9 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 continue
             # Any durable, unsealed LoHA + AdamW state must be committed before
             # installing a peer baseline so crash recovery cannot lose it.
-            if local_steps:
-                await seal_if_needed()
+            if local_steps or pending[0]:
+                # Caller already owns inbound_commit_lock; never re-enter it.
+                raise PatchError("snapshot install requires sealed local steps")
             # Install verified shards directly: no giant intermediate .fstate
             # and no second whole-model allocation. This runs off the event
             # loop, at the quiescent training boundary established above.
@@ -3013,11 +4437,11 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             # AFTER the snapshot. Covered events must not be double-applied.
             from .elastic import unpack_event
             suffix=0
-            for wire in journal.events():
+            for wire,weight in journal.events_with_weights():
                 origin,meta,_,_=unpack_event(wire,trusted,unsafe=args.unsafe_unsigned)
                 if meta['seq']<=cutoffs.get(origin,0):continue
                 info,parts=engine._check(wire)
-                engine._apply_checked(info,parts)
+                engine._apply_checked(replace(info,mix_weight=weight),parts)
                 suffix+=1
             # Journal remains the complete durable restart authority. On
             # restart, genesis+all signed events reconstruct identical state.
@@ -3028,13 +4452,14 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 for g in adapter.groups:
                     for j,part in enumerate(g.overlay.local.parts):
                         getattr(g.overlay.anchor,f'part{j}').copy_(part.detach())
+            await working_saver.drain()
+            await paired_saver.drain()
             old_optimizer=optimizer
             optimizer=new_optimizer();optimizer.zero_grad(set_to_none=True)
+            await trainer_router.replace_optimizer(old_optimizer, optimizer)
             if hasattr(old_optimizer,'close'):old_optimizer.close()
             nonlocal_optimizer[0]=optimizer
             from .localprogress import _tip
-            await working_saver.drain()
-            await paired_saver.drain()
             await model_task(save_working,journal,adapter,
                 optimizer,0,journal_tip=_tip(journal),device=execution_device(args))
             # The verified model already covers the signed journal cut-off.
@@ -3056,17 +4481,29 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         """Verify full checkpoint bytes and journal cut off the asyncio loop."""
         from .epoch_certificate_v46 import CompactEpochLedger
         import sqlite3
+        from contextlib import closing
+        cut_path=journal.path
         def worker():
             ledger=CompactEpochLedger(Path(str(args.journal)+'.generation-compact.sqlite3'),
                 room=args.room_id,peer=args.peer_id,committee=generation_committee,
                 signer=signer,trusted=trusted,genesis=root_genesis)
             try:
-                with sqlite3.connect(journal.path,timeout=30) as cut_db:
+                with closing(sqlite3.connect(cut_path,timeout=30)) as cut_db:
                     manifest=snapshot_recv/(p['manifest']+'.fmanifest')
-                    return ledger.vote(p,pages=pages,journal_db=cut_db,
-                                       manifest_path=manifest,shard_store=snapshot_store)
+                    if not manifest.is_symlink() and manifest.is_file():
+                        return ledger.vote(p,pages=pages,journal_db=cut_db,
+                                           manifest_path=manifest,shard_store=snapshot_store)
+                    candidate=delta_candidate_path(delta_root,p)
+                    if delta_live_enabled and candidate.is_dir() and not candidate.is_symlink():
+                        parent=delta_parent_location(ledger,p['epoch'],
+                            views_root=epoch_dir/'checkpoints'/'views',
+                            incoming=snapshot_recv,snapshot_store=snapshot_store)
+                        if parent is None:raise PatchError('delta committee still needs verified parent')
+                        return ledger.vote(p,pages=pages,journal_db=cut_db,
+                            delta_candidate=candidate,parent_manifest=parent[0],parent_store=parent[1])
+                    raise PatchError('no full or independently verified delta candidate for quorum vote')
             finally:ledger.close()
-        return await asyncio.to_thread(worker)
+        return await await_worker_boundary(asyncio.create_task(asyncio.to_thread(worker)))
 
     compact_last_export=0
     compact_last_export_bytes=0
@@ -3170,8 +4607,11 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             log.warning('signed journal at %.1f%% of its cap: requesting early certified epoch export',
                         100.0*log_bytes/max(1,journal.max_bytes))
         try:
-            await seal_if_needed()
+            if not await seal_if_needed():
+                compact_retry.stage="seal-deferred"
+                return
             async with inbound_commit_lock:
+                check_live_mutations()
                 def capture_worker():
                     # Read-only WAL snapshot is pinned BEFORE factors are
                     # captured, while the trainer and ingress are fenced.
@@ -3205,14 +4645,56 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     db.execute('PRAGMA query_only=ON')
                     view=SimpleNamespace(db=db,count=lambda:db.execute(
                         'SELECT COUNT(*) FROM events').fetchone()[0])
-                    p,pages,receipt=export_at_step_boundary(
-                        journal=view,model=captured_model,adapter=captured_adapter,
-                        store=snapshot_store,incoming=snapshot_recv,
-                        room=args.room_id,epoch=target_epoch,parent=parent,
-                        replicas=list(generation_compact_ledger.committee),
-                        signer=signer,peer=args.peer_id,
-                        max_state_bytes=args.max_state_gb*1024**3,
-                        shard_bytes=args.shard_mb*1024**2,frozen=completed)
+                    # Delta-first is allowed only with a local, fully verified
+                    # previous certified checkpoint. Genesis -> epoch 1 still
+                    # uses the existing full-shard exporter as its root.
+                    use_delta=False
+                    if delta_live_enabled and target_epoch>=2:
+                        local_ledger=__import__('patchlib.epoch_certificate_v46',
+                            fromlist=['CompactEpochLedger']).CompactEpochLedger(
+                            Path(str(args.journal)+'.generation-compact.sqlite3'),
+                            room=args.room_id,peer=args.peer_id,
+                            committee=generation_committee,signer=signer,
+                            trusted=trusted,genesis=root_genesis)
+                        try:
+                            parent_paths=delta_parent_location(local_ledger,target_epoch,
+                                views_root=epoch_dir/'checkpoints'/'views',
+                                incoming=snapshot_recv,snapshot_store=snapshot_store)
+                            if parent_paths is not None:
+                                from .epoch_delta_candidate_v15047 import export_delta_candidate
+                                archive=delta_candidate_path(delta_root,
+                                    {'epoch':target_epoch,'manifest':'0'*64})
+                                # Name by final manifest after export; a random
+                                # exclusive stage name is already used inside.
+                                import secrets
+                                temporary=delta_root/('pending-'+secrets.token_hex(12))
+                                try:
+                                    p,pages,receipt=export_delta_candidate(
+                                      ledger=local_ledger,journal=view,model=captured_model,
+                                      adapter=captured_adapter,parent_manifest=parent_paths[0],
+                                      parent_store=parent_paths[1],archive=temporary,
+                                      room=args.room_id,epoch=target_epoch,
+                                      replicas=list(generation_committee),
+                                      signer=signer,peer=args.peer_id,
+                                      max_state_bytes=args.max_state_gb*1024**3,
+                                      shard_bytes=args.shard_mb*1024**2,frozen=completed)
+                                    archive=delta_candidate_path(delta_root,p)
+                                    os.rename(temporary,archive)
+                                    use_delta=True
+                                finally:
+                                    if temporary.exists():
+                                        import shutil
+                                        shutil.rmtree(temporary)
+                        finally:local_ledger.close()
+                    if not use_delta:
+                        p,pages,receipt=export_at_step_boundary(
+                            journal=view,model=captured_model,adapter=captured_adapter,
+                            store=snapshot_store,incoming=snapshot_recv,
+                            room=args.room_id,epoch=target_epoch,parent=parent,
+                            replicas=list(generation_compact_ledger.committee),
+                            signer=signer,peer=args.peer_id,
+                            max_state_bytes=args.max_state_gb*1024**3,
+                            shard_bytes=args.shard_mb*1024**2,frozen=completed)
                     return target_epoch,parent,p,pages,receipt
             compact_export_started=loop.time()
             compact_export_task=asyncio.create_task(
@@ -3228,25 +4710,37 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         nonlocal next_checkpoint,optimizer
         if next_checkpoint is None or journal.count()<next_checkpoint:return
         # Make a bounded, durable recovery point of the *committed* base.
-        await seal_if_needed()
+        if not await seal_if_needed():
+            return
         from .shards import export_state_sharded
+        from .optional_checkpoint_guard_v15052 import try_optional_sharded_export
         root=Path(args.checkpoint_dir)
-        root.mkdir(parents=True,exist_ok=True)
-        count=journal.count()
-        manifest=root/f'elastic-{count:09d}.fmanifest'
-        await model_task(export_state_sharded,model,root/'objects-store',manifest,
-            model_id=adapter.model_id,revision=adapter.revision,
-            peer_id=args.peer_id,seq=count,adapter=adapter,
-            shard_bytes=args.shard_mb*1024**2,max_state_bytes=args.max_state_gb*1024**3,device=execution_device(args))
-        # Signed checkpoint descriptor binds manifest+genesis to a complete
-        # log inventory. It does not automatically authorize an epoch reset.
-        history_hash=hashlib.sha256();offset=0
-        while True:
-            page,done=journal.inventory(offset,96)
-            for ident in page:
-                history_hash.update(_canonical_json(ident)+b'\n')
-            offset+=len(page)
-            if done:break
+        async with inbound_commit_lock:
+            check_live_mutations()
+            count=journal.count()
+            manifest=root/f'elastic-{count:09d}.fmanifest'
+            saved,save_status=await try_optional_sharded_export(
+                model=model,adapter=adapter,store=root/'objects-store',
+                manifest=manifest,worker=model_task,device=execution_device(args),
+                exporter=export_state_sharded,
+                max_state_bytes=args.max_state_gb*1024**3,
+                reserve_mib=getattr(args,'min_free_disk_mib',512),
+                model_id=adapter.model_id,revision=adapter.revision,
+                peer_id=args.peer_id,seq=count,shard_bytes=args.shard_mb*1024**2)
+            if saved is None:
+                # Not an epoch commit; never write a descriptor for a partial
+                # model. Back off until the next signed-update threshold.
+                next_checkpoint=journal.count()+max(1,args.checkpoint_every)
+                return
+            # Signed checkpoint descriptor binds manifest+genesis to a complete
+            # log inventory. It does not automatically authorize an epoch reset.
+            history_hash=hashlib.sha256();offset=0
+            # One ordered SQLite cursor rather than repeated OFFSET scans.
+            for row in journal.db.execute('SELECT origin,seq,digest FROM events ORDER BY rowid'):
+                history_hash.update(_canonical_json(list(row))+b'\n')
+                offset+=1
+            if offset != count:
+                raise PatchError('checkpoint inventory changed during export')
         payload={'protocol':'kcia-elastic-checkpoint-v1',
                  'origin':args.peer_id,'genesis':genesis,'event_count':offset,
                  'event_inventory_sha256':history_hash.hexdigest(),
@@ -3271,14 +4765,21 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 break
             except asyncio.TimeoutError:
                 pass
-            try:
-                wal_bytes = Path(str(journal.path)+'-wal').stat().st_size
-                if wal_bytes >= 32*1024*1024:
-                    await asyncio.to_thread(journal.passive_checkpoint)
-                if wal_bytes >= 128*1024*1024:
-                    await asyncio.to_thread(journal.truncate_wal_if_idle)
-            except FileNotFoundError:
-                pass
+            async with wal_cycle_lock:
+                journals=[journal]
+                for lane in (critic_gossip,trajectory_gossip,carry_archive):
+                    if lane is not None:
+                        journals.append(lane.journal)
+                for active in dict.fromkeys(journals):
+                    if shutdown.is_set():
+                        return
+                    try:
+                        await await_worker_boundary(asyncio.create_task(asyncio.to_thread(
+                            active.maintain_wal)))
+                    except (OSError,sqlite3.Error) as exc:
+                        # A transient busy/disk error must not kill the periodic
+                        # task and leave all future WAL files unmaintained.
+                        log.warning('WAL maintenance deferred for %s: %s',active.path,exc)
 
     # Use one mutable reference when updating optimizer in nested receive handler.
     nonlocal_optimizer=[optimizer]
@@ -3290,8 +4791,101 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     last_snapshot_priority_report=0.0
     next_outgoing_gc=0.0
     last_free_disk_check=0.0
+    last_disk_pressure_report=float('-inf')
+    disk_pressure_active=False
     last_epoch_pressure_report=0.0
+    resource_emergency_stop=False
+    resource_last_check=0.0
+    rss_pressure_active=False
+    rss_pressure_last_log=0.0
+    rss_last_reclaim=0.0
+    from .memory_runtime_v15026 import (SoftMemoryReclaimer, memory_snapshot)
+    memory_reclaimer=SoftMemoryReclaimer(interval_seconds=30.0)
+    next_memory_report=0.0
+
+    async def recover_rss_pressure(exc):
+        """Cooperatively PAUSE instead of killing a trainer on transient RSS.
+
+        Never drop a signed event or unsealed gradients to satisfy the budget.
+        A persistent explicit quota pauses local steps; a genuine host/cgroup
+        exhaustion is the only reason to take the old safe-shutdown path.
+        """
+        nonlocal rss_pressure_active,rss_pressure_last_log,rss_last_reclaim
+        now=loop.time()
+        if now-rss_last_reclaim >= 5.0:
+            rss_last_reclaim=now
+            # A checkpoint writer can hold a complete immutable CPU copy.
+            # Let it FINISH before sampling RSS again. It is optional, but
+            # its already captured tensors must not be mutated or discarded.
+            if working_saver.task is not None and not working_saver.task.done():
+                await working_saver.drain()
+            if paired_saver.task is not None and not paired_saver.task.done():
+                await paired_saver.drain()
+            import gc
+            await asyncio.to_thread(gc.collect)
+            # This does not release live tensors; it only clears unused GPU
+            # allocator cache. On macOS MPS uses unified host RAM.
+            if str(actor_device).startswith('mps') and hasattr(torch.mps,'empty_cache'):
+                await asyncio.to_thread(torch.mps.empty_cache)
+            # Do NOT raise the frozen post-load RSS quota to follow an
+            # unbounded allocation leak. Recover only by freeing memory.
+        try:
+            resource_guard.check()
+        except ResourceBudgetExceeded as still_high:
+            rss_pressure_active=True
+            if now-rss_pressure_last_log >= 30.0:
+                rss_pressure_last_log=now
+                print(f'KCIA RSS PRESSURE HOLD: {still_high}; local optimizer paused '
+                      'while journal, signed networking and checkpoint writer remain '
+                      'available; retrying in 3s',flush=True)
+            if resource_guard.critically_low():
+                # Do not let the OS OOM-kill the worker and potentially its
+                # neighbors. All signed data stays durable on disk.
+                print('KCIA RSS CRITICAL: host/cgroup RAM exhausted; safe '
+                      'worker shutdown without a new optimizer export',flush=True)
+                return 'critical'
+            record_telemetry('rss-pressure')
+            await asyncio.sleep(3.0)
+            return 'hold'
+        else:
+            if rss_pressure_active:
+                print('KCIA RSS PRESSURE RECOVERED: resuming local optimizer',flush=True)
+            rss_pressure_active=False
+            return 'ready'
+
+    async def service_live_eval():
+        if live_eval is None or live_eval.request is None:
+            return
+        async def evaluate(request):
+            if shutdown.is_set() or epoch_writer_frozen or trainer_router.fatal or trainer_router.pending_publication:
+                raise RuntimeError('Trainer is stopping or switching certified epochs; retry EVAL')
+            if room_manifest is None or (room_only and not initial_complete):
+                raise RuntimeError('Verified model is not ready yet; retry EVAL after initial sync')
+            # Freeze only weight application and critic mutations, not the RTC
+            # loop. The main trainer is already between model operations.
+            async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                check_live_mutations()
+                if resource_guard.critically_low():
+                    raise RuntimeError('Host memory critically low; Live EVAL refused')
+                metadata = {'checkpoint_seq': None, 'live_event_count': journal.count(),
+                            'live_steps': total_steps, 'live_epoch': trainer_router.current.epoch}
+                from functools import partial
+                infer = partial(live_eval.evaluate, request, model, adapter, room_manifest,
+                                device=actor_device, context=args.max_length, metadata=metadata)
+                task = asyncio.create_task(model_task(infer, device=execution_device(args), model=model))
+                return await await_live_eval_worker(task, request.cancelled)
+        await live_eval.serve_pending(evaluate)
+
+    async def live_eval_during_disk_hold():
+        # The unpublished adapter has not been sealed. Read it as-is; do not
+        # mutate factors, sequence, optimizer or durable history to run EVAL.
+        await service_live_eval()
+        return await _storage_budget.recover(force=True)
+
     try:
+        startup.handoff()
+        if recover_compact_gc is not None:
+            track_certified_gc(recover_compact_gc(),'kcia-v88-recover-certified-gc')
         update_roster()
         heartbeat_task=asyncio.create_task(heartbeat_daemon(),name='kcia-heartbeat')
         watchdog_task=asyncio.create_task(loop_stall_watchdog(shutdown),name='kcia-loop-watchdog')
@@ -3299,6 +4893,82 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
         network_receiver_task=asyncio.create_task(network_receiver_loop(),name='kcia-network-receiver')
         wal_maintenance_task=asyncio.create_task(wal_maintenance(),name='kcia-wal-checkpoint')
         while not shutdown.is_set() and (args.rounds == 0 or emitted < args.rounds):
+            _online_gc_peer.beat()
+            check_live_mutations()
+            await service_live_eval()
+            # Owner-attested Genesis handoff is allowed only for a completely
+            # untrained cold joiner. Verify file+tensor SHA outside the aiortc
+            # callback, then close the old journal before selecting new state.
+            if bootstrap.fresh_join and journal.count()==0 and not persisted_ready:
+                for slot in slots.values():
+                    node=slot.node
+                    if node is None:
+                        continue
+                    # Retry a signed request if SCTP backpressure prevented
+                    # the initial send immediately after HELLO verification.
+                    if (node.bootstrap_only and node.bootstrap_remote_attestation is not None
+                            and not node.bootstrap_requested and node.verified_at):
+                        node.bootstrap_requested=node.control('genesis-request')
+                    if node.bootstrap_downloaded is None:
+                        continue
+                    incoming=node.bootstrap_downloaded
+                    node.bootstrap_downloaded=None
+                    if not getattr(args,'auto_state',False) or not args.state_base:
+                        raise PatchError('automatic Genesis import requires a new --auto-state room')
+                    from .genesis_autosync_v1509 import (check_received_archive,
+                        AutoGenesisReceived)
+                    await asyncio.to_thread(check_received_archive,incoming,
+                        node.bootstrap_remote_attestation,manifest=room_manifest,
+                        room=args.room_id,genesis_input=genesis_input,
+                        max_bytes=args.max_state_gb*1024**3)
+                    print('GENESIS AUTO-SYNC: owner signature and state SHA verified; '
+                          'stopping provisional empty journal for safe restart',flush=True)
+                    raise AutoGenesisReceived(file=incoming,
+                        attestation=node.bootstrap_remote_attestation,
+                        original_journal=Path(args.journal).resolve(),
+                        original_base=Path(args.state_base).resolve(),
+                        manifest=room_manifest,room=args.room_id,
+                        context=genesis_input,max_bytes=args.max_state_gb*1024**3)
+            # Check RSS even when no gradient step runs (e.g. a slow initial
+            # snapshot, data provider stall, or reconnection). Otherwise a
+            # background receive/store path could exhaust RAM during HOLD.
+            if loop.time() - resource_last_check >= 3.0:
+                resource_last_check = loop.time()
+                # Proactively reclaim only caches/unreachable objects before
+                # a transient expansion becomes a real macOS unified-RAM OOM.
+                # Never touch live LoHA factors or signed journal entries.
+                reclaimed=await memory_reclaimer.maybe_reclaim(
+                    resource_guard,torch_module=torch,device=str(actor_device),now=resource_last_check)
+                if reclaimed is not None:
+                    old,new=reclaimed
+                    print('KCIA MEMORY RECLAIM '
+                          f'rss_before_mib={old["rss_bytes"]//1048576} '
+                          f'rss_after_mib={new["rss_bytes"]//1048576} '
+                          f'available_mib={new["available_bytes"]//1048576 if new["available_bytes"] is not None else -1} '
+                          f'mps_driver_before_mib={old["device_driver_bytes"]//1048576 if old["device_driver_bytes"] is not None else -1} '
+                          f'mps_driver_after_mib={new["device_driver_bytes"]//1048576 if new["device_driver_bytes"] is not None else -1}',
+                          flush=True)
+                if resource_last_check >= next_memory_report:
+                    next_memory_report = resource_last_check + 30.0
+                    memory=memory_snapshot(resource_guard,torch_module=torch,device=str(actor_device))
+                    print('KCIA MEMORY '
+                          f'rss_mib={memory["rss_bytes"]//1048576} '
+                          f'budget_mib={memory["rss_budget_bytes"]//1048576} '
+                          f'available_mib={memory["available_bytes"]//1048576 if memory["available_bytes"] is not None else -1} '
+                          f'device_allocated_mib={memory["device_allocated_bytes"]//1048576 if memory["device_allocated_bytes"] is not None else -1} '
+                          f'device_driver_mib={memory["device_driver_bytes"]//1048576 if memory["device_driver_bytes"] is not None else -1} '
+                          f'device_budget_mib={memory["device_budget_bytes"]//1048576 if memory["device_budget_bytes"] is not None else -1}',
+                          flush=True)
+                try:
+                    resource_guard.check()
+                except ResourceBudgetExceeded as exc:
+                    rss_state=await recover_rss_pressure(exc)
+                    if rss_state=='critical':
+                        resource_emergency_stop=True
+                        shutdown.set()
+                        break
+                    if rss_state=='hold':
+                        continue
             if generation_compact_control is not None:
                 # Crash-safe reconciliation of a quorum that was durably
                 # signed before certificate persistence.  This performs no
@@ -3324,6 +4994,52 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                                 '(retry in %.0fs): %s',delay,exc)
                 generation_compact_vote_task=None
                 compact_vote_started_at=0.0
+            if delta_live_enabled and generation_compact_control is not None:
+                want=trainer_router.current.epoch+1
+                if want>=2:
+                    row=generation_compact_control.db.execute(
+                        'SELECT wire FROM proposals WHERE epoch=?',(want,)).fetchone()
+                    if row is not None:
+                        proposal=json.loads(row[0]);key=proposal['manifest']
+                        local=delta_candidate_path(delta_root,proposal)
+                        full=snapshot_recv/(key+'.fmanifest')
+                        # An offline/rejoining peer may have the signed v2
+                        # parent CERTIFICATE but not its full parent Shards.
+                        # Fetch the parent over the ordinary authenticated
+                        # high-throughput checkpoint channel first. The
+                        # delta voter will not sign without this parent.
+                        parent_cert=generation_compact_ledger.certified_epoch(want-1)
+                        if parent_cert is not None:
+                            parent_hash=parent_cert['proposal']['manifest']
+                            parent_view=epoch_dir/'checkpoints'/'views'/parent_hash/'checkpoint.fmanifest'
+                            parent_incoming=snapshot_recv/(parent_hash+'.fmanifest')
+                            if not parent_view.is_file() and not parent_incoming.is_file():
+                                for slot in slots.values():
+                                    nd=slot.node
+                                    if nd is None or slot.disabled or not nd.verified_at:continue
+                                    request_key=(slot.peer,want-1,parent_hash)
+                                    if loop.time()-delta_last_requested.get(request_key,-100)<20:continue
+                                    if nd.control('generation-compact-snapshot-request',
+                                                epoch=want-1,manifest=parent_hash):
+                                        delta_last_requested[request_key]=loop.time()
+                                        print(f'KCIA DELTA PARENT FETCH epoch={want-1} peer={slot.peer}',flush=True)
+                                        break
+                        if not local.is_dir() and not full.is_file():
+                            now=loop.time()
+                            for slot in slots.values():
+                                nd=slot.node
+                                if (nd is None or slot.disabled or
+                                        not nd.remote_supports_delta_first or
+                                        nd.snapshot_link is None or
+                                        not nd.snapshot_link.connected.is_set()):continue
+                                peer_key=(slot.peer,want,key)
+                                if now-delta_last_requested.get(peer_key,-100)<15:continue
+                                if nd.control('generation-compact-delta-request',
+                                    epoch=want,manifest=key):
+                                    delta_last_requested[peer_key]=now
+                                    print(f'KCIA DELTA WEBRTC REQUEST peer={slot.peer} '
+                                          f'epoch={want}',flush=True)
+                                    break
             if (generation_compact_vote_task is None and generation_compact_control is not None
                     and getattr(args,'generation_v2_trainer',False)
                     and loop.time()>=generation_compact_vote_next):
@@ -3336,6 +5052,40 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     print(f'V97 COMPACT EPOCH local vote validation started '
                           f'epoch={ready[0]["epoch"]} (full shard and signed cut verification)',
                           flush=True)
+            # Only PRIVATE, already superseded delta candidates may be GC'd.
+            # Shared model blobs and certified journals remain under their
+            # existing independent lease/carry proofs.
+            if (delta_live_enabled and generation_compact_ledger is not None and
+                    trainer_router.current.epoch>=3 and loop.time()>=delta_last_collect):
+                delta_last_collect=loop.time()+300
+                busy=any(sl.node and sl.node.snapshot_link and
+                    sl.node.snapshot_link.session.local_data is not None and
+                    not sl.node.snapshot_link.session.acked_local
+                    for sl in slots.values())
+                if not busy and not any(not t.done() for t in delta_send_tasks|delta_receive_tasks):
+                    active=trainer_router.current
+                    cert=generation_compact_ledger.certified_epoch(active.epoch)
+                    if cert is not None:
+                        folder=epoch_dir/'checkpoints'/'views'/cert['proposal']['manifest']
+                        manifest=folder/'checkpoint.fmanifest'
+                        if manifest.is_file() and not manifest.is_symlink() and not folder.is_symlink():
+                            from .live_epoch_switch_v48 import verify_candidate_files
+                            def verify_current():
+                                from types import SimpleNamespace
+                                return verify_candidate_files(
+                                    SimpleNamespace(manifest=manifest,store=folder),
+                                    cert['proposal'],max_state_bytes=args.max_state_gb*1024**3)
+                            try:
+                                if await asyncio.to_thread(verify_current):
+                                    n,bytes_=delta_retention.collect(
+                                        ledger=generation_compact_ledger,
+                                        active_epoch=active.epoch,
+                                        verified_active_checkpoint=True)
+                                    if n:
+                                        print(f'KCIA DELTA SAFE GC candidates={n} '
+                                              f'freed_mib={bytes_//1048576}',flush=True)
+                            except (PatchError,OSError,ValueError) as exc:
+                                log.warning('delta candidate GC deferred: %s',exc)
             # Drain disposable snapshot objects only when no outbound manifest
             # is still being streamed. Owned outgoing store excludes all
             # certified state and received shards by construction.
@@ -3368,28 +5118,103 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 # Main loop alone handles short destructive publication at a
                 # safe optimizer boundary (no forward/backward is running).
                 if auto_epoch_prepare is not None and auto_epoch_prepare.done():
+                    failed_prepare=None
                     try:auto_epoch_prepare.result()
                     except (FileNotFoundError,ConnectionError,PatchError,RuntimeError,OSError) as exc:
+                        failed_prepare=str(exc)
                         log.warning('certified epoch prewarm deferred: %s',exc)
                         auto_epoch_next=loop.time()+15.0
+                    # Drop the completed Task before releasing retained
+                    # exception tracebacks, which can pin MPS tensors.
                     auto_epoch_prepare=None
+                    if failed_prepare is not None and (
+                            'poisoned shadow' in failed_prepare or
+                            'carry event exceeds configured byte cap' in failed_prepare or
+                            'MPS backend out of memory' in failed_prepare):
+                        if not epoch_writer_frozen and not trainer_router.pending_publication:
+                            from .epoch_shadow_cleanup_v15050 import discard_unpublished_shadow
+                            count=discard_unpublished_shadow(
+                                auto_epoch_service,auto_epoch_prepared,auto_epoch_candidate,
+                                reason=failed_prepare)
+                            if count:
+                                print(f'KCIA EPOCH SHADOW RELEASED candidates={count} '
+                                      f'reason={failed_prepare[:140]} signed_history=retained',flush=True)
+                            # The shadow may have failed DURING model loading,
+                            # before PreparedEpoch was registered (count=0).
+                            # A completed failed async task can still pin a
+                            # second model through Python GC cycles/allocator.
+                            # Collect in both cases after dropping task refs.
+                            def _release_shadow_mps():
+                                import gc
+                                gc.collect()
+                                if getattr(torch.backends,'mps',None) and torch.backends.mps.is_available():
+                                    torch.mps.empty_cache()
+                            try:
+                                await model_task(_release_shadow_mps,
+                                    device=execution_device(args),model=model)
+                            except RuntimeError as cleanup_exc:
+                                log.warning('MPS shadow allocator cleanup deferred: %s',cleanup_exc)
+                            # A corrupt/oversized carry cannot heal on a timer;
+                            # never repeatedly allocate huge shadows for the
+                            # unchanged certified proposal. Restart after repair.
+                            if 'carry event exceeds configured byte cap' in failed_prepare:
+                                auto_epoch_next=loop.time()+1800.
+                                print('KCIA CERTIFIED EPOCH HOLD: an oversized signed carry '                                       'requires verified offline recovery; not retrying a '                                       'poisoned shadow every 15 seconds',flush=True)
+                            else:
+                                auto_epoch_next=loop.time()+120.
+                # A low-memory peer must not construct a SECOND full GPU
+                # model while the main optimizer is already held for OOM.
+                if not single_resident_epoch and mps_capacity_hold.active and auto_epoch_prepared:
+                    if auto_epoch_prepare is None and not epoch_writer_frozen and not trainer_router.pending_publication:
+                        from .epoch_shadow_cleanup_v15050 import discard_unpublished_shadow
+                        n=discard_unpublished_shadow(
+                            auto_epoch_service,auto_epoch_prepared,auto_epoch_candidate,
+                            reason='mps-capacity-hold',allow_ready=True)
+                        if n:
+                            print(f'KCIA EPOCH SHADOW RELEASED candidates={n} '
+                                  'reason=MPS-capacity-hold signed_history=retained',flush=True)
+                            def _release_hold_shadow():
+                                import gc
+                                gc.collect()
+                                if getattr(torch.backends,'mps',None) and torch.backends.mps.is_available():
+                                    torch.mps.empty_cache()
+                            try:
+                                await model_task(_release_hold_shadow,
+                                    device=execution_device(args),model=model)
+                            except RuntimeError as cleanup_exc:
+                                log.warning('MPS shadow allocator cleanup deferred: %s',cleanup_exc)
                 if (auto_epoch_prepare is None and auto_epoch_service.shadow_ready):
                     try:
                         await auto_epoch_catchup.poll()
                     except BaseException:
                         # If source receivers were fenced already, an uncertain
                         # pointer/transport outcome must stop the trainer.
-                        if epoch_writer_frozen or trainer_router.pending_publication:
+                        if (epoch_writer_frozen or trainer_router.pending_publication
+                                or trainer_router.fatal):
+                            # In-place weights may be partly overwritten even
+                            # if the old writer fence raised. No training on
+                            # this runtime until durable clean restart.
                             raise
                         log.exception('certified epoch activation deferred')
                         auto_epoch_next=loop.time()+15.0
                 if (auto_epoch_prepare is None and not auto_epoch_service.shadow_ready and
                         loop.time()>=auto_epoch_next and
                         auto_epoch_service.ledger.certified_epoch(trainer_router.current.epoch+1) is not None):
-                    auto_epoch_next=loop.time()+2.0
-                    auto_epoch_prepare=asyncio.create_task(
-                        auto_epoch_service.activate_next(prepare_only=True),
-                        name='kcia-epoch-prewarm')
+                    from .mps_prewarm_guard_v15052 import can_allocate_mps_epoch_shadow
+                    if (not single_resident_epoch and
+                            (not can_allocate_mps_epoch_shadow(
+                                mps_capacity_hold,torch,device=execution_device(args))
+                             or mps_numeric_hold.active)):
+                        auto_epoch_next=loop.time()+60.
+                        print('KCIA EPOCH PREWARM MEMORY DEFERRED: no safe capacity '
+                              'for second model or optimizer numeric hold active; '
+                              'certified Epoch and signed history retained; '
+                              'existing trainer has priority',flush=True)
+                    else:
+                        auto_epoch_next=loop.time()+2.0
+                        auto_epoch_prepare=asyncio.create_task(
+                            auto_epoch_service.activate_next(prepare_only=True),
+                            name='kcia-epoch-prewarm')
             # Update local queue/connection gauges even during network catch-up.
             record_telemetry('training' if initial_complete else 'waiting')
             if network_receiver_task.done(): network_receiver_task.result()
@@ -3428,9 +5253,9 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     min(args.inventory_interval,0.25) if (
                         getattr(args,'swarm_pause_file',None) and
                         Path(args.swarm_pause_file).exists()) else args.inventory_interval):
-                    ids,done=journal.inventory(node.inventory_cursor,INVENTORY_PAGE)
+                    ids,done,next_rowid=journal.inventory_after(node.inventory_cursor,INVENTORY_PAGE)
                     if node.control('inventory',events=ids,done=done):
-                        node.inventory_cursor+=len(ids)
+                        node.inventory_cursor=next_rowid
                         node.last_inventory=now
                         if done:
                             node.inventory_cursor=0
@@ -3503,6 +5328,13 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     # A malformed/missing generation packet must never stop
                     # the existing signed v1 learning and gossip loop.
                     log.warning('generation gossip deferred: %s',ex)
+            for finished in tuple(delta_send_tasks | delta_receive_tasks):
+                if finished.done():
+                    try:finished.result()
+                    except (PatchError,OSError,ValueError,RuntimeError) as exc:
+                        log.warning('delta-first authenticated transfer deferred: %s',exc)
+                    delta_send_tasks.discard(finished)
+                    delta_receive_tasks.discard(finished)
             if generation_gc_task is not None and generation_gc_task.done():
                 try:
                     removed=generation_gc_task.result()
@@ -3552,7 +5384,69 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                               f'{type(link.error).__name__}: {link.error}; reconnecting',flush=True)
                     continue
                 while not link.completed.empty():
-                    received_snapshots[slot.peer]=link.completed.get_nowait()
+                    just_received=link.completed.get_nowait()
+                    if delta_live_enabled:
+                        from .epoch_delta_carrier_v15048 import carrier_identity
+                        from .shards import read_manifest
+                        def identify_carrier(path):
+                            return carrier_identity(read_manifest(path,
+                                max_state_bytes=args.max_state_gb*1024**3))
+                        candidate_info=await await_worker_boundary(asyncio.create_task(
+                            asyncio.to_thread(identify_carrier,just_received)))
+                        if candidate_info is not None:
+                            if generation_compact_ledger is None or generation_compact_control is None:
+                                raise PatchError('delta carrier without pinned quorum ledger')
+                            epoch,manifest_hash=candidate_info
+                            # NO model publication here. Candidate remains
+                            # untrusted until the pinned compact ledger and
+                            # certified parent independently validate it.
+                            if len([t for t in delta_receive_tasks if not t.done()])>=2:
+                                continue
+                            async def accept_delta_file(path,ep,digest):
+                                from .epoch_delta_carrier_v15048 import import_candidate_carrier
+                                # Imports ShardSession-verified bytes into a
+                                # private candidate folder, not the model store.
+                                proposal=None
+                                cert=generation_compact_ledger.certified_epoch(ep)
+                                if cert:proposal=cert['proposal']
+                                else:
+                                    row=generation_compact_control.db.execute(
+                                        'SELECT wire FROM proposals WHERE epoch=?',(ep,)).fetchone()
+                                    if row is not None:proposal=json.loads(row[0])
+                                if proposal is None or proposal['manifest']!=digest:
+                                    raise PatchError('unrecognized remote delta proposal')
+                                target=delta_candidate_path(delta_root,proposal)
+                                if target.is_dir():return
+                                await await_worker_boundary(asyncio.create_task(asyncio.to_thread(
+                                    import_candidate_carrier,path,snapshot_store,target,
+                                    max_total_bytes=args.max_state_gb*1024**3)))
+                                # Ledger is thread-affine; open a separate
+                                # read/verify connection in the disk worker.
+                                def verify_received():
+                                    from .epoch_certificate_v46 import CompactEpochLedger
+                                    ledger=CompactEpochLedger(
+                                        Path(str(args.journal)+'.generation-compact.sqlite3'),
+                                        room=args.room_id,peer=args.peer_id,
+                                        committee=generation_committee,signer=signer,
+                                        trusted=trusted,genesis=root_genesis)
+                                    try:
+                                        return verify_received_candidate(ledger,proposal,target,
+                                            views_root=epoch_dir/'checkpoints'/'views',
+                                            incoming=snapshot_recv,snapshot_store=snapshot_store)
+                                    finally:ledger.close()
+                                try:await await_worker_boundary(asyncio.create_task(asyncio.to_thread(verify_received)))
+                                except PatchError as exc:
+                                    # Candidate is kept but never voted on.
+                                    # Parent availability may change; retry on
+                                    # the signed anti-entropy request timer.
+                                    log.warning('received delta requires certified parent: %s',exc)
+                                print(f'KCIA DELTA WEBRTC RECEIVED epoch={ep} '
+                                      f'manifest={digest[:16]}',flush=True)
+                            task=asyncio.create_task(accept_delta_file(
+                                just_received,epoch,manifest_hash),name='kcia-delta-webrtc-receive')
+                            delta_receive_tasks.add(task)
+                            continue
+                    received_snapshots[slot.peer]=just_received
                     # Hash verified manifests incrementally, independent of model size.
                     with received_snapshots[slot.peer].open('rb') as manifest_stream:
                         received_hashes[slot.peer]=hashlib.file_digest(
@@ -3561,8 +5455,10 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             # Snapshot installation and asynchronous applied updates are
             # mutually exclusive. Signed suffix events are replayed once.
             if bootstrap.fresh_join and not bootstrap.snapshot_installed and local_steps:
-                await seal_if_needed()
+                if not await seal_if_needed():
+                    break
             async with inbound_commit_lock:
+                check_live_mutations()
                 await maybe_install_snapshot()
             # Request/re-request until a verified *full* state is installed.
             # An authenticated DataChannel can outlive Mummy signaling. A
@@ -3606,6 +5502,41 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     if (link.session.remote_complete and downloaded is not None and
                         signed_tip is not None and
                         received_hashes.get(slot.peer)==signed_tip[0]):
+                        continue
+                    # Manifest and every shard are already verified. Retrying
+                    # the full snapshot would waste WAN bandwidth and may
+                    # invalidate a perfectly good download. Ask only for the
+                    # exact signed vector-clock boundary (same-genesis only).
+                    if (link.session.remote_complete and downloaded is not None
+                            and signed_tip is None):
+                        digest=received_hashes.get(slot.peer)
+                        if (digest and not node.bridge_only and
+                                node.remote_genesis==genesis):
+                            if (node.snapshot_tip_request_first_at and
+                                    now-node.snapshot_tip_request_first_at>30.0):
+                                # The original source may have reconnected and
+                                # forgotten the previously offered cut. Reuse
+                                # verified content-addressed shards while
+                                # obtaining a NEW authenticated manifest+tip.
+                                if link.reset_receiver():
+                                    retry=secrets.token_hex(8)
+                                    if node.control('snapshot-request',request_id=retry):
+                                        node.snapshot_request_id=retry
+                                        node.snapshot_requested_at=now
+                                        node.snapshot_tip_request_at=now
+                                        node.snapshot_tip_request_first_at=now
+                                        node.snapshot_remote_stage=''
+                                        print(f'SNAPSHOT BOUNDARY RECOVERY peer={slot.peer}: '
+                                              'source did not replay its signed cut; '
+                                              'requesting fresh verified offer',flush=True)
+                                continue
+                            if now-node.snapshot_tip_request_at>=5.0:
+                                if node.control('snapshot-boundary-request',manifest_sha256=digest):
+                                    node.snapshot_tip_request_at=now
+                                    if not node.snapshot_tip_request_first_at:
+                                        node.snapshot_tip_request_first_at=now
+                                    print(f'SNAPSHOT BOUNDARY REQUEST peer={slot.peer} '
+                                          f'manifest={digest[:16]}',flush=True)
                         continue
                     busy=link.session.remote_meta is not None and not link.session.remote_complete
                     # This applies to both a stalled manifest and a partially
@@ -3661,7 +5592,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     node.retry_missing(now)
             if controller is not None:
                 # Only mutate safe runtime pacing. Patch rank/layout never change.
-                args.local_steps=max(min_publish,min(getattr(args,'max_sync_steps',64),controller.tune(timeout=args.peer_timeout).local_steps))
+                args.local_steps=max(min_publish,args.diloco_inner_steps,
+                                     min(getattr(args,'max_sync_steps',64),controller.tune(timeout=args.peer_timeout).local_steps))
             await maybe_checkpoint()
             # Remote-only / carry-only rooms would not hit the local-seal
             # snapshot counter. Persist a dual-lane checkpoint periodically.
@@ -3688,16 +5620,38 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     request.unlink(missing_ok=True)
                     if not (args.shard_state_manifest and args.shard_store):
                         raise PatchError('no sharded checkpoint output configured')
-                    await seal_if_needed()
+                    if not await seal_if_needed():
+                        raise PatchError("Eval snapshot deferred: local signed seal incomplete")
                     nonlocal_optimizer[0]=optimizer
                     from .shards import export_state_sharded
+                    from .optional_checkpoint_guard_v15052 import try_optional_sharded_export
                     print('EVAL SNAPSHOT START:',args.shard_state_manifest,flush=True)
-                    saved=await model_task(export_state_sharded,model,args.shard_store,
-                        args.shard_state_manifest,model_id=adapter.model_id,
-                        revision=adapter.revision,peer_id=args.peer_id,
-                        seq=journal.count(),adapter=adapter,
-                        shard_bytes=args.shard_mb*1024**2,
-                        max_state_bytes=args.max_state_gb*1024**3,device=execution_device(args))
+                    async with inbound_commit_lock:
+                        check_live_mutations()
+                        saved,_save_status=await try_optional_sharded_export(
+                            model=model,adapter=adapter,store=args.shard_store,
+                            manifest=args.shard_state_manifest,worker=model_task,
+                            device=execution_device(args),exporter=export_state_sharded,
+                            max_state_bytes=args.max_state_gb*1024**3,
+                            reserve_mib=getattr(args,'min_free_disk_mib',512),
+                            model_id=adapter.model_id,revision=adapter.revision,
+                            peer_id=args.peer_id,seq=journal.count(),
+                            shard_bytes=args.shard_mb*1024**2)
+                    if saved is None:
+                        raise DiskPressureError('EVAL snapshot deferred: insufficient '
+                                                'disk for full model; signed training continues')
+                    # A successful write() is not sufficient for EVAL. Check
+                    # the manifest and every immutable object before marking
+                    # the snapshot complete. Never certify partial/stale data.
+                    from .shards import read_manifest, verify_shards
+                    def verify_eval_export():
+                        manifest=read_manifest(args.shard_state_manifest,
+                            max_state_bytes=args.max_state_gb*1024**3)
+                        if ((manifest['model_id'],manifest['revision'],manifest['seq']) !=
+                            (adapter.model_id,adapter.revision,saved['seq'])):
+                            raise PatchError('EVAL export identity changed')
+                        verify_shards(manifest,args.shard_store)
+                    await asyncio.to_thread(verify_eval_export)
                     write_snapshot_status('complete',bytes=saved['total_tensor_bytes'],
                                           seq=saved['seq'])
                     print('EVAL SNAPSHOT COMPLETE:',args.shard_state_manifest,flush=True)
@@ -3772,6 +5726,10 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     with journal.db:
                         journal.db.execute(
                             "INSERT OR REPLACE INTO meta(name,value) VALUES('initial_ready','1')")
+                        # Founder provenance is LOCAL only; it is not a
+                        # permission token and cannot change signed history.
+                        journal.db.execute(
+                            "INSERT OR REPLACE INTO meta(name,value) VALUES('genesis_founder_v15043','1')")
                     print('ROOM GENESIS READY (no permanent admin): baseline is verified; '
                           'new arrivals will download OUR verified snapshot',flush=True)
                 if bootstrap.fresh_join and not bootstrap.snapshot_installed:
@@ -3818,6 +5776,15 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                                 transfers[peer]={
                                     'state_channel':link.connected.is_set(),
                                     'tip_received':peer in snapshot_tips,
+                                    'bridge_only':node.bridge_only,
+                                    'remote_genesis':(node.remote_genesis or '')[:16],
+                                    'generation_certified_epoch':(
+                                        (generation_trainer_ledger if getattr(args,'generation_v2_trainer',False)
+                                         else generation_ledger).latest()['proposal']['epoch']
+                                        if (generation_trainer_ledger if getattr(args,'generation_v2_trainer',False)
+                                            else generation_ledger) is not None and
+                                        (generation_trainer_ledger if getattr(args,'generation_v2_trainer',False)
+                                            else generation_ledger).latest() is not None else 0),
                                     'manifest_received':link.session.remote_meta is not None,
                                     'snapshot_downloaded':peer in received_snapshots,
                                     'requested':node.snapshot_requested_at>0,
@@ -3842,7 +5809,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             pause_file=getattr(args,'swarm_pause_file',None)
             if pause_file is not None and Path(pause_file).exists():
                 if local_steps:
-                    await seal_if_needed()
+                    if not await seal_if_needed():
+                        break
                     nonlocal_optimizer[0]=optimizer
                 if now-last_swarm_report>=5.0:
                     pending_total=sum(len(s.node.pending) for s in slots.values() if s.node)
@@ -3855,11 +5823,13 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     print(f'SWARM CATCHUP peer={args.peer_id} events={journal.count()} '
                           f'pending={pending_total} queued={queued} demand={demands} '
                           f'demand_sent={responses} need_rx={needs} frontier_scanned={frontiers} '
-                          f'backpressure_drops={congested} active={active_count()}',flush=True)
+                          f'backpressure_drops={congested} active={active_count()} '
+                          f'gossip_deferred={sum(s.node.gossip_deferred_pushes for s in slots.values() if s.node)} '
+                          f'gossip_waiters={gossip_budget.waiters}',flush=True)
                     last_swarm_report=now
                 # The swarm convergence phase is NOT a passive wait: increase
                 # opportunity to process incoming signed updates and inventory.
-                record_telemetry('paused')
+                record_telemetry('swarm-paused')
                 await asyncio.sleep(.02)
                 continue
             # Bound generated load only in the explicit swarm test. The
@@ -3867,11 +5837,14 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
             swarm_cap=getattr(args,'swarm_max_events',0)
             if swarm_cap > 0 and emitted >= swarm_cap:
                 if local_steps:
-                    await seal_if_needed()
+                    if not await seal_if_needed():
+                        break
                     nonlocal_optimizer[0]=optimizer
+                record_telemetry('swarm-paused')
                 await asyncio.sleep(.02)
                 continue
             if now-first_boot<args.boot_grace or catchup:
+                record_telemetry('waiting')
                 await asyncio.sleep(.03)
                 continue
             # Snapshot/housekeeping may have sealed a local block during this
@@ -3886,7 +5859,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 from .journal_pressure_v87 import should_pause_local_training_for_epoch
                 if should_pause_local_training_for_epoch(journal.total_bytes(), journal.max_bytes):
                     if local_steps:
-                        await seal_if_needed()
+                        if not await seal_if_needed():
+                            break
                         nonlocal_optimizer[0]=optimizer
                     await maybe_propose_compact_epoch()
                     await maybe_materialize_resume_periodically(pressure_hold=True)
@@ -3928,7 +5902,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                               f'{state}; stage={stage}; no signed history was dropped. '
                               f'Run python kcia.py journal-status --journal {shlex.quote(str(args.journal))}',
                               flush=True)
-                    record_telemetry('paused')
+                    record_telemetry('journal-pressure')
                     await asyncio.sleep(.1)
                     continue
             # Optional WAN pilot policy: keep large snapshot and signed patch
@@ -3957,7 +5931,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                              s.node.snapshot_link.bulk_transfer_active)]
                 if serving or snapshot_pilot_holds:
                     if local_steps:
-                        await seal_if_needed()
+                        if not await seal_if_needed():
+                            break
                         nonlocal_optimizer[0]=optimizer
                     if now-last_snapshot_priority_report>=10.0:
                         print(f'SNAPSHOT PRIORITY HOLD peer={args.peer_id} '
@@ -3971,8 +5946,128 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     continue
             if loop.time()-last_free_disk_check>=3.0:
                 last_free_disk_check=loop.time()
-                require_space(journal.path, reserve_mib=getattr(args,'min_free_disk_mib',1024),
-                              action='next optimizer training step')
+                if _storage_budget.pressure()['shortfall_bytes']:
+                    recovery=await _storage_budget.recover()
+                    if recovery.get('status') not in ('cooldown','healthy'):
+                        print('KCIA STORAGE BUDGET GC: '+str(recovery)[:800],flush=True)
+                try:
+                    require_space(journal.path, reserve_mib=getattr(args,'min_free_disk_mib',1024),
+                                  action='next optimizer training step')
+                except DiskPressureError as exc:
+                    # Recover only old, unreferenced GUI shards while all v150.57
+                    # checkpoint publishers cooperate under the object barrier.
+                    result=await _storage_budget.recover(force=True)
+                    if result.get('status') not in ('cooldown','healthy'):
+                        print('KCIA ONLINE STORAGE GC: '+str(result)[:800],flush=True)
+                    try:
+                        require_space(journal.path,
+                                      reserve_mib=getattr(args,'min_free_disk_mib',1024),
+                                      action='optimizer step after online GC')
+                    except DiskPressureError:
+                        pass
+                    else:
+                        disk_pressure_active=False
+                        print('KCIA DISK PRESSURE RECOVERED via online GC',flush=True)
+                        continue
+                    # Unlike a corrupt journal, low free space may be transient.
+                    # Leave the worker and signed history alive and retry.
+                    # Never begin another local update below the reserve.
+                    disk_pressure_active=True
+                    if loop.time()-last_disk_pressure_report>=30.0:
+                        print('KCIA DISK PRESSURE HOLD: %s; local optimizer paused; '
+                              'checking again in 5s (do NOT delete signed history)' % exc,
+                              flush=True)
+                        last_disk_pressure_report=loop.time()
+                    record_telemetry('disk-pressure')
+                    await asyncio.sleep(5.0)
+                    continue
+                if disk_pressure_active:
+                    print('KCIA DISK PRESSURE RECOVERED: resuming local optimizer',flush=True)
+                    disk_pressure_active=False
+            # Numeric instability is NOT a Metal headroom signal.  Retrying
+            # the same malformed/nonfinite window would never help.  Drop it
+            # before the next (different) dataset batch; use capped backoff
+            # so chronic Qwen3.5 MPS nonfinites do not masquerade as training.
+            if mps_numeric_hold.active:
+                if not mps_numeric_hold.ready():
+                    if loop.time()-mps_numeric_hold.last_report>=30.:
+                        mps_numeric_hold.last_report=loop.time()
+                        remaining=max(0.,mps_numeric_hold.next_check-time.monotonic())
+                        print('KCIA QWEN NUMERIC STILL HELD: '
+                              f'consecutive_failures={mps_numeric_hold.failures} '
+                              f'retry_in_s={remaining:.0f} '
+                              'signed_history=retained optimizer=unchanged; '
+                              'numeric instability is NOT GPU headroom',flush=True)
+                    record_telemetry('numeric-pressure')
+                    await asyncio.sleep(5.)
+                    continue
+                print('KCIA QWEN NUMERIC RETRY: testing NEXT batch after '
+                      f'cooldown; effective_context={int(args.max_length)} '
+                      'signed_history=retained',flush=True)
+            # Persistent MPS OOM is not a reason to crash the network/RTC
+            # process.  Keep serving verified gossip and epoch certificates;
+            # resume only if there is measured Metal headroom, not on a timer
+            # alone.  The previous gradient window was fully discarded.
+            if mps_capacity_hold.active:
+                if not mps_capacity_hold.ready(torch):
+                    if loop.time()-mps_capacity_hold.last_report>=30.:
+                        mps_capacity_hold.last_report=loop.time()
+                        available=mps_capacity_hold.last_available_mib
+                        print('KCIA MPS CAPACITY STILL HELD: '
+                              f'free_headroom_mib={available} '
+                              f'needed_mib={mps_capacity_hold.minimum_mib}; '
+                              'signed events and WebRTC remain alive',flush=True)
+                    record_telemetry('mps-pressure')
+                    await asyncio.sleep(5.)
+                    continue
+                # Causal PT now uses gradual, committed-window-gated recovery.
+                # Keep the legacy helper for other supported PT tasks only.
+                restored=(mps_replay.recover_context_after_transient_oom(
+                    headroom_mib=mps_capacity_hold.last_available_mib)
+                    if getattr(args,'hf_task',None)!='causal-lm' else None)
+                if restored is not None:
+                    print('KCIA MPS STABLE CONTEXT RESTORED: '
+                          f'{restored[0]} -> {restored[1]} tokens '
+                          'after headroom recovery; this context previously '
+                          'completed a full backward; signed history unchanged',flush=True)
+                print('KCIA MPS CAPACITY RECOVERED: hardware headroom available; '
+                      f'retrying effective_context={args.max_length}',flush=True)
+            # Resource pressure is checked at the training-step boundary.
+            # Do not try to materialize another huge signed snapshot if RAM
+            # is already at its configured ceiling.
+            try:
+                resource_guard.check()
+            except ResourceBudgetExceeded as exc:
+                rss_state=await recover_rss_pressure(exc)
+                if rss_state=='critical':
+                    resource_emergency_stop=True
+                    shutdown.set()
+                    break
+                if rss_state=='hold':
+                    continue
+            # Only local causal PT, at a clean gradient boundary. Never
+            # change signed policy or interrupt a mixed/RL accumulation.
+            if mps_replay.enabled and pending==[0] and critic_gossip is None and trajectory_gossip is None:
+                headroom=mps_headroom(torch,mps_capacity_hold.fraction)
+                probe_time=loop.time()
+                change=context_pressure.adjust(args,device=actor_device,pending=pending,
+                    pt_only=True,headroom=headroom,now=probe_time)
+                if change is not None:
+                    print(f'KCIA MPS PROACTIVE CONTEXT {change[0]} -> {change[1]} '
+                          f'headroom_mib={headroom//1048576} signed_history=unchanged',flush=True)
+                else:
+                    accum_change=context_pressure.restore_accum(args,device=actor_device,
+                        pending=pending,pt_only=True,now=probe_time)
+                    if accum_change is not None:
+                        print(f'KCIA MPS ACCUMULATION RESTORED {accum_change[0]} -> {accum_change[1]} '
+                              'signed_history=unchanged',flush=True)
+            if _wan_bandit is not None:
+                _wan_bandit.set_training_context(training_context_key(args,genesis))
+                bandit_inbound_before=inbound_pipeline.applied
+                # Apply the current external floor before collecting a new arm.
+                # Mid-block changes remain safety floors, not new arm trials.
+                if local_steps == 0:
+                    _wan_cadence_target=_wan_bandit.constrain(runtime_publish_floor())
             # Training wall time excludes idle network/snapshot waits from
             # the published cumulative training-hours metric.
             training_block_started=time.monotonic()
@@ -3980,10 +6075,15 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 # Each receiver chooses its own CURRENT target Actor and
                 # independently evaluates the signed sample. No sender Critic
                 # gradient or parameter delta is accepted in this mode.
-                async with critic_step_lock:
-                    with adapter.lock:
-                        from .cli import input_device
-                        trajectory_gossip.apply_pending(model,input_device(model,args.device),limit=1)
+                async def trajectory_model_worker(fn):
+                    def locked():
+                        with adapter.lock:
+                            return fn()
+                    return await model_task(locked,device=execution_device(args),model=model)
+                async with auxiliary_model_fence(critic_step_lock, inbound_commit_lock):
+                    from .cli import input_device
+                    await trajectory_gossip.apply_pending_responsive(model,input_device(model,args.device),
+                        model_worker=trajectory_model_worker,limit=1)
             if critic_gossip is not None:
                 # Prevent network ingestion between the local Critic optimizer
                 # step and durable commit of its signed delta.
@@ -3995,7 +6095,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                         return next(batch_iter)
                     except StopIteration as exc:
                         raise RuntimeError('training dataset exhausted before distributed Critic step') from exc
-                batch=await asyncio.to_thread(_fetch_v77_batch)
+                batch=await await_worker_boundary(asyncio.create_task(
+                    asyncio.to_thread(_fetch_v77_batch)))
                 async with critic_step_lock:
                     loss=await run_step_offloop(run_step,model,adapter,optimizer,batch_iter,args,
                                                 supplied_batch=batch)
@@ -4004,26 +6105,31 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     if trajectory_gossip is not None:
                         sample=getattr(args,'_v80_rollout_pending',None)
                         args._v80_rollout_pending=None
-                        with adapter.lock:
+                        async with inbound_commit_lock:
                             if sample is not None:
                                 from .localprogress import _tip
                                 rollout,checkpoint=sample
-                                # Fail locally before making a signed claim:
-                                # full forward on the frozen source snapshot must
-                                # reproduce all observed sampling log-probs.
-                                from .behavior_checkpoint_v82 import replay_logps
-                                from .cli import input_device
-                                replay_logps(model,checkpoint,rollout,args,input_device(model,args.device))
-                                signed=trajectory_gossip.local(rollout,checkpoint=checkpoint,actor_tip=_tip(journal))
+                                # Forward verification has no SQLite dependency.
+                                # Take the adapter lock on the model worker, never
+                                # on-loop while awaiting it. Keep both async gates
+                                # through verification AND durable publication.
+                                def verify_behavior():
+                                    with adapter.lock:
+                                        from .behavior_checkpoint_v82 import replay_logps
+                                        from .cli import input_device
+                                        replay_logps(model,checkpoint,rollout,args,input_device(model,args.device))
+                                await model_task(verify_behavior,device=execution_device(args),model=model)
+                                signed=await trajectory_gossip.local_responsive(rollout,checkpoint=checkpoint,
+                                    actor_tip=_tip(journal),fanout_pages=2,model_worker=trajectory_model_worker)
                             else:
-                                trajectory_gossip.persist()  # repeated PPO step
+                                await trajectory_gossip.persist_responsive(trajectory_model_worker)  # repeated PPO step
                         if sample is not None:
                             for ps in slots.values():
                                 nd=ps.node
                                 if nd is not None and nd.remote_supports_rollout and nd.verified_at and not nd.bridge_only:
                                     for frame in signed:
-                                        if nd.outgoing.full():break
-                                        nd.outgoing.put_nowait(frame)
+                                        if not allow_speculative_push(nd,len(frame)):break
+                                        if not nd.try_enqueue(frame):break
                             # Remaining pages are recovered via durable v81
                             # trajectory frontier/need instead of unbounded queues.
                         # v81 substitutes recipient-side Critic training for
@@ -4031,37 +6137,105 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                         before=None
                     if before is not None:
                         from .localprogress import _tip
-                        with adapter.lock:
-                            critic_wire=critic_gossip.record_local(before,actor_tip=_tip(journal))
+                        async with inbound_commit_lock:
+                            with adapter.lock:
+                                critic_wire=critic_gossip.record_local(before,actor_tip=_tip(journal))
                         for ps in slots.values():
                             nd=ps.node
                             if (nd is not None and nd.remote_supports_critic and
-                                    nd.verified_at and not nd.outgoing.full() and not nd.bridge_only):
-                                nd.outgoing.put_nowait(critic_wire)
+                                    nd.verified_at and allow_speculative_push(nd,len(critic_wire)) and not nd.bridge_only):
+                                nd.try_enqueue(critic_wire)
             else:
-                loss=await run_step_offloop(run_step,model,adapter,optimizer,batch_iter,args)
+                try:
+                    loss=await mps_replay.step(
+                        lambda recorder: run_step_offloop(
+                            run_step,model,adapter,optimizer,batch_iter,args,
+                            prefetch=batch_prefetch,on_batch=recorder),
+                        model=model,adapter=adapter,optimizer=optimizer,run_step=run_step)
+                except (MpsOOMExhausted, MpsNumericExhausted) as exc:
+                    if _wan_bandit is not None:
+                        _wan_bandit.invalidate_block()
+                    context_pressure.note_failure(numeric=(isinstance(exc,MpsNumericExhausted)
+                        or mps_replay.last_failure_kind=='nonfinite'),now=loop.time())
+                    # Replay already zeroed all uncommitted gradients.  A
+                    # failed window must NOT advance optimizer counters, nor
+                    # may a nonfinite gradient ever reach a signed update.
+                    local_steps,dropped,hold_state=handle_uncommitted_mps_failure(
+                        exc,local_steps,pending,mps_replay,
+                        mps_capacity_hold,mps_numeric_hold)
+                    # The previous successful backward calls in this partial
+                    # accumulation window were never optimizer commits.
+                    # Roll back the GUI's cumulative microbatch counter too.
+                    total_steps=rewind_discarded_telemetry_steps(total_steps,dropped)
+                    if hold_state=='mps-pressure':
+                        from .mps_accum_fallback_v15052 import lower_mps_accum_after_exhausted_oom
+                        change=lower_mps_accum_after_exhausted_oom(
+                            args,pending=pending,discarded=dropped)
+                        if change is not None:
+                            context_pressure.note_accum_reduction()
+                            print('KCIA MPS ADAPTIVE ACCUMULATION: '
+                                  f'{change[0]} -> {change[1]} '
+                                  'after exhausted PT OOM; no incomplete '
+                                  'gradients carried, existing AdamW moments '
+                                  'and signed history retained; effective '
+                                  'batch size decreased',flush=True)
+                    if hold_state=='numeric-pressure':
+                        print('KCIA QWEN NUMERIC HOLD: nonfinite PT window '
+                              f'context={int(args.max_length)} '
+                              f'discarded_unsaved_microbatches={dropped} '
+                              f'consecutive_failures={mps_numeric_hold.failures} '
+                              'optimizer_state=unchanged signed_events=unchanged; '
+                              'retrying with a NEW batch after cooldown; '
+                              'persistent failures require CPU or a '
+                              'numerically supported model. '
+                              f'reason={str(exc)[:350]}',flush=True)
+                    else:
+                        print('KCIA MPS CAPACITY HOLD: PT-only model cannot fit '
+                              f'even at context={int(args.max_length)}; '
+                              f'discarded_unsaved_microbatches={dropped} '
+                              'optimizer_state=unchanged signed_events=unchanged; '
+                              'waiting for physical memory headroom; try CPU '
+                              'or a smaller model if this persists. '
+                              f'reason={str(exc)[:350]}',flush=True)
+                    record_telemetry(hold_state,force=True)
+                    await asyncio.sleep(5.)
+                    continue
+                if mps_replay.last_failure_kind is not None:
+                    if _wan_bandit is not None:
+                        _wan_bandit.invalidate_block()
+                    context_pressure.note_failure(
+                        numeric=mps_replay.last_failure_kind=='nonfinite',now=loop.time())
+            check_live_mutations()
             local_steps+=1; pending[0]+=1; recent_loss=loss
             total_steps+=1
             if _wan_bandit is not None:
+                # Replay may have reduced context during this very step.
+                _wan_bandit.set_training_context(training_context_key(args,genesis))
+                if bandit_inbound_before != inbound_pipeline.applied:
+                    _wan_bandit.invalidate_block()
                 _wan_bandit.step(loss,inbound_applied=inbound_pipeline.applied)
             record_telemetry()
             if pending[0]>=args.grad_accum:
                 def advance_optimizer():
                     with adapter.lock:
-                        from .mixed_learning_v65 import clip_actor_grads
-                        clip_actor_grads(adapter,args)
-                        optimizer.step();optimizer.zero_grad(set_to_none=True)
+                        from .accumulation import commit_actor_window
+                        commit_actor_window(adapter,optimizer,args,pending[0])
                 await model_task(advance_optimizer,device=execution_device(args),model=model)
                 pending[0]=0
+                mps_replay.reset()
+                # Only a fully completed optimizer window demonstrates that
+                # the numeric fault was transient; a single finite
+                # microbatch does not reset our exponential backoff.
+                mps_numeric_hold.reset_on_committed_optimizer_step()
+                mps_capacity_hold.reset_on_committed_optimizer_step()
+                context_pressure.note_commit()
+            step_elapsed=time.monotonic()-training_block_started
+            resource_guard.observe_step(step_elapsed)
             if lobby is not None:
-                lobby.note_training(time.monotonic()-training_block_started)
+                lobby.note_training(step_elapsed)
             # Durable local-only adapter+AdamW state: an abrupt process death
             # must not reset every unsealed optimizer step to genesis.
-            publish_target=(adaptive_publish_steps(args.local_steps,living_count(),
-                            max_steps=getattr(args,'max_sync_steps',64))
-                            if getattr(args,'adaptive_sync',True) else args.local_steps)
-            if _wan_cadence_enabled:
-                publish_target=max(publish_target,_wan_cadence_target)
+            publish_target=max(runtime_publish_floor(),_wan_cadence_target)
             if (pending[0] == 0 and local_steps < publish_target
                 and getattr(args,'durable_every',4)
                 and local_steps % getattr(args,'durable_every',4) == 0):
@@ -4070,17 +6244,21 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 from .localprogress import _tip
                 save_started=time.monotonic()
                 async with inbound_commit_lock:
+                    check_live_mutations()
                     tip=_tip(journal)
                     mixer=getattr(args,'_v65_mixer',None)
                     if _v75_paired_active and mixer is not None and mixer.critic is not None:
                         await paired_saver.checkpoint(journal,adapter,optimizer,mixer,
-                                                     local_steps,journal_tip=tip)
+                                                     local_steps,journal_tip=tip,
+                                                     memory_guard=resource_guard)
                     else:
                         await working_saver.checkpoint(journal,adapter,optimizer,
-                                                       local_steps,journal_tip=tip)
+                                                       local_steps,journal_tip=tip,
+                                                       memory_guard=resource_guard)
                 last_working_save_ms=(time.monotonic()-save_started)*1000
             if local_steps>=publish_target:
-                await seal_if_needed()
+                if not await seal_if_needed():
+                    break
                 nonlocal_optimizer[0]=optimizer
                 await maybe_checkpoint()
                 await maybe_propose_compact_epoch()
@@ -4095,6 +6273,24 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                       f'channels={channels} authed={authed} synced={synced_count()} '
                       f'publish_target={publish_target} grad_accum={args.grad_accum} '
                       f'local_minibatches_total={total_steps} '
+                      f'gossip_queue_mib={sum(queued_payload_bytes(s.node.outgoing) for s in slots.values() if s.node)/1048576:.2f} '
+                      f'gossip_deferred={sum(s.node.gossip_deferred_pushes for s in slots.values() if s.node)} '
+                      f'gossip_waiters={gossip_budget.waiters} '
+                      f'egress_rate_mib_s={gossip_budget.bytes_per_second/1048576:.2f} '
+                      f'gossip_charged_mib={gossip_budget.traffic_bytes["gossip"]/1048576:.2f} '
+                      f'egress_charged_mib={gossip_budget.charged_bytes/1048576:.2f} '
+                      f'snapshot_charged_mib={gossip_budget.traffic_bytes["snapshot"]/1048576:.2f} '
+                      f'genesis_charged_mib={gossip_budget.traffic_bytes["genesis"]/1048576:.2f} '
+                      f'rtc_send_reserved_mib={send_budget.used/1048576:.2f} '
+                      f'rtc_send_peak_mib={send_budget.peak/1048576:.2f} '
+                      f'rtc_send_rejected={send_budget.rejected} '
+                      f'rtc_send_repair_mib={send_budget.repair/1048576:.2f} '
+                      f'rtc_send_repair_peak_mib={send_budget.repair_peak/1048576:.2f} '
+                      f'rtc_send_workspace_mib={send_budget.workspace/1048576:.2f} '
+                      f'rtc_receive_reserved_mib={receive_budget.used/1048576:.2f} '
+                      f'rtc_receive_peak_mib={receive_budget.peak/1048576:.2f} '
+                      f'rtc_receive_rejected={receive_budget.rejected} '
+                      f'rtc_receive_expired={receive_budget.expired} '
                       f'peer={args.peer_id}',flush=True)
                 ppo_metrics=getattr(args,'_v65_ppo_metrics',None)
                 if isinstance(ppo_metrics,dict):
@@ -4104,7 +6300,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                     def number(key):
                         try:return f'{float(ppo_metrics[key]):.5g}'
                         except (KeyError,ValueError,TypeError):return 'n/a'
-                    print('KCIA PPO DIAG '
+                    print('KCIA '+str(ppo_metrics.get('algorithm','ppo')).upper()+' DIAG '
                           f'reward={number("reward")} '
                           f'actor_loss={number("actor_loss")} critic_loss={number("critic_loss")} '
                           f'kl={number("kl")} clipfrac={number("clipfrac")} '
@@ -4113,132 +6309,209 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                           f'rollouts={int(ppo_metrics.get("rollouts",0))} '
                           f'optimizer_pending={pending[0]}',flush=True)
             await asyncio.sleep(0)
-        if local_steps:
-            await seal_if_needed()
+        final_sealed = not local_steps
+        if local_steps and not resource_emergency_stop:
+            final_sealed = await seal_if_needed()
+        elif resource_emergency_stop and local_steps:
+            print('KCIA RESOURCE GUARD: unsealed gradients discarded; signed journal '
+                  'and last committed state preserved',flush=True)
+        if not final_sealed:
+            print('KCIA FINAL EXPORT DEFERRED: unsigned local state; last durable checkpoints retained',flush=True)
         record_telemetry('done',force=True)
         # Stop network submissions before draining pending signed updates,
         # otherwise busy live peers can refill the queue forever.
-        network_receiver_task.cancel()
-        await asyncio.gather(network_receiver_task,return_exceptions=True)
+        if network_receiver_task is not None:
+            network_receiver_task.cancel()
+            await asyncio.gather(network_receiver_task,return_exceptions=True)
         await inbound_pipeline.drain()
         await working_saver.drain()
         # Clean shutdown: leave a current optimizer snapshot even if the
         # performance-oriented periodic working-save interval did not hit.
         from .localprogress import _tip
-        async with inbound_commit_lock:
-            final_tip=_tip(journal)
-            mixer=getattr(args,'_v65_mixer',None)
-            if _v75_paired_active and mixer is not None and mixer.critic is not None:
-                await paired_saver.checkpoint(journal,adapter,optimizer,mixer,0,
-                                              journal_tip=final_tip,force=True)
-                await paired_saver.drain()
-            else:
-                try:
-                    await model_task(save_working,journal,adapter,optimizer,0,device=execution_device(args),
-                                            journal_tip=final_tip)
-                except DiskPressureError as exc:
-                    log.warning('optional final optimizer snapshot deferred: %s',exc)
-        if getattr(args,'fast_resume_every',32)>0:
+        if final_sealed and not resource_emergency_stop:
+            async with inbound_commit_lock:
+                check_live_mutations()
+                final_tip=_tip(journal)
+                mixer=getattr(args,'_v65_mixer',None)
+                if _v75_paired_active and mixer is not None and mixer.critic is not None:
+                    await paired_saver.checkpoint(journal,adapter,optimizer,mixer,0,
+                                                  journal_tip=final_tip,force=True,
+                                                  memory_guard=resource_guard)
+                    await paired_saver.drain()
+                else:
+                    from .localprogress import estimate_working_capture_bytes
+                    if not resource_guard.allows_optional_capture(
+                            estimate_working_capture_bytes(adapter,optimizer)):
+                        print('KCIA RSS FINAL CHECKPOINT DEFERRED: insufficient '
+                              'headroom; signed journal preserved',flush=True)
+                    else:
+                        try:
+                            await model_task(save_working,journal,adapter,optimizer,0,
+                                             device=execution_device(args),journal_tip=final_tip)
+                        except DiskPressureError as exc:
+                            log.warning('optional final optimizer snapshot deferred: %s',exc)
+        if final_sealed and not resource_emergency_stop and getattr(args,'fast_resume_every',32)>0:
             await save_fast_resume_cache()
-        if args.shard_state_manifest and args.shard_store:
+        if final_sealed and not resource_emergency_stop and args.shard_state_manifest and args.shard_store:
             from .shards import export_state_sharded
+            from .optional_checkpoint_guard_v15052 import try_optional_sharded_export
             print(f'CHECKPOINT SAVE START: manifest={args.shard_state_manifest} '
                   f'objects={args.shard_store}',flush=True)
-            saved=await model_task(
-                export_state_sharded,model,args.shard_store,args.shard_state_manifest,device=execution_device(args),
-                model_id=adapter.model_id,revision=adapter.revision,peer_id=args.peer_id,
-                seq=journal.count(),adapter=adapter,shard_bytes=args.shard_mb*1024**2,
-                max_state_bytes=args.max_state_gb*1024**3)
-            print(f'CHECKPOINT SAVE COMPLETE: {args.shard_state_manifest} '
-                  f'bytes={saved["total_tensor_bytes"]}',flush=True)
-            # A clean shutdown can produce a generation boundary WITHOUT
-            # retaining every signed event body in the NEXT room. The
-            # descriptor does not authorize deleting this room's log yet.
-            if signer is not None and room_only:
-                from .generation_rollover import sign_live_checkpoint
-                descriptor=sign_live_checkpoint(journal,args.shard_state_manifest,
-                                                signer=signer)
-                print(f'KCIA GENERATION CHECKPOINT SIGNED: {descriptor}',flush=True)
-        if args.full_state_output:
+            saved,save_status=await try_optional_sharded_export(
+                model=model,adapter=adapter,store=args.shard_store,
+                manifest=args.shard_state_manifest,worker=model_task,
+                device=execution_device(args),exporter=export_state_sharded,
+                max_state_bytes=args.max_state_gb*1024**3,
+                reserve_mib=getattr(args,'min_free_disk_mib',512),
+                model_id=adapter.model_id,revision=adapter.revision,
+                peer_id=args.peer_id,seq=journal.count(),
+                shard_bytes=args.shard_mb*1024**2)
+            if saved is not None:
+                print(f'CHECKPOINT SAVE COMPLETE: {args.shard_state_manifest} '
+                      f'bytes={saved["total_tensor_bytes"]}',flush=True)
+                # Never sign a missing or partial checkpoint. Signed journal
+                # remains durable even when this optional full copy is skipped.
+                if signer is not None and room_only:
+                    from .generation_rollover import sign_live_checkpoint
+                    descriptor=sign_live_checkpoint(journal,args.shard_state_manifest,
+                                                    signer=signer)
+                    print(f'KCIA GENERATION CHECKPOINT SIGNED: {descriptor}',flush=True)
+            else:
+                print('KCIA CHECKPOINT ON SHUTDOWN SKIPPED: '
+                      f'reason={save_status} existing_verified_checkpoint_retained=1 '
+                      'signed_journal_retained=1',flush=True)
+        if final_sealed and not resource_emergency_stop and args.full_state_output:
             from .state import export_state
             export_state(model,args.full_state_output,model_id=adapter.model_id,
                 revision=adapter.revision,peer_id=args.peer_id,seq=journal.count(),
                 adapter=adapter,max_bytes=args.max_state_gb*1024**3)
     finally:
-        # A cancelled to_thread wrapper does not stop its OS worker. Drain the
-        # exporter before releasing journals, signer and shard-store resources.
-        if compact_export_task is not None:
-            try:
-                await asyncio.shield(compact_export_task)
-                # Publish an already completed signed candidate while the
-                # journal and compact ledger are still open on clean exit.
-                await maybe_propose_compact_epoch()
-            except Exception as exc:
-                log.warning('outstanding background export failed on shutdown: %s',exc)
-        if auto_epoch_prepare is not None:
-            auto_epoch_prepare.cancel()
-            await asyncio.gather(auto_epoch_prepare,return_exceptions=True)
-        if auto_epoch_service is not None:
-            await auto_epoch_service.close()
-        try:
-            await paired_saver.drain()
-        except Exception as exc:
-            log.error('paired Actor/Critic snapshot failed on shutdown: %s',exc)
-        local_critic=getattr(args,'_v65_mixer',None)
-        if local_critic is not None:
-            try:
-                await asyncio.to_thread(local_critic.close)
-            except Exception as exc:
-                log.error('PPO critic state could not be saved on shutdown: %s',exc)
-        # Keep any in-flight filesystem commit alive even if the enclosing
-        # coroutine is cancelled (thread cancellation cannot undo fsync).
-        await working_saver.drain()
-        telemetry.close()
+        import sys
+        from .shutdown_steps import ShutdownSteps
+        from .genesis_autosync_v1509 import AutoGenesisReceived
+        from .certified_cold_join_v15015 import CertifiedColdJoinReady
+        primary_error = sys.exc_info()[1]
+        exceptional_exit = primary_error is not None
+        restart_eval = isinstance(primary_error, (AutoGenesisReceived, CertifiedColdJoinReady))
         shutdown.set()
-        if wal_maintenance_task is not None:
-            await asyncio.gather(wal_maintenance_task,return_exceptions=True)
-        if network_receiver_task is not None:
-            network_receiver_task.cancel()
-            await asyncio.gather(network_receiver_task,return_exceptions=True)
-        await inbound_pipeline.stop()
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            await asyncio.gather(heartbeat_task,return_exceptions=True)
-        if watchdog_task is not None:
-            watchdog_task.cancel()
-            await asyncio.gather(watchdog_task,return_exceptions=True)
         if room_only:
             room_stop.set()
-            lobby_task.cancel()
-            await asyncio.gather(lobby_task,return_exceptions=True)
-        await asyncio.gather(*(stop_slot(slot) for slot in tuple(slots.values())),return_exceptions=True)
-        # Allow bounded RTC generation cleanup on shutdown while other peers
-        # stop concurrently, not serially 15s per channel.
-        retired=[slot.retiring for slot in slots.values() if slot.retiring is not None]
-        if retired:
-            await asyncio.gather(*retired,return_exceptions=True)
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try: loop.remove_signal_handler(sig)
-            except (RuntimeError, NotImplementedError): pass
-        for sig, handler in previous_signals.items():
-            try: signal.signal(sig,handler)
-            except ValueError: pass
-        if epoch_paxos is not None:epoch_paxos.close()
-        if generation_gc_task is not None:
-            await asyncio.gather(generation_gc_task,return_exceptions=True)
-        if generation_gc_runtime is not None:generation_gc_runtime.close()
-        if generation_ledger is not None:generation_ledger.close()
-        if generation_compact_control is not None:generation_compact_control.close()
-        if generation_compact_ledger is not None:generation_compact_ledger.close()
-        if carry_relay is not None:carry_relay.close()
-        if trajectory_gossip is not None:trajectory_gossip.close()
-        if critic_gossip is not None:critic_gossip.close()
-        journal.close()
-        if hasattr(optimizer,'close'):optimizer.close()
-        # An abandoned shadow should not hold an SSD optimizer allocation.
-        for prepared in auto_epoch_prepared.values():
-            shadow_optimizer=prepared.generation.optimizer
-            if shadow_optimizer is not optimizer and hasattr(shadow_optimizer,'close'):
-                shadow_optimizer.close()
-        if carry_archive is not None:
-            carry_archive.close()
+
+        async def cleanup():
+            steps = ShutdownSteps(log)
+            # Stop producers before draining consumers and releasing shared stores.
+            await steps.join('network receiver', [network_receiver_task], cancel=True)
+            await steps.join('heartbeat/watchdog', [heartbeat_task, watchdog_task], cancel=True)
+            if room_only:
+                await steps.join('lobby', [lobby_task], cancel=True)
+            if live_eval is not None and not restart_eval:
+                await steps.run('live eval', live_eval.close)
+                args._live_eval_service = None
+            if batch_prefetch is not None:
+                await steps.run('batch prefetch', batch_prefetch.close)
+            else:
+                close_batch = getattr(batch_iter, "close", None)
+                if callable(close_batch):
+                    await steps.run("training iterator", close_batch)
+            if compact_export_task is not None:
+                async def finish_export():
+                    await await_worker_boundary(compact_export_task)
+                    if not exceptional_exit and not local_steps and not pending[0]:
+                        await maybe_propose_compact_epoch()
+                await steps.run('compact export', finish_export, optional=True)
+            await steps.join('epoch prepare', [auto_epoch_prepare], cancel=True)
+            if auto_epoch_service is not None:
+                await steps.run('epoch service', auto_epoch_service.close)
+            await steps.run('paired snapshot', paired_saver.drain, optional=True)
+            await steps.run('inbound pipeline', inbound_pipeline.stop,
+                            drain_timeout=0. if exceptional_exit else 20.)
+            await steps.run('working snapshot', working_saver.drain, optional=True)
+            await steps.run('telemetry', telemetry.close)
+            # WAL maintenance may be in a non-cancellable filesystem worker.
+            await steps.join('WAL maintenance', [wal_maintenance_task])
+            await steps.join('RTC stop', [asyncio.create_task(stop_slot(slot))
+                                        for slot in tuple(slots.values())])
+            await steps.join('RTC retirement', [slot.retiring for slot in slots.values()])
+            # Every background user of ledgers/stores must finish before close.
+            await steps.join('delta carriers', tuple(delta_send_tasks | delta_receive_tasks))
+            await steps.join('compact vote', [generation_compact_vote_task])
+            await steps.join('generation GC', [generation_gc_task])
+            await steps.join('certified GC', tuple(certified_gc_tasks))
+            await steps.join('external delta archives', tuple(live_delta_tasks))
+            local_critic=getattr(args,'_v65_mixer',None)
+            if local_critic is not None:
+                async def close_critic():
+                    try:
+                        if exceptional_exit:
+                            from .mutation_guard import mark_optimizer_failed
+                            mark_optimizer_failed(getattr(local_critic,'critic_optim',None))
+                    finally:
+                        try:
+                            await await_worker_boundary(asyncio.create_task(
+                                asyncio.to_thread(local_critic.close)))
+                        finally:
+                            args._v65_mixer_adapter=None
+                await steps.run('mixed critic', close_critic)
+            await steps.run('signal handlers', restore_signals)
+            if carry_relay is not None:
+                await steps.run('carry relay', carry_relay.close_async)
+            active_ids={id(x) for x in (carry_relay,carry_archive,optimizer,journal)}
+            # Retain old resources if publication failed after rebinding.
+            # Close old relay before its archive/journal.
+            for label,resource in retiring_epoch_resources:
+                if id(resource) in active_ids:
+                    continue
+                close=getattr(resource,'close_async' if label=='old carry relay' else 'close',None)
+                if callable(close): await steps.run(label,close)
+            retiring_epoch_resources.clear()
+            for label, resource in (
+                ('epoch paxos', epoch_paxos),
+                ('generation GC runtime', generation_gc_runtime),
+                ('generation ledger', generation_ledger),
+                ('compact control', generation_compact_control),
+                ('compact ledger', generation_compact_ledger),
+                ('trajectory gossip', trajectory_gossip),
+                ('critic gossip', critic_gossip),
+                ('journal', journal),
+                ('optimizer', optimizer),
+            ):
+                close = getattr(resource, 'close', None)
+                if close is not None:
+                    await steps.run(label, close)
+            # Keep the stable room GC lease until ALL shadow writers and
+            # archives have been closed, not just the active journal.
+            closed_resources={id(optimizer),id(journal)}
+            for prepared in tuple(auto_epoch_prepared.values()):
+                shadow=prepared.generation
+                for label,resource in (('shadow optimizer',shadow.optimizer),
+                                       ('shadow journal',shadow.journal)):
+                    if id(resource) not in closed_resources:
+                        closed_resources.add(id(resource))
+                        close=getattr(resource,'close',None)
+                        if close is not None:
+                            await steps.run(label,close)
+            closed_archives=set()
+            for bundle in tuple(auto_epoch_candidate.values()):
+                archive=bundle[0]
+                if archive is not carry_archive and id(archive) not in closed_archives:
+                    closed_archives.add(id(archive))
+                    await steps.run('shadow archive', archive.close)
+            auto_epoch_prepared.clear()
+            auto_epoch_candidate.clear()
+            if carry_archive is not None:
+                await steps.run('carry archive', carry_archive.close)
+            await steps.run('online GC lease', _online_gc_peer.close)
+            steps.finish(exceptional_exit=exceptional_exit and not restart_eval)
+
+        # Shield the whole ordered teardown, not just individual workers.
+        # SQLite connections still close on their owning event-loop thread.
+        try:
+            await await_worker_boundary(asyncio.create_task(cleanup(), name='kcia-terminal-cleanup'))
+        except asyncio.CancelledError:
+            if not exceptional_exit:
+                raise
+            # Preserve the original failure or intentional restart exception.
+        except Exception:
+            if not exceptional_exit or restart_eval:
+                raise
+            log.exception('terminal cleanup failed while handling another error')

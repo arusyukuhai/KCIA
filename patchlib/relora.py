@@ -44,7 +44,7 @@ def reset_committed_factors(adapter, *, seed: int):
         # Seeding within fork_rng leaves sampling and unrelated training RNG
         # unchanged, and yields the same factors on signed-journal replay.
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(seed)
+            torch.random.default_generator.manual_seed(seed)
             for g in adapter.groups:
                 _refresh_spec(g.overlay.local)
                 for i, p in enumerate(g.overlay.local.parts):
@@ -58,14 +58,15 @@ def merge_and_reset_central(adapter, *, seed: int):
                for g in adapter.groups):
             raise PatchError('central merge only supports local unanchored adapters')
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(seed)
+            torch.random.default_generator.manual_seed(seed)
             for g in adapter.groups:
                 path, _, attr = g.aliases[0].rpartition('.')
                 original = adapter.model.get_submodule(path).parametrizations[attr].original
                 effective = original.float() + g.overlay.local.delta().detach().float()
-                if not torch.isfinite(effective).all():
+                candidate=effective.to(original.dtype)
+                if not torch.isfinite(candidate).all():
                     raise PatchError('nonfinite merged central weight')
-                original.copy_(effective.to(original.dtype))
+                original.copy_(candidate)
                 _refresh_spec(g.overlay.local)
 
 

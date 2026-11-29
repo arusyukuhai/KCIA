@@ -55,11 +55,11 @@ def test_physical_auto_rank_and_pin(tmp_path):
                          wide_lora_rank=4,local_loha_rank='auto',journal=tmp_path/'peer.db')
     low=SimpleNamespace(usable_bytes=128,device='cpu')
     high=SimpleNamespace(usable_bytes=4*1024**3,device='cuda')
-    assert choose_physical_rank(model,args,budget=low)['physical_rank']==1
+    assert choose_physical_rank(model,args,budget=low)['physical_rank']==8
     # Initial choice pinned despite much more memory available on restart.
-    assert choose_physical_rank(model,args,budget=high)['physical_rank']==1
-    args.local_loha_rank='8'
-    with pytest.raises(ValueError,match='cannot resize'):
+    assert choose_physical_rank(model,args,budget=high)['physical_rank']==8
+    args.local_loha_rank='4'
+    with pytest.raises(ValueError,match='at least 8'):
         choose_physical_rank(model,args,budget=high)
 
 

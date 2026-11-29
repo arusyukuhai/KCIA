@@ -118,17 +118,21 @@ class GenerationLedger:
         self.majority=len(committee)//2+1
         self.min_replicas=min_replicas
         self.db=sqlite3.connect(self.path,timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS config (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS votes (epoch INTEGER, peer TEXT, proposal TEXT NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(epoch,peer))')
-        self.db.execute('CREATE TABLE IF NOT EXISTS commits (epoch INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, wire TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        fingerprint=_digest([room,genesis,list(self.committee),min_replicas])
-        with self.db:
-            self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fingerprint))
-        if self.db.execute("SELECT value FROM config WHERE name='fingerprint'").fetchone()[0]!=fingerprint:
-            raise PatchError('generation committee/config changed on an existing ledger')
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS config (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS votes (epoch INTEGER, peer TEXT, proposal TEXT NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(epoch,peer))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS commits (epoch INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, wire TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            fingerprint=_digest([room,genesis,list(self.committee),min_replicas])
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fingerprint))
+            if self.db.execute("SELECT value FROM config WHERE name='fingerprint'").fetchone()[0]!=fingerprint:
+                raise PatchError('generation committee/config changed on an existing ledger')
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):self.db.close()
 

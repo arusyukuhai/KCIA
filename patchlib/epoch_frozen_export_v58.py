@@ -35,7 +35,7 @@ class _ImmutableFactor:
             if budget[0] > budget[1]:
                 raise PatchError('frozen factor snapshot exceeds memory budget')
             # Offload the *low-rank* factors, not full model tensors.
-            self.parts.append(part.detach().to('cpu', copy=True).contiguous())
+            self.parts.append(part.detach().to(device='cpu', copy=True, memory_format=torch.contiguous_format))
 
 
 class _ImmutableOverlay:

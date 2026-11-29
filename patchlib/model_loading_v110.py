@@ -71,7 +71,7 @@ def _create_factory(args):
 
 
 def resolve_device(device):
-    """Fail closed on Apple's native MPS aborts; GPU use requires explicit opt-in."""
+    """CUDA then Apple MPS then CPU, honoring explicit local opt-outs."""
     from .mps_policy_v92 import check_device, safe_auto_device, notify_safe_cpu
     if str(device) == 'auto':
         cuda = torch.cuda.is_available()
@@ -306,6 +306,8 @@ def load_model(args, *, use_adapter: bool):
     if not use_adapter:
         return mdl,revision
     resolved_scope=getattr(args,'target_scope','all')
+    if resolved_scope == 'architecture' and getattr(args,'optimizer','adamw') == 'lora-muon':
+        raise ValueError('architecture scope includes non-2D targets; use AdamW or legacy --target-scope linear for LoRA-Muon')
     # Automatic target detection is architecture-neutral, not GPT-Neo only.
     # The adapter records each selected layer's kind/rank in the layout digest
     # so incompatible P2P updates are rejected before application.
@@ -323,6 +325,7 @@ def load_model(args, *, use_adapter: bool):
                                wide_lora_rank=getattr(args,'wide_lora_rank',4),
                                local_rank=local_rank)
     print(f'adapter policy scope={resolved_scope} init={getattr(args,"init_style","balanced")}',flush=True)
+    print('ADAPTER ARCHITECTURE COVERAGE:', json.dumps(adapter.coverage, sort_keys=True), flush=True)
     check_adapter_placement(adapter)
     if getattr(args,'disk_linear_dir',None) or streaming:
         from .layer_offload import install_disk_linear_offload

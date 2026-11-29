@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,13 +22,24 @@ import tempfile
 import time
 
 from .core import PatchError
+from .mps_runtime_v91 import await_worker_boundary
+
+log = logging.getLogger(__name__)
 
 _SHA=re.compile(r'^[0-9a-f]{64}$')
 _ORIGIN=re.compile(r'^[a-zA-Z0-9_-]{1,128}$')
 CHUNK=8192
 INVENTORY_PAGE=16
 RECENT_PAGE=8  # reserve half of every offer for newly sealed signed updates
+# Legacy default for callers that do not supply an explicit event admission
+# budget. v150.20 removed the global 512 MiB limit, but the adjacent-generation
+# gossip constructor accidentally retained a *hard* 16 MiB ceiling and crashed
+# whenever elasticnet passed the larger resource-aware limit.
 MAX_EVENT=16*1024*1024
+# Only a wire-format/integer sanity bound, NOT the active admission budget.
+# The receiver's self.max_event (from event_limit_bytes) enforces the actual
+# per-worker bound before any on-disk spool is opened.
+MAX_WIRE_EVENT=(1 << 63)-1
 
 
 def _valid_id(x):
@@ -53,7 +65,7 @@ def validate_carry_control(kind,fields):
             if (not isinstance(e,list) or len(e)!=4 or not _valid_id(e[0]) or
                 type(e[1]) is not int or e[1]<1 or e[1]>=2**63 or
                 not isinstance(e[2],str) or not _SHA.fullmatch(e[2]) or
-                type(e[3]) is not int or not 0<e[3]<=MAX_EVENT):
+                type(e[3]) is not int or not 0<e[3]<=MAX_WIRE_EVENT):
                 raise PatchError('invalid carry inventory descriptor')
     else:
         if (not _valid_id(fields['origin']) or type(fields['seq']) is not int or
@@ -61,8 +73,9 @@ def validate_carry_control(kind,fields):
             not _SHA.fullmatch(fields['digest'])):
             raise PatchError('invalid carried event identity')
         if kind=='generation-carry-chunk':
-            if (type(fields['length']) is not int or not 0<fields['length']<=MAX_EVENT or
-                type(fields['index']) is not int or not 0<=fields['index']<=MAX_EVENT//CHUNK or
+            if (type(fields['length']) is not int or not 0<fields['length']<=MAX_WIRE_EVENT or
+                type(fields['index']) is not int or
+                not 0<=fields['index']<=(fields['length']-1)//CHUNK or
                 not isinstance(fields['data'],str) or len(fields['data'])>4*((CHUNK+2)//3)):
                 raise PatchError('invalid carry frame length')
             try: data=base64.b64decode(fields['data'],validate=True)
@@ -132,7 +145,8 @@ class AdjacentEpochCarryGossip:
     def __init__(self,*,source_genesis,source_journal,spool,carry_archive=None,
                  max_event=MAX_EVENT,offer_interval=1.0):
         if (not isinstance(source_genesis,str) or not _SHA.fullmatch(source_genesis) or
-            not 1<=max_event<=MAX_EVENT or not 0.1<=offer_interval<=60):
+            type(max_event) is not int or not 1<=max_event<=MAX_WIRE_EVENT or
+            type(offer_interval) not in (int,float) or not 0.1<=offer_interval<=60):
             raise ValueError('invalid carry gossip limits')
         if source_journal.genesis != source_genesis:
             raise PatchError('carry gossip source journal genesis mismatch')
@@ -154,6 +168,7 @@ class AdjacentEpochCarryGossip:
         self._last_need={};self._recent_sent={}
         self._send_requests={}   # one pending (origin, seq, digest) per neighbor
         self._fetch_tasks={}     # bounded disk-worker reads, NEVER in RTC callback
+        self._retired_tasks=set()
         self._submit_retry={}    # failed queue submissions are rate-limited
         self.bytes_sent=0;self.events_received=0
         self.bytes_read_for_delivery=0
@@ -164,11 +179,44 @@ class AdjacentEpochCarryGossip:
         self._cursor.pop(peer,None);self._sending.pop(peer,None)
         self._last_need.pop(peer,None);self._recent_sent.pop(peer,None)
         self._send_requests.pop(peer,None);self._submit_retry.pop(peer,None)
-        task=self._fetch_tasks.pop(peer,None)
-        if task is not None:
-            task.cancel()
-        if peer in self._inbox:self._inbox.pop(peer).close()
-        if peer in self._completed:self._completed.pop(peer).close()
+        entry=self._fetch_tasks.pop(peer,None)
+        if entry is not None:
+            # Entries are (key, Task), not Tasks. Do not cancel the executor
+            # wrapper: a running SQLite read cannot be stopped that way.
+            self._track_retired(entry[1])
+        for table in (self._inbox,self._completed):
+            obj=table.pop(peer,None)
+            if obj is None:
+                continue
+            if obj._verify_task is not None and not obj._verify_task.done():
+                async def retire_inbox(inbox=obj):
+                    try:
+                        await asyncio.gather(inbox._verify_task,return_exceptions=True)
+                    finally:
+                        inbox.close()
+                self._track_retired(asyncio.create_task(retire_inbox()))
+            else:
+                if obj._verify_task is not None and not obj._verify_task.cancelled():
+                    obj._verify_task.exception()
+                obj.close()
+
+    def _track_retired(self, task):
+        self._retired_tasks.add(task)
+        def finished(done):
+            self._retired_tasks.discard(done)
+            if not done.cancelled():
+                error=done.exception()
+                if error is not None:
+                    log.warning('retired carry worker failed: %s',error)
+        task.add_done_callback(finished)
+
+    async def close_async(self):
+        try:
+            self.close()
+        finally:
+            if self._retired_tasks:
+                await await_worker_boundary(asyncio.gather(
+                    *tuple(self._retired_tasks),return_exceptions=True))
 
     def _requestable(self,origin,seq,digest):
         if self.archive is None:return False
@@ -200,11 +248,18 @@ class AdjacentEpochCarryGossip:
                     self._peers[peer]=(origin,seq,digest)
                     return
         elif kind=='generation-carry-need':
-            event=self.journal.has(fields['origin'],fields['seq'])
-            if event is None or event[0]!=fields['digest']:
+            # Reject events above this worker's RAM-based admission budget
+            # BEFORE scheduling an async full-body SQLite read. A hostile
+            # authenticated peer must not force an oversized allocation by
+            # requesting a known signed event outside the current budget.
+            event=self.journal.db.execute(
+                'SELECT digest,wire_len FROM events WHERE origin=? AND seq=?',
+                (fields['origin'],fields['seq'])).fetchone()
+            if (event is None or event[0]!=fields['digest'] or
+                    not 0<event[1]<=self.max_event):
                 return
             key=(fields['origin'],fields['seq'],fields['digest'])
-            # Enqueue identity only; 16-MiB get()+hash MUST NOT block the
+            # Enqueue identity only; large get()+hash MUST NOT block the
             # WebRTC control event loop. flush_completed() resolves requests
             # with EventJournal.get_async() on its dedicated I/O worker.
             if (peer not in self._sending and peer not in self._fetch_tasks and
@@ -354,6 +409,9 @@ class AdjacentEpochCarryGossip:
             self.disconnect(peer)
 
     def close(self):
-        for peer in (set(self._inbox)|set(self._completed)|
-                     set(self._fetch_tasks)|set(self._send_requests)|
-                     set(self._sending)):self.disconnect(peer)
+        from contextlib import ExitStack
+        with ExitStack() as cleanup:
+            for peer in (set(self._inbox)|set(self._completed)|
+                         set(self._fetch_tasks)|set(self._send_requests)|
+                         set(self._sending)):
+                cleanup.callback(self.disconnect,peer)

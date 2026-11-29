@@ -66,6 +66,28 @@ def test_first_hello_send_failure_retries_before_heartbeat(tmp_path):
     asyncio.run(run())
 
 
+def test_signed_control_cannot_outrun_remote_hello(tmp_path):
+    """First outbound HELLO is not yet a negotiated training session."""
+    async def run():
+        a,sign,pub,_=auto_identity(tmp_path/'a.pem')
+        b,_,_,_=auto_identity(tmp_path/'b.pem')
+        n=ElasticNode('ws://localhost/ws','x'*32,origin=a,remote=b,genesis='0'*64,
+                      public_key=pub,signer=sign)
+        ch=Channel()
+        n._attach_channel(ch);ch.handlers['open']()
+        assert n.hello_sent and not n.hello_received
+        assert not n.control('generation-head',head={})
+        assert not n.control('inventory',ids=[])
+        assert not n.control('snapshot-request',request_id='a'*16)
+        assert [json.loads(s)['type'] for s in ch.sent]==['hello']
+        # A heartbeat may still be transmitted while waiting for HELLO:
+        # it is explicitly safe in read-only bootstrap mode.
+        assert n.control('heartbeat')
+        assert [json.loads(s)['type'] for s in ch.sent]==['hello','heartbeat']
+        ch.close()
+    asyncio.run(run())
+
+
 def test_stale_channel_close_cannot_cancel_current_connection(tmp_path):
     async def run():
         a,sign,pub,_=auto_identity(tmp_path/'a.pem')

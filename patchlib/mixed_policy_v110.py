@@ -93,6 +93,9 @@ def spec(args):
         generated['ppo_stability_v99'] = ppo_settings
     if sft_settings:
         generated['sft_ref_free_preference_v99'] = sft_settings
+    if getattr(args,'rl_algorithm','ppo')=='grpo':
+        generated['grpo_v15064']={'group_size':int(getattr(args,'grpo_group_size',4)), 'reference_kl':0.0, 'rollouts':'fresh-local-v1'}
+        generated['version']='pt-sft-grpo-v15064'
     if not getattr(args,'mix_policy',None):
         return generated
     path=Path(args.mix_policy)
@@ -119,6 +122,23 @@ def spec(args):
 
 
 def validate_args(args):
+    algorithm=getattr(args,'rl_algorithm','ppo')
+    if algorithm not in ('ppo','grpo'):
+        raise MixedLearningError('rl_algorithm must be ppo or grpo')
+    if algorithm=='grpo':
+        group=getattr(args,'grpo_group_size',4)
+        if type(group) is not int or not 2<=group<=8:
+            raise MixedLearningError('GRPO group size must be 2..8')
+        if (getattr(args,'distributed_critic',False) or getattr(args,'critic_rollout_gossip',False) or
+                getattr(args,'critic_kind','mlp')!='mlp' or getattr(args,'critic_init',None) or
+                getattr(args,'ppo_reward','token_match') not in ('exact','token_match') or
+                getattr(args,'ppo_reference_aux_coef',0) or getattr(args,'ppo_adaptive_kl',False) or
+                getattr(args,'critic_offpolicy','auto')=='trajectory_is'):
+            raise MixedLearningError('GRPO requires local reference rewards; PPO Critic, auxiliary and adaptive KL are unsupported')
+        if float(getattr(args,'ppo_kl_coef',.02))!=0 or int(getattr(args,'ppo_reuse',2))!=1:
+            raise MixedLearningError('GRPO v150.64 requires --ppo-kl-coef 0 --ppo-reuse 1 (fresh groups, no reference model)')
+        if not source_selected(args,'ppo') and not getattr(args,'mix_policy',None) and not getattr(args,'_allow_pt_only',False):
+            raise MixedLearningError('GRPO requires an RL dataset (PPO dataset fields)')
     if not enabled(args) and not getattr(args,'mix_policy',None):
         return
     try:

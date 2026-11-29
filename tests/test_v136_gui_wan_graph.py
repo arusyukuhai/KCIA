@@ -91,7 +91,9 @@ def test_frontend_source_and_chart_cadence():
 def test_frontend_scope_filter_executes_on_sample_rooms():
     """Exercise actual JS filter, not a Python copy of its logic."""
     js=(ROOT/'web/desktop_webview.js').read_text()
-    src=js[js.index('function modelFiltered(){'):js.index('function statusClass(')]
+    # v143 sorting is a separate helper defined before modelFiltered.
+    # Include both; isolated filter tests must exercise the actual sorter.
+    src=(js[js.index('const roomMetric='):js.index('function statusClass(')])
     code='''
 const models=[
  {room_id:'a',model:'a',datasets:[],local:true,on_wan:false,wan_registered:false},

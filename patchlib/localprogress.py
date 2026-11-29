@@ -28,6 +28,19 @@ def _parameters(adapter):
     return list(adapter.trainable_parameters())
 
 
+def estimate_working_capture_bytes(adapter, optimizer):
+    """Count CPU clones before allocating any working-checkpoint tensors."""
+    total = 0
+    with adapter.lock:
+        for param in adapter.trainable_parameters():
+            total += param.numel() * param.element_size()
+            for name in ('step', 'exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+                state = optimizer.state.get(param, {}).get(name)
+                if isinstance(state, torch.Tensor):
+                    total += state.numel() * state.element_size()
+    return total
+
+
 def snapshot_path(journal):
     return Path(str(journal.path) + '.working.safetensors')
 
@@ -42,14 +55,17 @@ def capture_working(journal, adapter, optimizer, steps: int, *, journal_tip=None
         raise ValueError('invalid local step')
     tensors = {}
     with adapter.lock, torch.no_grad():
+        from .mutation_guard import require_optimizer_healthy
+        require_optimizer_healthy(optimizer)
         params = _parameters(adapter)
         for i, param in enumerate(params):
-            tensors[f'f.{i}'] = param.detach().to('cpu').contiguous().clone()
+            tensors[f'f.{i}'] = param.detach().to(device='cpu', copy=True).contiguous()
+            state = optimizer.state.get(param, {})
             for name in ('step','exp_avg','exp_avg_sq','max_exp_avg_sq'):
-                if name in optimizer.state[param]:
-                    value = optimizer.state[param][name]
+                if name in state:
+                    value = state[name]
                     if isinstance(value, torch.Tensor):
-                        tensors[f'o.{i}.{name}'] = value.detach().to('cpu').contiguous().clone()
+                        tensors[f'o.{i}.{name}'] = value.detach().to(device='cpu', copy=True).contiguous()
         meta = {'version':1,'genesis':journal.genesis,
                 'tip':(journal_tip if journal_tip is not None else _tip(journal)),
                 'steps':steps,'layout':adapter.layout,'kind':adapter.kind,
@@ -85,13 +101,15 @@ def write_working_capture(captured):
         dfd=os.open(target.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
         try: os.fsync(dfd)
         finally: os.close(dfd)
-        if disk_optimizer is not None:
-            # Old immutable reflink snapshots are no longer authoritative.
-            import shutil
-            keep = meta['disk_optimizer']['folder']
-            for folder in target.parent.glob(target.name+'.moments-*'):
-                if folder.is_dir() and not folder.is_symlink() and folder.name!=keep:
-                    shutil.rmtree(folder)
+        # Reuse the startup collector's strict names and current pointer.
+        # The caller serializes all working saves under the journal ownership.
+        from .disk_health_v86 import cleanup_working_orphans
+        suffix='.working.safetensors'
+        if target.name.endswith(suffix):
+            try:
+                cleanup_working_orphans(str(target)[:-len(suffix)])
+            except OSError as exc:
+                print(f'KCIA working moment cleanup deferred: {exc}',flush=True)
     finally:
         name.unlink(missing_ok=True)
         if disk_optimizer is not None and not published:
@@ -116,8 +134,9 @@ class AsyncWorkingSaver:
         self.task = None
         self.skipped = 0
         self.disk_ms = 0.0
+        self.memory_deferred = 0
 
-    async def checkpoint(self,journal,adapter,optimizer,steps,*,journal_tip=None):
+    async def checkpoint(self,journal,adapter,optimizer,steps,*,journal_tip=None,memory_guard=None):
         import asyncio
         import time
         if self.task is not None:
@@ -125,9 +144,21 @@ class AsyncWorkingSaver:
                 self.skipped += 1
                 return False
             self.task.result()  # surface a failed fsync immediately
+        # The signed journal remains durable without this optional optimizer
+        # snapshot. Avoid doubling RSS during background CPU capture.
+        if memory_guard is not None and not memory_guard.allows_optional_capture(
+                estimate_working_capture_bytes(adapter, optimizer)):
+            self.skipped += 1
+            self.memory_deferred += 1
+            if self.memory_deferred == 1 or self.memory_deferred % 30 == 0:
+                print('KCIA RSS CHECKPOINT DEFERRED: insufficient headroom for '
+                      'optional working tensors; signed journal preserved',flush=True)
+            return False
         # Capture is an atomic tensor snapshot at the caller's optimizer
         # boundary; only this (much shorter) stage gates further training.
         from .disk_health_v86 import DiskPressureError
+        if journal_tip is None:
+            journal_tip = _tip(journal)  # SQLite connection belongs to caller
         try:
             from .mps_runtime_v91 import model_task
             captured = await model_task(capture_working,journal,adapter,optimizer,
@@ -138,7 +169,11 @@ class AsyncWorkingSaver:
             return False
         async def flush():
             started=time.monotonic()
-            await asyncio.to_thread(write_working_capture,captured)
+            try:
+                await asyncio.to_thread(write_working_capture,captured)
+            except DiskPressureError as exc:
+                self.skipped += 1
+                print(f'KCIA WORKING CHECKPOINT deferred: {exc}',flush=True)
             self.disk_ms=(time.monotonic()-started)*1000
         self.task=asyncio.create_task(flush(),name='kcia-working-snapshot-writer')
         return True
@@ -149,10 +184,11 @@ class AsyncWorkingSaver:
 
     async def drain(self):
         if self.task is not None:
-            await self.task
+            from .mps_runtime_v91 import await_worker_boundary
+            await await_worker_boundary(self.task)
 
 
-def restore_working(journal, adapter, optimizer):
+def restore_working(journal, adapter, optimizer, *, journal_tip=None):
     target = snapshot_path(journal)
     if not target.is_file():
         return 0
@@ -162,7 +198,7 @@ def restore_working(journal, adapter, optimizer):
             raise PatchError('corrupt local working snapshot') from e
         if meta.get('genesis')!=journal.genesis or meta.get('layout')!=adapter.layout or meta.get('kind')!=adapter.kind or meta.get('rank')!=adapter.rank or meta.get('alpha')!=adapter.alpha:
             raise PatchError('local working snapshot is from a different model or adapter')
-        if meta.get('tip')!=_tip(journal):
+        if meta.get('tip')!=(journal_tip if journal_tip is not None else _tip(journal)):
             # A newer committed event supersedes this local factor snapshot.
             # Never reapply factors to a changed base.
             return 0
@@ -176,31 +212,59 @@ def restore_working(journal, adapter, optimizer):
         disk_mode = getattr(optimizer,'live_disk_optimizer_v59',False)
         if disk_mode != ('disk_optimizer' in meta):
             raise PatchError('optimizer checkpoint format differs from selected live optimizer')
+        allowed = expected | {f'o.{i}.{name}' for i in range(len(params))
+                              for name in ('step','exp_avg','exp_avg_sq','max_exp_avg_sq')}
+        if not keys <= allowed:
+            raise PatchError('unexpected optimizer parameter index')
+        adamw_groups = ({id(p): group for group in optimizer.param_groups
+                         for p in group['params']}
+                        if isinstance(optimizer, torch.optim.AdamW) else {})
         restored = []
         for i, p in enumerate(params):
             t = reader.get_tensor(f'f.{i}')
             if t.shape != p.shape or t.dtype!=p.dtype or not torch.isfinite(t).all():
                 raise PatchError('working snapshot factor mismatch or nonfinite')
             record = {}
+            group = adamw_groups.get(id(p))
+            if group is not None:
+                names = {name for name in ('step','exp_avg','exp_avg_sq','max_exp_avg_sq')
+                         if f'o.{i}.{name}' in keys}
+                required = {'step','exp_avg','exp_avg_sq'}
+                if group.get('amsgrad', False):
+                    required.add('max_exp_avg_sq')
+                if names and names != required:
+                    raise PatchError('incomplete or incompatible AdamW moment state')
             for name in ('step','exp_avg','exp_avg_sq','max_exp_avg_sq'):
                 key = f'o.{i}.{name}'
                 if key not in keys: continue
                 item = reader.get_tensor(key)
                 if name == 'step':
-                    if item.numel()!=1: raise PatchError('invalid AdamW step')
-                    record[name] = item.to('cpu')
+                    if (item.numel()!=1 or not item.is_floating_point() or
+                            not bool(torch.isfinite(item).all())):
+                        raise PatchError('invalid AdamW step')
+                    step = float(item.item())
+                    if step < 0 or not step.is_integer():
+                        raise PatchError('invalid AdamW step')
+                    step_device = (p.device if group is not None and
+                                   (group.get('capturable') or group.get('fused')) else 'cpu')
+                    record[name] = item.to(device=step_device, copy=True)
                 else:
                     if item.shape!=p.shape or item.dtype!=p.dtype or not torch.isfinite(item).all():
                         raise PatchError('invalid AdamW moment')
-                    record[name] = item.to(p.device)
+                    if name in ('exp_avg_sq','max_exp_avg_sq') and bool((item < 0).any()):
+                        raise PatchError('negative AdamW second moment')
+                    record[name] = item.to(device=p.device, copy=True)
             restored.append((p,t,record))
-        with adapter.lock, torch.no_grad():
+        from .mutation_guard import verified_restore
+        with adapter.lock, torch.no_grad(), verified_restore(optimizer):
             if disk_mode:
                 optimizer.restore_moments(meta['disk_optimizer'],target.parent)
             for p,t,record in restored:
-                p.copy_(t.to(p.device))
+                p.copy_(t)
                 p.grad = None
                 if not disk_mode:
-                    optimizer.state[p].clear()
-                    optimizer.state[p].update(record)
+                    if record:
+                        optimizer.state[p] = record
+                    else:
+                        optimizer.state.pop(p, None)
         return meta['steps']

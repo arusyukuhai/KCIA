@@ -22,6 +22,10 @@ CONFIG_CLASSES = {
     'GemmaConfig': 'gemma', 'Gemma2Config': 'gemma2', 'Phi3Config': 'phi3',
     'OPTConfig': 'opt', 'BloomConfig': 'bloom', 'BertConfig': 'bert',
     'T5Config': 't5', 'BartConfig': 'bart',
+    'MambaConfig': 'mamba', 'Mamba2Config': 'mamba2',
+    'Qwen3Config': 'qwen3', 'Qwen3MoeConfig': 'qwen3_moe',
+    'Qwen3NextConfig': 'qwen3_next',
+    'Qwen3_5Config': 'qwen3_5', 'Qwen3_5MoeConfig': 'qwen3_5_moe',
 }
 MAX_KWARGS = 70
 MAX_DESIGN_BYTES = 2500

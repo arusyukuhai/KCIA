@@ -76,7 +76,7 @@ def test_snapshot_inventory_allows_4096_origins():
             def execute(self, sql):
                 if 'MAX(seq)' in sql:
                     return ((f'p{i:032x}',1) for i in range(4096))
-                return ((f'p{i:032x}',1,'a'*64) for i in range(4096))
+                return ((f'p{i:032x}',1,'a'*64,1.0) for i in range(4096))
         db=DB()
     digest,count,cutoffs=snapshot_inventory(Journal())
     assert len(cutoffs)==4096 and count==4096 and len(digest)==64

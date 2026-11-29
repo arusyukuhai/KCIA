@@ -34,7 +34,8 @@ def test_receive_digest_is_computed_incrementally(monkeypatch):
         assert receiver.feed(raw[offset:offset + CHUNK]) is None
     assert receiver.feed(json.dumps({'v': 1, 'type': 'end', 'id': 'test'})) == raw
     assert max(hashed_sizes) <= CHUNK
-    assert receiver.data == bytearray()
+    # v147+ stores the frame in BytesIO; completion must release its buffer.
+    assert receiver.data.getbuffer().nbytes == 0
 
 
 def test_large_transmit_hash_is_off_event_loop(monkeypatch):

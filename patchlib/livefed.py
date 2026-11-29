@@ -21,6 +21,8 @@ from typing import Callable
 
 import torch
 
+from .large_event_budget_v15020 import event_limit_bytes
+
 from .core import (FactorDelta, PatchError, UniversalAdapter, _canonical_json,
                    _cp, decode_patch, PEER_ID)
 from .identity import signer_from_pem, verifier_from_pem
@@ -291,7 +293,7 @@ async def _train_live_impl(args, *, load_model: Callable, training_batches: Call
     for peer,room in links.items():
         verifier = verifier_from_pem(keys[peer]) if peer in keys else None
         nodes[peer] = PatchNode(args.ws,room,args.token,
-                               max_bytes=args.max_patch_mb*1024**2,
+                               max_bytes=event_limit_bytes(args.max_patch_mb),
                                signer=signer,verifier=verifier)
         tasks[peer] = asyncio.create_task(nodes[peer].run(),name='connection-'+peer)
     def check_connections():
@@ -331,13 +333,15 @@ async def _train_live_impl(args, *, load_model: Callable, training_batches: Call
                 step += 1; accumulated += 1
                 if accumulated == args.grad_accum:
                     with adapter.lock:
-                        optimizer.step(); optimizer.zero_grad(set_to_none=True)
+                        from .accumulation import commit_actor_window
+                        commit_actor_window(adapter,optimizer,args,accumulated)
                     accumulated = 0
                 if step == 1 or step % args.log_steps == 0:
                     print(f'round {round_id} step={step}/{args.local_steps} loss={last_loss:.6g}',flush=True)
             if accumulated:
                 with adapter.lock:
-                    optimizer.step();optimizer.zero_grad(set_to_none=True)
+                    from .accumulation import commit_actor_window
+                    commit_actor_window(adapter,optimizer,args,accumulated)
             # Seal and fan out the exact same immutable bytes on every link.
             wire = engine.seal_local(wire_dtype=args.wire_dtype)
             await asyncio.gather(*(node.outgoing.put(wire) for node in nodes.values()))

@@ -5,7 +5,9 @@ existing bounded trajectory frontier/need gossip. KTR82 references their exact
 checkpoint digest. A missing checkpoint NEVER produces an applied receipt.
 """
 from __future__ import annotations
+import asyncio
 import hashlib
+import io
 import json
 import math
 import struct
@@ -74,6 +76,12 @@ def _head(origin,seq,genesis,epoch,payload,pub):
 
 
 def page_wire(origin,seq,genesis,epoch,blob,index,signer,*,pub=None):
+    return _page_wire(origin,seq,genesis,epoch,blob,index,signer,
+                      checkpoint_digest(blob),pub=pub)
+
+
+def _page_wire(origin,seq,genesis,epoch,blob,index,signer,committed_digest,*,pub=None):
+    # Only local(), after hashing the immutable bytes once, uses this helper.
     if not isinstance(blob,bytes) or not blob or len(blob)>MAX_CHECKPOINT_BYTES:
         raise PatchError('invalid v82 behavior checkpoint')
     total=(len(blob)+PAGE_BYTES-1)//PAGE_BYTES
@@ -81,7 +89,7 @@ def page_wire(origin,seq,genesis,epoch,blob,index,signer,*,pub=None):
         raise PatchError('v82 checkpoint page index overflow')
     payload=blob[index*PAGE_BYTES:(index+1)*PAGE_BYTES]
     head=_head(origin,seq,genesis,epoch,payload,pub)
-    head.update(checkpoint=checkpoint_digest(blob),index=index,total=total,checkpoint_size=len(blob))
+    head.update(checkpoint=committed_digest,index=index,total=total,checkpoint_size=len(blob))
     return _seal(head,payload,signer,CP_MAGIC,CP_DOMAIN)
 
 
@@ -145,31 +153,50 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
         self.base_resolver=kwargs.pop('base_resolver',None)
         kwargs['_lane_tag']='v82'
         super().__init__(*args,**kwargs)
-        self.journal.db.execute('''CREATE TABLE IF NOT EXISTS v82_pages
-            (origin TEXT NOT NULL, checkpoint TEXT NOT NULL, idx INTEGER NOT NULL,
-             total INTEGER NOT NULL, checkpoint_size INTEGER NOT NULL,
-             actor_epoch TEXT NOT NULL, seq INTEGER NOT NULL,
-             PRIMARY KEY(origin,checkpoint,idx))''')
-        self.journal.db.execute('''CREATE TABLE IF NOT EXISTS v82_rollouts
-            (origin TEXT NOT NULL, seq INTEGER NOT NULL, checkpoint TEXT NOT NULL,
-             actor_epoch TEXT NOT NULL, PRIMARY KEY(origin,seq))''')
-        self.journal.db.commit()
-        self._reindex()
+        self._pending_cursor=None
+        try:
+            self.journal.db.execute('''CREATE TABLE IF NOT EXISTS v82_pages
+                (origin TEXT NOT NULL, checkpoint TEXT NOT NULL, idx INTEGER NOT NULL,
+                 total INTEGER NOT NULL, checkpoint_size INTEGER NOT NULL,
+                 actor_epoch TEXT NOT NULL, seq INTEGER NOT NULL,
+                 PRIMARY KEY(origin,checkpoint,idx))''')
+            self.journal.db.execute('''CREATE TABLE IF NOT EXISTS v82_rollouts
+                (origin TEXT NOT NULL, seq INTEGER NOT NULL, checkpoint TEXT NOT NULL,
+                 actor_epoch TEXT NOT NULL, PRIMARY KEY(origin,seq))''')
+            self.journal.db.execute('CREATE INDEX IF NOT EXISTS v82_pages_event ON v82_pages(origin,seq)')
+            self.journal.db.commit()
+            self._reindex()
+        except BaseException:
+            self.journal.close()
+            raise
 
     def _reindex(self):
         # Rebuild orphaned index rows after a crash between EventJournal's
         # fsynced append and v82 index commit (no cross-file transaction).
-        for origin,seq in self.journal.db.execute('''SELECT e.origin,e.seq FROM events e
-            LEFT JOIN v82_rollouts r ON e.origin=r.origin AND e.seq=r.seq
-            LEFT JOIN v82_pages p ON e.origin=p.origin AND e.seq=p.seq
-            WHERE r.seq IS NULL AND p.seq IS NULL ORDER BY e.origin,e.seq''').fetchall():
-            wire=self.journal.get(origin,seq)
-            if wire is None:raise PatchError('missing immutable v82 event archive')
-            self._index(wire,origin,seq)
+        # Keyset pagination bounds startup memory and avoids repeatedly
+        # scanning the already-repaired prefix. The page event index makes
+        # the anti-join a lookup instead of a scan of each checkpoint.
+        query = """SELECT e.origin,e.seq FROM events e
+            WHERE NOT EXISTS (SELECT 1 FROM v82_rollouts r WHERE r.origin=e.origin AND r.seq=e.seq)
+              AND NOT EXISTS (SELECT 1 FROM v82_pages p WHERE p.origin=e.origin AND p.seq=e.seq)"""
+        cursor=None
+        while True:
+            suffix=' ORDER BY e.origin,e.seq LIMIT 256'
+            rows=(self.journal.db.execute(query+suffix).fetchall() if cursor is None else
+                  self.journal.db.execute(query+' AND (e.origin,e.seq)>(?,?)'+suffix,cursor).fetchall())
+            if not rows:break
+            for origin,seq in rows:
+                wire=self.journal.get(origin,seq)
+                if wire is None:raise PatchError('missing immutable v82 event archive')
+                self._index(wire,origin,seq)
+            cursor=rows[-1]
 
     def _index(self,wire,origin,seq):
-        if wire.startswith(CP_MAGIC):
-            h,_=parse_page(wire,self.genesis,self.allowed_epochs,self.trusted)
+        h=self._verified_header(wire)
+        self._index_header(wire.startswith(CP_MAGIC),h,origin,seq)
+
+    def _index_header(self,is_page,h,origin,seq):
+        if is_page:
             if (h['origin'],h['seq'])!=(origin,seq):raise PatchError('invalid v82 stored page identity')
             prior=self.journal.db.execute('SELECT seq FROM v82_pages WHERE origin=? AND checkpoint=? AND idx=?',
                 (origin,h['checkpoint'],h['index'])).fetchone()
@@ -180,17 +207,16 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
                     (origin,checkpoint,idx,total,checkpoint_size,actor_epoch,seq)
                     VALUES(?,?,?,?,?,?,?)''',
                     (origin,h['checkpoint'],h['index'],h['total'],h['checkpoint_size'],h['actor_epoch'],seq))
-        elif wire.startswith(TR_MAGIC):
-            h,_=parse_rollout(wire,self.genesis,self.allowed_epochs,self.trusted,
-                               reward_mode=self.reward_mode,max_length=self.max_length)
+        else:
             if (h['origin'],h['seq'])!=(origin,seq):raise PatchError('invalid v82 stored rollout identity')
             with self.journal.db:
                 self.journal.db.execute('INSERT OR IGNORE INTO v82_rollouts(origin,seq,checkpoint,actor_epoch) VALUES(?,?,?,?)',
                                       (origin,seq,h['checkpoint'],h['actor_epoch']))
-        else:raise PatchError('mixed v80/v82 or Actor event in v82 trajectory journal')
 
-    def local(self,rollout,*,checkpoint=None,actor_tip=None):
+    def local(self,rollout,*,checkpoint=None,actor_tip=None,fanout_pages=None):
         validate_rollout(rollout,max_length=self.max_length,reward_mode=self.reward_mode)
+        if fanout_pages is not None and (type(fanout_pages) is not int or fanout_pages<0):
+            raise ValueError('invalid speculative page limit')
         d=checkpoint_digest(checkpoint)
         total=(len(checkpoint)+PAGE_BYTES-1)//PAGE_BYTES
         frames=[]
@@ -204,10 +230,11 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
         for i in range(total):
             if i in have:continue
             seq=self.journal.next_seq(self.self_id)
-            wire=page_wire(self.self_id,seq,self.genesis,self.actor_epoch,checkpoint,i,self.signer,pub=self.pub)
+            wire=_page_wire(self.self_id,seq,self.genesis,self.actor_epoch,checkpoint,i,self.signer,d,pub=self.pub)
             if not self.journal.append(self.self_id,seq,wire):raise PatchError('duplicate local v82 checkpoint page')
             self._index(wire,self.self_id,seq)
-            frames.append(wire)
+            if fanout_pages is None or len(frames)<fanout_pages:
+                frames.append(wire)
         seq=self.journal.next_seq(self.self_id)
         wire=rollout_wire(self.self_id,seq,self.genesis,self.actor_epoch,rollout,d,self.signer,pub=self.pub,actor_tip=actor_tip)
         if not self.journal.append(self.self_id,seq,wire):raise PatchError('duplicate local v82 trajectory')
@@ -216,29 +243,134 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
         frames.append(wire)
         return frames
 
-    def ingest(self,wire):
+    async def local_responsive(self,rollout,*,checkpoint,actor_tip=None,
+                               fanout_pages=None,model_worker):
+        """Keep the caller's async model fences through durable publication.
+
+        Build and verify bounded batches of up to eight pages; only speculative
+        pages survive the append. SQLite indexes stay on the owner thread. The model worker
+        must acquire adapter.lock and must not access the journal connection.
+        """
+        from .mps_runtime_v91 import await_worker_boundary
+        async def commit():
+            if fanout_pages is not None and (type(fanout_pages) is not int or fanout_pages<0):
+                raise ValueError('invalid speculative page limit')
+            def prepare():
+                validate_rollout(rollout,max_length=self.max_length,reward_mode=self.reward_mode)
+                return checkpoint_digest(checkpoint)
+            d=await asyncio.to_thread(prepare)
+            total=(len(checkpoint)+PAGE_BYTES-1)//PAGE_BYTES
+            existing=self.journal.db.execute('SELECT idx,actor_epoch,total,checkpoint_size FROM v82_pages WHERE origin=? AND checkpoint=?',(self.self_id,d)).fetchall()
+            if any(e[1]!=self.actor_epoch or e[2]!=total or e[3]!=len(checkpoint) for e in existing):
+                raise PatchError('v82 checkpoint was already committed under a different Actor epoch')
+            have={e[0] for e in existing}
+            frames=[]
+            async def append_frame(build,seq,is_page):
+                def prepare_frame():
+                    wire=build()
+                    return wire,self._verified_header(wire)
+                wire,h=await asyncio.to_thread(prepare_frame)
+                if not await self.journal.append_async(self.self_id,seq,wire):
+                    raise PatchError('duplicate local v82 event')
+                self._index_header(is_page,h,self.self_id,seq)
+                return wire
+            # The caller's publication fence serializes allocation of local
+            # sequence numbers. Build at most eight pages (the journal's
+            # batch limit), verify each before the durable batch append, then
+            # publish indices on the owner thread. Crash gaps are reindexed.
+            missing=[i for i in range(total) if i not in have]
+            for offset in range(0,len(missing),8):
+                indices=missing[offset:offset+8]
+                start=self.journal.next_seq(self.self_id)
+                def prepare_pages():
+                    prepared=[]
+                    for seq,i in enumerate(indices,start):
+                        wire=_page_wire(self.self_id,seq,self.genesis,self.actor_epoch,
+                                        checkpoint,i,self.signer,d,pub=self.pub)
+                        prepared.append((seq,wire,self._verified_header(wire)))
+                    return prepared
+                prepared=await asyncio.to_thread(prepare_pages)
+                flags=await self.journal.append_many_async(
+                    [(self.self_id,seq,wire) for seq,wire,_ in prepared])
+                if not all(flags):raise PatchError('duplicate local v82 checkpoint page')
+                for seq,wire,h in prepared:
+                    self._index_header(True,h,self.self_id,seq)
+                    if fanout_pages is None or len(frames)<fanout_pages:frames.append(wire)
+                del prepared,wire,h
+            seq=self.journal.next_seq(self.self_id)
+            wire=await append_frame(lambda: rollout_wire(self.self_id,seq,self.genesis,self.actor_epoch,rollout,d,self.signer,pub=self.pub,actor_tip=actor_tip),seq,False)
+            self._persist_state(await model_worker(self._snapshot),(self.self_id,seq))
+            frames.append(wire)
+            return frames
+        return await await_worker_boundary(asyncio.create_task(commit()))
+
+    async def persist_responsive(self,model_worker):
+        from .mps_runtime_v91 import await_worker_boundary
+        async def commit():
+            self._persist_state(await model_worker(self._snapshot))
+        await await_worker_boundary(asyncio.create_task(commit()))
+
+    def _verified_header(self,wire):
         if wire.startswith(CP_MAGIC):
             h,_=parse_page(wire,self.genesis,self.allowed_epochs,self.trusted)
         elif wire.startswith(TR_MAGIC):
             h,_=parse_rollout(wire,self.genesis,self.allowed_epochs,self.trusted,
                                reward_mode=self.reward_mode,max_length=self.max_length)
         else:raise PatchError('v82 room rejects legacy or unsigned trajectories')
+        return h
+
+    def _check_ingest(self,is_page,h):
         origin,seq=h['origin'],h['seq']
         # Do not poison the immutable event archive with a second signed
         # page for the same checkpoint offset at a different journal seq.
-        if wire.startswith(CP_MAGIC):
+        if is_page:
+            commitment=self.journal.db.execute('''SELECT total,checkpoint_size,actor_epoch FROM v82_pages
+                WHERE origin=? AND checkpoint=? LIMIT 1''',(origin,h['checkpoint'])).fetchone()
+            if commitment is not None and tuple(commitment)!=(h['total'],h['checkpoint_size'],h['actor_epoch']):
+                raise PatchError('conflicting behavior checkpoint commitment')
             old=self.journal.db.execute('SELECT seq FROM v82_pages WHERE origin=? AND checkpoint=? AND idx=?',
                 (origin,h['checkpoint'],h['index'])).fetchone()
             if old is not None and old[0]!=seq:
                 raise PatchError('conflicting behavior checkpoint page index')
-        prior=self.journal.has(origin,seq)
+        return self.journal.has(origin,seq)
+
+    def ingest(self,wire):
+        h=self._verified_header(wire)
+        is_page=wire.startswith(CP_MAGIC)
+        origin,seq=h['origin'],h['seq']
+        prior=self._check_ingest(is_page,h)
         if prior:
             if prior[0]!=hashlib.sha256(wire).hexdigest():raise PatchError('v82 event equivocation')
-            self._index(wire,origin,seq)
+            self._index_header(is_page,h,origin,seq)
             return False
         if not self.journal.append(origin,seq,wire):raise PatchError('v82 event index race')
-        self._index(wire,origin,seq)
+        self._index_header(is_page,h,origin,seq)
         return True
+
+    async def ingest_responsive(self,wire):
+        """Caller owns the auxiliary async fences until this transaction ends.
+
+        Decode and verify immutable bytes off-loop, then commit using the
+        EventJournal's existing thread-owned connection. Index on the owner
+        thread; cancellation cannot release the fences between append/index.
+        """
+        from .mps_runtime_v91 import await_worker_boundary
+        async def commit():
+            def verify():
+                return self._verified_header(wire),hashlib.sha256(wire).hexdigest()
+            h,digest=await asyncio.to_thread(verify)
+            is_page=wire.startswith(CP_MAGIC)
+            origin,seq=h['origin'],h['seq']
+            prior=self._check_ingest(is_page,h)
+            if prior:
+                if prior[0]!=digest:raise PatchError('v82 event equivocation')
+                self._index_header(is_page,h,origin,seq)
+                return False
+            if not await self.journal.append_async(origin,seq,wire):
+                raise PatchError('v82 event index race')
+            self._index_header(is_page,h,origin,seq)
+            return True
+        return await await_worker_boundary(asyncio.create_task(commit()))
 
     def pending(self,limit=4):
         rows=self.journal.db.execute('''SELECT r.origin,r.seq FROM v82_rollouts r
@@ -251,27 +383,45 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
             FROM v82_pages WHERE origin=? AND checkpoint=? ORDER BY idx''',(origin,checkpoint)).fetchall()
         if not rows:return None
         total=rows[0][1];size=rows[0][2]
-        if (len(rows)<total or len(rows)>total or total>MAX_CHECKPOINT_PAGES or
-            size>MAX_CHECKPOINT_BYTES):return None
-        chunks=[]
-        for i,(idx,n,sz,ep,seq) in enumerate(rows):
-            if idx!=i or n!=total or sz!=size or ep!=epoch:
-                raise PatchError('v82 checkpoint index/epoch equivocation')
-            wire=self.journal.get(origin,seq)
-            if wire is None:raise PatchError('v82 missing archived checkpoint page')
-            h,p=parse_page(wire,self.genesis,self.allowed_epochs,self.trusted)
-            if h['checkpoint']!=checkpoint or h['index']!=i:
-                raise PatchError('v82 checkpoint page archive changed')
-            chunks.append(p)
-        blob=b''.join(chunks)
+        if not 1<=total<=MAX_CHECKPOINT_PAGES or not 0<size<=MAX_CHECKPOINT_BYTES or len(rows)>total:
+            raise PatchError('invalid v82 checkpoint index bounds')
+        if len(rows)<total:return None
+        with io.BytesIO() as out:
+            for i,(idx,n,sz,ep,seq) in enumerate(rows):
+                if idx!=i or n!=total or sz!=size or ep!=epoch:
+                    raise PatchError('v82 checkpoint index/epoch equivocation')
+                wire=self.journal.get(origin,seq)
+                if wire is None:raise PatchError('v82 missing archived checkpoint page')
+                h,p=parse_page(wire,self.genesis,self.allowed_epochs,self.trusted)
+                if (h['checkpoint'],h['index'],h['origin'],h['seq'],h['actor_epoch'],h['total'],h['checkpoint_size'])!=(checkpoint,i,origin,seq,epoch,total,size):
+                    raise PatchError('v82 checkpoint page archive changed')
+                out.write(p)
+                del p,wire
+            blob=out.getvalue()
         if len(blob)!=size or hashlib.sha256(blob).hexdigest()!=checkpoint:
             raise PatchError('v82 behavior checkpoint digest mismatch')
         return blob
 
+    def _pending_keys(self,limit):
+        # Rotate across incomplete checkpoints rather than repeatedly selecting
+        # the same first four rows. Do not load payloads until actually needed.
+        base='''SELECT r.origin,r.seq FROM v82_rollouts r
+            LEFT JOIN trajectory_applied a ON a.origin=r.origin AND a.seq=r.seq
+            WHERE a.origin IS NULL'''
+        order=' ORDER BY r.origin,r.seq LIMIT ?'
+        cursor=self._pending_cursor
+        if cursor is not None:
+            rows=self.journal.db.execute(base+' AND (r.origin,r.seq)>(?,?)'+order,(*cursor,limit)).fetchall()
+            if rows:return rows
+        return self.journal.db.execute(base+order,(limit,)).fetchall()
+
     def apply_pending(self,model,device,limit=1):
+        if limit<=0:return 0
         applied=0
-        for origin,seq,wire in self.pending(max(4,limit)):
+        for origin,seq in self._pending_keys(max(4,limit)):
             if applied>=limit:break
+            self._pending_cursor=(origin,seq)
+            wire=self.journal.get(origin,seq)
             if wire is None:raise PatchError('v82 missing durable trajectory')
             head,data=parse_rollout(wire,self.genesis,self.allowed_epochs,self.trusted,
                                     reward_mode=self.reward_mode,max_length=self.max_length)
@@ -294,3 +444,75 @@ class LohaVerifiedTrajectoryGossip(TrajectoryGossip):
                 raise
             applied+=1
         return applied
+
+    async def apply_pending_responsive(self,model,device,*,model_worker,limit=1):
+        """Replay with loop-owned SQLite and model-worker-owned tensor changes.
+
+        The caller holds both auxiliary fences for the whole transaction.
+        Keep the rollback/receipt boundary intact even on repeated cancellation.
+        """
+        from .mps_runtime_v91 import await_worker_boundary
+        async def commit():
+            if limit<=0:return 0
+            applied=0
+            for origin,seq in self._pending_keys(max(4,limit)):
+                if applied>=limit:break
+                self._pending_cursor=(origin,seq)
+                wire=await self.journal.get_async(origin,seq)
+                if wire is None:raise PatchError('v82 missing durable trajectory')
+                head,data=await asyncio.to_thread(parse_rollout,wire,self.genesis,self.allowed_epochs,self.trusted,
+                                    reward_mode=self.reward_mode,max_length=self.max_length)
+                del wire
+                blob=await self._checkpoint_responsive(origin,head['checkpoint'],head['actor_epoch'])
+                if blob is None:continue
+                before=await model_worker(self._snapshot)
+                def train():
+                    checked=replay_logps(model,blob,data,self.mixer.args,device,base_resolver=self.base_resolver)
+                    self.mixer.train_imported_rollout(model,device,dict(data,behavior_logp=checked))
+                    return self._snapshot()
+                try:
+                    state=await model_worker(train)
+                    self._persist_state(state,(origin,seq))
+                except BaseException:
+                    # Preserve the old rollback semantics, including an exact
+                    # pre-step snapshot rather than an older persisted state.
+                    try:
+                        self._persist_state(before)
+                    finally:
+                        try:
+                            await model_worker(lambda: self._restore_state(before))
+                        except BaseException:
+                            from .mutation_guard import mark_optimizer_failed
+                            mark_optimizer_failed(self.mixer.critic_optim)
+                            raise
+                    raise
+                applied+=1
+            return applied
+        return await await_worker_boundary(asyncio.create_task(commit()))
+
+    async def _checkpoint_responsive(self,origin,checkpoint,epoch):
+        rows=self.journal.db.execute('SELECT idx,total,checkpoint_size,actor_epoch,seq FROM v82_pages WHERE origin=? AND checkpoint=? ORDER BY idx',(origin,checkpoint)).fetchall()
+        if not rows:return None
+        total,size=rows[0][1:3]
+        if not 1<=total<=MAX_CHECKPOINT_PAGES or not 0<size<=MAX_CHECKPOINT_BYTES or len(rows)>total:
+            raise PatchError('invalid v82 checkpoint index bounds')
+        if len(rows)<total:return None
+        with io.BytesIO() as out:
+            for i,(idx,n,sz,ep,seq) in enumerate(rows):
+                if idx!=i or n!=total or sz!=size or ep!=epoch:
+                    raise PatchError('v82 checkpoint index/epoch equivocation')
+                wire=await self.journal.get_async(origin,seq)
+                if wire is None:raise PatchError('v82 missing archived checkpoint page')
+                def verify_page():
+                    h,p=parse_page(wire,self.genesis,self.allowed_epochs,self.trusted)
+                    if (h['checkpoint'],h['index'],h['origin'],h['seq'],h['actor_epoch'],h['total'],h['checkpoint_size'])!=(checkpoint,i,origin,seq,epoch,total,size):
+                        raise PatchError('v82 checkpoint page archive changed')
+                    out.write(p)
+                await asyncio.to_thread(verify_page)
+                del wire
+            def finish():
+                blob=out.getvalue()
+                if len(blob)!=size or hashlib.sha256(blob).hexdigest()!=checkpoint:
+                    raise PatchError('v82 behavior checkpoint digest mismatch')
+                return blob
+            return await asyncio.to_thread(finish)

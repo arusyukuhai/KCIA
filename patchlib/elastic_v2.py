@@ -274,7 +274,8 @@ def ingest_signed_epoch_proposal(buffer: EpochBuffer, adapter, wire: bytes,
     """
     from .elastic import unpack_event
     from .livefed import _delta_block
-    if not isinstance(wire,bytes) or len(wire) > 512*1024*1024:
+    from .large_event_budget_v15020 import event_limit_bytes
+    if not isinstance(wire,bytes) or len(wire) > event_limit_bytes(0):
         raise PatchError('oversized signed v2 proposal')
     origin,meta,weights,_=unpack_event(wire,trusted or {},unsafe=False)
     if (meta.get('v2_protocol')!=PROTOCOL_V2 or meta.get('base_epoch')!=buffer.epoch

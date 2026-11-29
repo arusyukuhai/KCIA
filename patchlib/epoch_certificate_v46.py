@@ -74,14 +74,18 @@ class CompactEpochLedger:
         self.trusted=trusted;self.genesis=genesis;self.majority=len(committee)//2+1
         path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path,timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS votes(epoch INTEGER,peer TEXT,proposal TEXT,wire TEXT,PRIMARY KEY(epoch,peer))')
-        self.db.execute('CREATE TABLE IF NOT EXISTS commits(epoch INTEGER PRIMARY KEY,digest TEXT,wire TEXT)')
-        fp=_digest([room,genesis,self.committee])
-        with self.db:self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fp))
-        if self.db.execute("SELECT value FROM config WHERE key='fingerprint'").fetchone()[0]!=fp:
-            raise PatchError('compact epoch committee fingerprint changed')
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS votes(epoch INTEGER,peer TEXT,proposal TEXT,wire TEXT,PRIMARY KEY(epoch,peer))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS commits(epoch INTEGER PRIMARY KEY,digest TEXT,wire TEXT)')
+            fp=_digest([room,genesis,self.committee])
+            with self.db:self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fp))
+            if self.db.execute("SELECT value FROM config WHERE key='fingerprint'").fetchone()[0]!=fp:
+                raise PatchError('compact epoch committee fingerprint changed')
+        except BaseException:
+            self.db.close()
+            raise
 
     def latest(self):
         r=self.db.execute('SELECT wire FROM commits ORDER BY epoch DESC LIMIT 1').fetchone()
@@ -124,24 +128,39 @@ class CompactEpochLedger:
                 len(set(p['replicas']) & set(self.committee))<self.majority):
             raise PatchError('stale/noncanonical compact epoch proposal')
 
-    def vote(self,p,*,pages,journal_db,manifest_path:Path,shard_store:Path):
+    def vote(self,p,*,pages,journal_db,manifest_path:Path=None,shard_store:Path=None,
+             delta_candidate:Path=None,parent_manifest:Path=None,
+             parent_store:Path=None):
         self._validate(p)
         if self.peer not in self.committee or self.peer not in p['replicas'] or not callable(self.signer):
             raise PatchError('not an authorized local committee checkpoint holder')
-        # The locally pinned snapshot must exist and verify byte-for-byte;
-        # never trust an ungrounded caller-supplied verified=True Boolean.
+        # Existing full-shard votes remain the default. The opt-in delta-first
+        # candidate path authenticates the SAME complete manifest and hashes
+        # by bounded reconstruction from an independently certified parent;
+        # no claim of `verified=True` or untrusted Boolean can bypass it.
         from .shards import read_manifest, verify_shards, semantic_shard_sha256
-        path=Path(manifest_path); store=Path(shard_store)
-        if (not path.is_file() or path.is_symlink() or not store.is_dir() or store.is_symlink()):
-            raise PatchError('missing/unsafe local checkpoint shards')
-        with path.open('rb') as f:
-            sha=hashlib.file_digest(f,'sha256').hexdigest()
-        if sha!=p['manifest']:
-            raise PatchError('candidate checkpoint manifest digest differs from voted bytes')
-        snapshot=read_manifest(path,max_state_bytes=2*1024**4)
-        verify_shards(snapshot,store)
-        if semantic_shard_sha256(snapshot)!=p['semantic']:
-            raise PatchError('candidate checkpoint semantics do not match vote')
+        if delta_candidate is not None:
+            if (parent_manifest is None or parent_store is None or
+                    manifest_path is not None or shard_store is not None):
+                raise PatchError('ambiguous delta-first/full checkpoint vote')
+            from .epoch_delta_candidate_v15047 import verify_delta_candidate
+            verify_delta_candidate(ledger=self,proposal=p,
+                parent_manifest=parent_manifest,parent_store=parent_store,
+                archive=delta_candidate)
+        else:
+            if manifest_path is None or shard_store is None:
+                raise PatchError('missing full checkpoint for quorum vote')
+            path=Path(manifest_path); store=Path(shard_store)
+            if (not path.is_file() or path.is_symlink() or not store.is_dir() or store.is_symlink()):
+                raise PatchError('missing/unsafe local checkpoint shards')
+            with path.open('rb') as f:
+                sha=hashlib.file_digest(f,'sha256').hexdigest()
+            if sha!=p['manifest']:
+                raise PatchError('candidate checkpoint manifest digest differs from voted bytes')
+            snapshot=read_manifest(path,max_state_bytes=2*1024**4)
+            verify_shards(snapshot,store)
+            if semantic_shard_sha256(snapshot)!=p['semantic']:
+                raise PatchError('candidate checkpoint semantics do not match vote')
         verify_paged_candidate(p,pages,journal_db)
         digest=_digest(p)
         existing=self.db.execute('SELECT proposal,wire FROM votes WHERE epoch=? AND peer=?',

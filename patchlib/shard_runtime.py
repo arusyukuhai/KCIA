@@ -107,9 +107,18 @@ def effective_chunks(original: torch.Tensor, overlay=None, *, chunk_bytes: int =
                 offset=lo
                 while offset<end:
                     row,col=divmod(offset,width)
-                    stop=min(end,offset+width-col)
-                    pieces.append(base_source[row:row+1,col:col+stop-offset].reshape(-1))
-                    offset=stop
+                    # Batch complete rows. The previous loop materialized a
+                    # separate virtual tile even for each narrow complete row.
+                    if col == 0 and end-offset >= width:
+                        nrows = (end-offset)//width
+                        pieces.append(base_source[row:row+nrows, :].reshape(-1))
+                        offset += nrows*width
+                    else:
+                        stop=min(end,offset+width-col)
+                        pieces.append(base_source[row:row+1,col:col+stop-offset].reshape(-1))
+                        offset=stop
+                if len(pieces)==1:
+                    return pieces[0]
                 return torch.cat(pieces) if pieces else torch.empty(0,dtype=original.dtype)
             if flat is not None:
                 return flat[lo:end]

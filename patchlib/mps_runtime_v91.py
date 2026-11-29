@@ -77,9 +77,31 @@ def _run_synced(task):
         synchronize_mps()
 
 
+async def await_worker_boundary(future):
+    """Do not release model ownership while a non-cancellable thread is live.
+
+    Cancellation remains visible to the caller, but only after the worker's
+    mutation and (for MPS) device fence have finished. Repeated cancellation
+    must not bypass the boundary either.
+    """
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if future.done() and not future.cancelled():
+            future.exception()  # retrieve any worker exception
+        raise
+
+
 async def model_task(func, /, *args, device=None, model=None, **kwargs):
     if not uses_mps(device=device, model=model):
-        return await asyncio.to_thread(func, *args, **kwargs)
+        return await await_worker_boundary(asyncio.create_task(asyncio.to_thread(func, *args, **kwargs)))
     global _mps_executor
     if _mps_executor is None:
         _mps_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='kcia-mps-model')
@@ -88,4 +110,4 @@ async def model_task(func, /, *args, device=None, model=None, **kwargs):
     loop = asyncio.get_running_loop()
     # Execution is FIFO, and GPU completion is fenced before the next model
     # operation can acquire the worker. Data/RTC tasks are not queued here.
-    return await loop.run_in_executor(_mps_executor, context.run, _run_synced, task)
+    return await await_worker_boundary(loop.run_in_executor(_mps_executor, context.run, _run_synced, task))

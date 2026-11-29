@@ -7,7 +7,6 @@ signed claims, not independently attested executions of a past Actor.
 from __future__ import annotations
 import hashlib
 import json
-import math
 import struct
 
 import torch
@@ -39,14 +38,14 @@ def validate_rollout(data,*,max_length=1024,reward_mode=None):
         any(type(n) is not int or not 0<=n<2**31 for n in prompt+tokens+ref)):
         raise PatchError('invalid trajectory token ids')
     if not isinstance(logps,list) or len(logps)!=len(tokens) or any(
-            type(x) not in (int,float) or not math.isfinite(x) or x>1e-5 or x<-1e6 for x in logps):
+            type(x) not in (int,float) or not -1e6<=x<=1e-5 for x in logps):
         raise PatchError('invalid behavior action log probabilities')
     if data['reward_mode'] not in ('exact','token_match') or (reward_mode is not None and reward_mode!=data['reward_mode']):
         raise PatchError('unsupported or mismatched trajectory reward mode')
     expected=(float(tokens==ref) if data['reward_mode']=='exact' else
               float(sum(a==b for a,b in zip(tokens,ref))/max(len(tokens),len(ref))))
     reward=data['reward']
-    if type(reward) not in (float,int) or not math.isfinite(reward) or abs(float(reward)-expected)>1e-6:
+    if type(reward) not in (float,int) or not -1e-6<=reward<=1+1e-6 or abs(float(reward)-expected)>1e-6:
         raise PatchError('unverified trajectory reward')
     return data
 
@@ -132,10 +131,10 @@ class TrajectoryGossip:
         self.mixer=mixer;self.self_id=self_id;self.signer=signer;self.pub=pub;self.trusted=trusted or {}
         self.allowed_epochs=allowed_epochs;self.actor_epoch=actor_epoch
         self.reward_mode=mixer.args.ppo_reward;self.max_length=int(mixer.args.max_length)
-        self.journal.db.execute('CREATE TABLE IF NOT EXISTS trajectory_applied (origin TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(origin,seq))')
-        self.journal.db.execute('CREATE TABLE IF NOT EXISTS trajectory_state (id INTEGER PRIMARY KEY CHECK(id=1), tensors BLOB NOT NULL, digest TEXT NOT NULL, critic_steps INTEGER NOT NULL)')
-        self.journal.db.commit()
         try:
+            self.journal.db.execute('CREATE TABLE IF NOT EXISTS trajectory_applied (origin TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(origin,seq))')
+            self.journal.db.execute('CREATE TABLE IF NOT EXISTS trajectory_state (id INTEGER PRIMARY KEY CHECK(id=1), tensors BLOB NOT NULL, digest TEXT NOT NULL, critic_steps INTEGER NOT NULL)')
+            self.journal.db.commit()
             self._restore()
         except BaseException:
             self.journal.close()
@@ -158,6 +157,9 @@ class TrajectoryGossip:
                 raise PatchError('trajectory receipts exist without checkpoint')
             self.persist()
             return
+        self._restore_state(row)
+
+    def _restore_state(self,row):
         blob,digest,steps=row
         if hashlib.sha256(blob).hexdigest()!=digest or len(blob)>MAX_STATE:
             raise PatchError('corrupt local trajectory replay checkpoint')
@@ -178,22 +180,26 @@ class TrajectoryGossip:
                 if k in tensors:
                     expected.add(k);seen.append(name);v=tensors[k]
                     if not bool(torch.isfinite(v).all()):raise PatchError('nonfinite replay moment')
-                    if name=='step' and (v.numel()!=1 or float(v.item())<0):raise PatchError('invalid step')
+                    if name=='step' and (v.numel()!=1 or float(v.item())<0 or not float(v.item()).is_integer()):raise PatchError('invalid step')
+                    if name=='exp_avg_sq' and bool((v<0).any()):raise PatchError('negative replay second moment')
                     if name!='step' and (v.shape!=p.shape or v.dtype!=p.dtype):raise PatchError('bad moment layout')
                     moment[name]=v
             if seen and len(seen)!=3:raise PatchError('incomplete replay optimizer')
             prepared.append((p,w.to(p.device),{k:v.to('cpu' if k=='step' else p.device) for k,v in moment.items()}))
         if set(tensors)!=expected or type(steps) is not int or steps<0:raise PatchError('unexpected replay checkpoint content')
-        with torch.no_grad():
+        from .mutation_guard import verified_restore
+        with torch.no_grad(), verified_restore(self.mixer.critic_optim):
             self.mixer.critic_optim.state.clear()
             for p,w,states in prepared:
                 p.copy_(w);p.grad=None
                 if states:self.mixer.critic_optim.state[p]=states
-        self.mixer.critic_steps=steps
-        self.mixer.cached=None;self.mixer.reuses=0
+            self.mixer.critic_steps=steps
+            self.mixer.cached=None;self.mixer.reuses=0
 
     def persist(self,receipt=None):
-        state=self._snapshot()
+        self._persist_state(self._snapshot(),receipt)
+
+    def _persist_state(self,state,receipt=None):
         with self.journal.db:
             self.journal.db.execute('INSERT OR REPLACE INTO trajectory_state(id,tensors,digest,critic_steps) VALUES(1,?,?,?)',state)
             if receipt is not None:
@@ -254,8 +260,10 @@ class TrajectoryGossip:
                 not PEER_ID.fullmatch(item[0]) or type(item[1]) is not int or not 1<=item[1]<2**63):
                 raise PatchError('bad trajectory frontier identity')
             origin,end=item
-            for key in self.journal.missing_range(origin,1,min(end, self.journal.db.execute(
-                'SELECT COALESCE(MAX(seq),0) FROM events WHERE origin=?',(origin,)).fetchone()[0]+64)):
+            first=self.journal.first_missing_seq(origin)
+            last=min(end,first+63)
+            if first>last:continue
+            for key in self.journal.missing_range(origin,first,last):
                 needed.append(key)
                 if len(needed)>=limit:return needed
         return needed

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only report of KCIA model IDs with identical immutable manifests.
+"""Read-only report of KCIA model IDs with equivalent creation identity.
 
 This does not delete, merge, move, or modify checkpoints or journal files.
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from patchlib.room_manifest import load_manifest, manifest_digest
+from patchlib.room_manifest import load_manifest, room_creation_identity
 
 
 def duplicate_groups(workdir: Path) -> list[dict]:
@@ -27,7 +27,7 @@ def duplicate_groups(workdir: Path) -> list[dict]:
             manifest = load_manifest(path)
             if manifest.get('version') != 2:
                 continue
-            digest = manifest_digest(manifest)
+            digest = room_creation_identity(manifest)
             groups[digest].append({
                 'room_id': path.parent.name,
                 'model': manifest['model']['id'],
@@ -38,15 +38,18 @@ def duplicate_groups(workdir: Path) -> list[dict]:
         except (OSError, ValueError, KeyError):
             continue
     return [
-        {'manifest_sha256': digest, 'count': len(rows), 'rooms': rows}
+        {'model_identity_sha256': digest, 'count': len(rows), 'rooms': rows}
         for digest, rows in sorted(groups.items()) if len(rows) > 1
     ]
 
 
 def main():
     parser=argparse.ArgumentParser(description='List identically configured KCIA model rooms without changing them')
-    parser.add_argument('--workdir',default='.',help='Same workdir used to launch KCIA')
+    parser.add_argument('--workdir',default=None,help='KCIA data root; defaults to the GUI data directory')
     args=parser.parse_args()
+    if args.workdir is None:
+        from patchlib.storage_location import choose_data_root
+        args.workdir=choose_data_root()
     result=duplicate_groups(Path(args.workdir))
     print(json.dumps({'duplicate_groups':result,'group_count':len(result),'read_only':True},ensure_ascii=False,indent=2))
 

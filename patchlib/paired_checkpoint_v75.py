@@ -36,13 +36,15 @@ def _params(module):
 def _copy(value):
     if not isinstance(value,torch.Tensor):
         raise PatchError('unsupported non-tensor optimizer moment in paired checkpoint')
-    out=value.detach().to('cpu').contiguous().clone()
+    out=value.detach().to(device='cpu',copy=True).contiguous()
     if not bool(torch.isfinite(out).all()):
         raise PatchError('nonfinite tensor in paired checkpoint')
     return out
 
 
 def _record(prefix,params,optimizer,*,actor=False):
+    from .mutation_guard import require_optimizer_healthy
+    require_optimizer_healthy(optimizer)
     out={}
     names=('step','exp_avg','exp_avg_sq')
     for i,p in enumerate(params):
@@ -58,7 +60,7 @@ def _record(prefix,params,optimizer,*,actor=False):
             if key in selected:
                 val=_copy(state[key])
                 if key=='step':
-                    if val.numel()!=1 or float(val.item())<0:
+                    if val.numel()!=1 or not val.is_floating_point() or not float(val.item()).is_integer() or float(val.item())<0:
                         raise PatchError('invalid AdamW step counter')
                 elif val.shape!=p.shape or val.dtype!=p.dtype:
                     raise PatchError('AdamW moment has wrong shape or dtype')
@@ -117,12 +119,16 @@ def _tensor_digest(tensors):
 def write(captured):
     target,tensors,metadata=captured
     metadata=dict(metadata)
-    metadata['tensor_sha256']=_tensor_digest(tensors)
     target.parent.mkdir(parents=True,exist_ok=True)
     if target.is_symlink() or target.parent.is_symlink():
         raise PatchError('unsafe paired checkpoint symlink')
     tmp=target.with_name('.'+target.name+'.'+os.urandom(8).hex()+'.tmp')
     try:
+        from .disk_health_v86 import require_space, MIB
+        require_space(target.parent, additional=sum(t.numel()*t.element_size()
+                      for t in tensors.values())+8*MIB,
+                      action='optional paired optimizer checkpoint')
+        metadata['tensor_sha256']=_tensor_digest(tensors)
         save_file(tensors,str(tmp),metadata={'paired':json.dumps(metadata,sort_keys=True,separators=(',',':'))})
         with tmp.open('rb') as f:os.fsync(f.fileno())
         os.replace(tmp,target)
@@ -151,9 +157,11 @@ def _validated_params(reader,keys,prefix,params):
             item=reader.get_tensor(key)
             if not bool(torch.isfinite(item).all()):raise PatchError('nonfinite paired AdamW state')
             if name=='step':
-                if item.numel()!=1 or float(item.item())<0:raise PatchError('invalid paired optimizer step')
+                if item.numel()!=1 or not item.is_floating_point() or not float(item.item()).is_integer() or float(item.item())<0:raise PatchError('invalid paired optimizer step')
             elif item.shape!=p.shape or item.dtype!=p.dtype:
                 raise PatchError('invalid paired optimizer moment layout')
+            if name=='exp_avg_sq' and bool((item < 0).any()):
+                raise PatchError('negative paired AdamW second moment')
             saved[name]=item
         restored.append((p,weight,saved))
     return restored,valid
@@ -210,11 +218,12 @@ def restore(journal,adapter,actor_optimizer,mixer,*,strict=True):
             part=[]
             for param,value,state in params:
                 placed=value.to(param.device)
-                moments={k:v.clone().to('cpu' if k=='step' else param.device)
+                moments={k:v.to(device='cpu' if k=='step' else param.device,copy=True)
                          for k,v in state.items()}
                 part.append((param,placed,moments))
             staged.append((part,optim))
-        with adapter.lock,torch.no_grad():
+        from .mutation_guard import verified_restore
+        with adapter.lock,torch.no_grad(),verified_restore(actor_optimizer,mixer.critic_optim):
             for params,optim in staged:
                 optim.state.clear()
                 for param,value,state in params:
@@ -233,13 +242,30 @@ class AsyncPairedSaver:
         self.task=None
         self.skipped=0
         self.disk_ms=0.0
-    async def checkpoint(self,journal,adapter,actor_optimizer,mixer,steps,*,journal_tip=None,force=False):
+        self.memory_deferred=0
+    async def checkpoint(self,journal,adapter,actor_optimizer,mixer,steps,*,journal_tip=None,force=False,memory_guard=None):
         if self.task is not None:
-            if force:await self.task
+            if force:await self.drain()
             elif not self.task.done():
                 self.skipped+=1
                 return False
             else:self.task.result()
+        if memory_guard is not None:
+            from .localprogress import estimate_working_capture_bytes
+            cost=estimate_working_capture_bytes(adapter,actor_optimizer)
+            for param in _critic_params(mixer):
+                cost += param.numel()*param.element_size()
+                for name in ('step','exp_avg','exp_avg_sq'):
+                    state=mixer.critic_optim.state.get(param,{}).get(name)
+                    if isinstance(state,torch.Tensor):
+                        cost += state.numel()*state.element_size()
+            if not memory_guard.allows_optional_capture(cost):
+                self.skipped += 1
+                self.memory_deferred += 1
+                if self.memory_deferred==1 or self.memory_deferred%30==0:
+                    print('KCIA RSS PAIRED CHECKPOINT DEFERRED: memory headroom low; '
+                          'signed journal preserved',flush=True)
+                return False
         # SQLite connections are thread-affine. Pin the WAL tip on the event
         # loop BEFORE worker capture; the caller holds inbound_commit_lock.
         if journal_tip is None:
@@ -251,11 +277,18 @@ class AsyncPairedSaver:
                                   device=execution_device(mixer.args))
         async def flush():
             start=time.monotonic()
-            await asyncio.to_thread(write,captured)
+            from .disk_health_v86 import DiskPressureError
+            try:
+                await asyncio.to_thread(write,captured)
+            except DiskPressureError as exc:
+                self.skipped += 1
+                print(f'KCIA PAIRED CHECKPOINT deferred: {exc}',flush=True)
             self.disk_ms=(time.monotonic()-start)*1000
         self.task=asyncio.create_task(flush(),name='kcia-paired-v75-writer')
         return True
     def check(self):
         if self.task is not None and self.task.done():self.task.result()
     async def drain(self):
-        if self.task is not None:await self.task
+        if self.task is not None:
+            from .mps_runtime_v91 import await_worker_boundary
+            await await_worker_boundary(self.task)

@@ -14,6 +14,8 @@
 'use strict';
 const $ = id=>document.getElementById(id), log=x=>{$('log').textContent+=x+'\n';};
 const magic = 'FPAT1';
+// Browser buffers a complete patch. Memory admission replaces the old fixed 512 MiB limit.
+const browserPatchBudget=()=>Math.floor((Number(navigator.deviceMemory)||4)*1024**3/4);
 const makeRoom=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 $('room').value=location.hash.slice(1).match(/^[\w-]{16,64}$/)?.[0] || makeRoom();
 let ws=null,pc=null,dc=null,readyRemote=false,waitingIce=[],pendingLocal=[],canSendLocal=false,rx=null,rxPieces=[];
@@ -32,7 +34,7 @@ function acceptFrame(value){
   const j=JSON.parse(value);
   if(j.v!==1)throw Error('frame version');
   if(j.type==='start'){
-   if(rx||!Number.isSafeInteger(j.size)||j.size<1||j.size>512*1024*1024||!/^[0-9a-f]{64}$/.test(j.sha256))throw Error('invalid header');
+   if(rx||!Number.isSafeInteger(j.size)||j.size<1||j.size>browserPatchBudget()||!/^[0-9a-f]{64}$/.test(j.sha256))throw Error('invalid header');
    rx={...j,received:0};rxPieces=[];log('受信開始: '+j.size+' bytes');
   }else if(j.type==='end'){
    if(!rx||j.id!==rx.id||rx.received!==rx.size)throw Error('mismatched/truncated end');
@@ -89,7 +91,7 @@ $('send').onclick=async()=>{
  try{
   if(!dc||dc.readyState!=='open')throw Error('channel not open');
   const f=$('file').files?.[0];if(!f)throw Error('ファイルを選択してください');
-  if(f.size>512*1024*1024)throw Error('512MiB以下のパッチを選択してください');
+  if(f.size>browserPatchBudget())throw Error('このブラウザの推定メモリ容量を超えるパッチです。CLIのディスク対応転送をご利用ください。');
   const data=await f.arrayBuffer(), hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),x=>x.toString(16).padStart(2,'0')).join('');
   const id=Array.from(crypto.getRandomValues(new Uint8Array(12)),x=>x.toString(16).padStart(2,'0')).join('');
   dc.send(JSON.stringify({v:1,type:'start',id,size:data.byteLength,sha256:hash}));

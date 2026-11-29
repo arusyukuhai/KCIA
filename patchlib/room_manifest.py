@@ -173,7 +173,7 @@ def validate_manifest(data: dict) -> dict:
     if 'adapter' in data:
         adapter=data['adapter']
         if (not isinstance(adapter,dict) or set(adapter) not in ({'kind','rank','wide_lora_rank'}, {'kind','rank','wide_lora_rank','target_scope'}) or
-            ('target_scope' in adapter and adapter['target_scope'] not in ('auto','universal','linear')) or
+            ('target_scope' in adapter and adapter['target_scope'] not in ('auto','universal','linear','architecture')) or
             adapter['kind'] not in ('loha','lora') or type(adapter['rank']) is not int or
             adapter['rank'] not in (4,8,16,32,64) or
             type(adapter['wide_lora_rank']) is not int or not 1 <= adapter['wide_lora_rank'] <= 16):
@@ -205,3 +205,22 @@ def validate_manifest(data: dict) -> dict:
     if len(_canonical_json(data)) > MAX_HF_MANIFEST:
         raise PatchError('room manifest exceeds 16KiB')
     return data
+
+
+def room_creation_identity(manifest: dict) -> str:
+    """Stable identity for accidental-duplicate detection (not a network ID).
+
+    Signer/owner, adapter tuning, reinit cadence and optional training policies
+    may differ between client versions even when a user is attempting to create
+    the same model. Those policy changes must require an *explicit* independent
+    experiment, not silently fork a room. Different base model, initialization,
+    actual dataset sources/seed, code, or architecture remain distinct.
+    Never use this identity in place of the complete signed manifest digest.
+    """
+    obj = validate_manifest(manifest)
+    if obj['version'] != 2:
+        raise PatchError('room identity requires v2 manifest')
+    identity = {key: obj[key] for key in ('version','model','datasets','code')}
+    if 'design' in obj:
+        identity['design'] = obj['design']
+    return hashlib.sha256(_canonical_json(identity)).hexdigest()

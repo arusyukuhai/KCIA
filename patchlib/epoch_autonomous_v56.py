@@ -46,21 +46,25 @@ class AutonomousPagedEpoch:
         self.defer_votes=bool(defer_votes)
         path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path,timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY,v TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS proposals (digest TEXT PRIMARY KEY, epoch INTEGER NOT NULL, wire TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS pages (digest TEXT NOT NULL, idx INTEGER NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(digest,idx))')
-        self.db.execute('CREATE TABLE IF NOT EXISTS votes (digest TEXT NOT NULL, peer TEXT NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(digest,peer))')
-        self.db.execute('CREATE TABLE IF NOT EXISTS endorsements (digest TEXT PRIMARY KEY, wire TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS exporter_receipts (digest TEXT PRIMARY KEY, wire TEXT NOT NULL)')
-        fingerprint=_digest([ledger.room, ledger.genesis, ledger.committee,max_origins])
-        with self.db:self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fingerprint))
-        if self.db.execute("SELECT v FROM config WHERE k='fingerprint'").fetchone()[0]!=fingerprint:
-            raise PatchError('epoch coordinator config changed')
-        self._busy=False
-        self._seed_epoch=1
-        self._page_scan_epoch=1
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY,v TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS proposals (digest TEXT PRIMARY KEY, epoch INTEGER NOT NULL, wire TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS pages (digest TEXT NOT NULL, idx INTEGER NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(digest,idx))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS votes (digest TEXT NOT NULL, peer TEXT NOT NULL, wire TEXT NOT NULL, PRIMARY KEY(digest,peer))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS endorsements (digest TEXT PRIMARY KEY, wire TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS exporter_receipts (digest TEXT PRIMARY KEY, wire TEXT NOT NULL)')
+            fingerprint=_digest([ledger.room, ledger.genesis, ledger.committee,max_origins])
+            with self.db:self.db.execute('INSERT OR IGNORE INTO config VALUES(?,?)',('fingerprint',fingerprint))
+            if self.db.execute("SELECT v FROM config WHERE k='fingerprint'").fetchone()[0]!=fingerprint:
+                raise PatchError('epoch coordinator config changed')
+            self._busy=False
+            self._seed_epoch=1
+            self._page_scan_epoch=1
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):self.db.close()
 

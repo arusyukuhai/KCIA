@@ -17,13 +17,15 @@ def choose_physical_rank(model, args, *, device='cpu', budget=None):
     request = str(getattr(args,'local_loha_rank','auto'))
     if not isinstance(maximum,int) or maximum < 1 or maximum > 256:
         raise ValueError('room rank out of range')
+    if maximum < 8:
+        raise ValueError('LoHA rank floor is 8, but the signed room maximum is below 8; create a new room with rank >= 8')
     if request == 'full':
         rank = maximum
         reason = 'explicit full physical rank'
     elif request != 'auto':
         rank = int(request)
-        if not 1 <= rank <= maximum:
-            raise ValueError('physical rank must be within signed room maximum')
+        if not 8 <= rank <= maximum:
+            raise ValueError('physical LoHA rank must be at least 8 and within signed room maximum')
         reason = 'explicit per-peer physical rank'
     else:
         if budget is None:
@@ -33,8 +35,8 @@ def choose_physical_rank(model, args, *, device='cpu', budget=None):
         # inference buffers, Python, CUDA workspace, snapshot storage, etc.
         # A conservative estimate, NOT a proof OOM cannot occur.
         budget_bytes = usable // 8
-        options = sorted(set([1,2,4,8,16,32,64,128,256,maximum]))
-        options = [r for r in options if r<=maximum]
+        options = sorted(set([8,16,32,64,128,256,maximum]))
+        options = [r for r in options if 8 <= r <= maximum]
         estimate = {r: estimate_adapter_memory(model,kind='loha',rank=r)['factor_grad_optimizer_bytes']
                     for r in options}
         # CPU adapts more conservatively than GPU even on RAM-rich hosts:
@@ -42,10 +44,14 @@ def choose_physical_rank(model, args, *, device='cpu', budget=None):
         accelerator_cap = (8 if str(device).startswith('cpu') else
                            16 if str(device).startswith('mps') else maximum)
         viable = [r for r in options if r <= accelerator_cap and estimate[r] <= budget_bytes]
-        rank = max(viable) if viable else 1
+        # Insufficient memory may require a shorter context, offload, or more RAM.
+        # A larger communication interval NEVER reduces local adapter memory.
+        rank = max(viable) if viable else 8
+        low_budget = estimate[rank] > budget_bytes
         reason = (f'automatic device {device} cap {accelerator_cap}; '
                   f'free {usable / (1024**3):.2f} GiB; '
-                  f'allocated factor+grad+AdamW estimate {estimate[rank] / (1024**2):.2f} MiB')
+                  f'allocated factor+grad+AdamW estimate {estimate[rank] / (1024**2):.2f} MiB; '
+                  + ('WARNING: rank 8 exceeds adapter headroom estimate; use lower context/offload/more memory, never rank<8' if low_budget else 'rank floor >=8'))
     journal = getattr(args,'journal',None)
     pinned_path = Path(str(journal)+'.physical-rank.json') if journal else None
     contract = {'version':1,'kind':args.kind,'max_rank':maximum,
@@ -61,6 +67,8 @@ def choose_physical_rank(model, args, *, device='cpu', budget=None):
             pinned=record.get('physical_rank')
             if type(pinned) is not int or not 1<=pinned<=maximum:
                 raise ValueError('invalid local physical rank pin')
+            if pinned < 8:
+                raise ValueError('existing journal is pinned at physical LoHA rank %d; do not resize it in place. Seal/retire its updates and create a new local peer/journal at rank >= 8' % pinned)
             if request not in ('auto','full') and int(request)!=pinned:
                 raise ValueError('cannot resize live LoHA factors: use a new local peer/journal after sealing current updates')
             if request=='full' and pinned!=maximum:

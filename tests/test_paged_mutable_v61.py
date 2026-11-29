@@ -127,7 +127,7 @@ def test_streamed_frozen_experts_identical_input_gradients(tmp_path):
         install_streamed_experts(paged,'experts',indices=[3])
 
 
-def test_paged_export_refuses_stale_base_and_explicit_materialization(tmp_path):
+def test_paged_export_uses_live_virtual_pages_without_materialization(tmp_path):
     root,m,a,pages=_setup(tmp_path)
     group=a.groups[0]
     assert pages.materialize_group(group)
@@ -138,12 +138,21 @@ def test_paged_export_refuses_stale_base_and_explicit_materialization(tmp_path):
     from patchlib.core import PatchError
     with pytest.raises(LazyWeightError,match='state_dict'):
         m.state_dict()
-    with pytest.raises(PatchError,match='explicit'):
-        export_state_sharded(m,tmp_path/'shards',tmp_path/'out.fmanifest',
-            model_id='toy',revision='v1',peer_id='test',seq=1,adapter=a)
+    saved=tmp_path/'out.fmanifest'
+    export_state_sharded(m,tmp_path/'shards',saved,
+        model_id='toy',revision='v1',peer_id='test',seq=1,adapter=a)
+    assert pages.stores  # Saving must not discard the memory-efficient COW layout.
+    # The snapshot must contain the *effective* virtual pages, not stale raw
+    # parameters from the immutable genesis mapping.
     pages.materialize_all(a)
     assert not pages.stores
     assert torch.equal(m.get_submodule(group.aliases[0].rpartition('.')[0]).parametrizations.weight.original[:1],changed)
+    expected=tmp_path/'materialized.fmanifest'
+    export_state_sharded(m,tmp_path/'materialized-shards',expected,
+        model_id='toy',revision='v1',peer_id='test',seq=1,adapter=a)
+    from patchlib.shards import read_manifest
+    x=read_manifest(saved);y=read_manifest(expected)
+    assert {t['name']:t['sha256'] for t in x['tensors']}=={t['name']:t['sha256'] for t in y['tensors']}
 
 
 def test_poisoned_sparse_store_rejects_later_reads(tmp_path,monkeypatch):

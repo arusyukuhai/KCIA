@@ -40,8 +40,8 @@ def add_model_args(p):
         help='Only offload Linear weights >= this size in MiB')
     p.add_argument('--wide-lora-rank',type=int,default=4,
         help='Mixed adapter: LoRA rank for automatically detected embeddings, output heads and very rectangular matrices (default 4)')
-    p.add_argument('--target-scope',choices=('all','gpt_neo_linear','gpt_neo_full','auto','linear','universal'),default='all',
-        help='universal: all supported differentiable Parameters, including 1-D/N-D custom kernels. Explicit opt-in creates a NEW P2P adapter layout')
+    p.add_argument('--target-scope',choices=('all','gpt_neo_linear','gpt_neo_full','auto','linear','universal','architecture'),default='all',
+        help='architecture: 2-D auto plus audited Mamba SSM/conv and Qwen packed MoE N-D targets (NEW P2P room); universal: all float parameters. Run training-preflight before WAN participation')
     p.add_argument('--init-style',choices=('legacy','balanced'),default='balanced',
         help='LoHa initialization: balanced avoids near-zero initial gradients')
     p.add_argument('--optimizer',choices=('adamw','lora-muon'),default='adamw',
@@ -51,7 +51,7 @@ def add_model_args(p):
     p.add_argument('--moe-plan',type=Path,help='Shared, deterministic explicit ModuleList expert plan JSON (experimental)')
     p.add_argument('--alpha', type=float, default=None)
     p.add_argument('--max-peers', type=int, default=8)
-    p.add_argument('--device', default='cpu', help='cpu / cuda / mps')
+    p.add_argument('--device', default='auto', choices=('auto','cpu','cuda','mps'), help='auto: CUDA > Apple MPS > CPU; override with --device cpu')
     p.add_argument('--gradient-checkpointing', action='store_true')
     p.add_argument('--allow-legacy-bin', action='store_true', help='Opt in to non-safetensors legacy checkpoint files')
     p.add_argument('--streaming-base', action='store_true',
@@ -83,6 +83,8 @@ def add_model_args(p):
 
 
 def add_train_args(p):
+    p.add_argument('--no-anna', action='store_true', help='Disable local ANNA regularization (enabled by default)')
+    p.add_argument('--anna-weight', type=float, default=0.05, help='Local ANNA weight [0,1]; zero disables')
     add_model_args(p)
     p.add_argument('--peer-id', help='Legacy peer identifier (auto-generated for --room-id)')
     src = p.add_mutually_exclusive_group(required=False)
@@ -102,18 +104,20 @@ def add_train_args(p):
     p.add_argument('--sft-hf-repo',default='',help='Pinned Hub SFT repo')
     p.add_argument('--sft-hf-revision',default='',help='Pinned Hub SFT revision')
     p.add_argument('--sft-hf-config',default='',help='Pinned Hub SFT config')
-    p.add_argument('--sft-hf-split',default='train',help='Pinned Hub SFT split')
+    p.add_argument('--sft-hf-split',default='__all__',help='Pinned Hub SFT split')
     p.add_argument('--sft-hf-prompt-column',default='prompt',help='Pinned Hub SFT prompt_column')
     p.add_argument('--sft-hf-response-column',default='response',help='Pinned Hub SFT response_column')
     p.add_argument('--sft-hf-rejected-column',default='rejected',help='Pinned Hub SFT rejected column for preference optimization')
     p.add_argument('--ppo-hf-repo',default='',help='Pinned Hub PPO repo')
     p.add_argument('--ppo-hf-revision',default='',help='Pinned Hub PPO revision')
     p.add_argument('--ppo-hf-config',default='',help='Pinned Hub PPO config')
-    p.add_argument('--ppo-hf-split',default='train',help='Pinned Hub PPO split')
+    p.add_argument('--ppo-hf-split',default='__all__',help='Pinned Hub PPO split')
     p.add_argument('--ppo-hf-prompt-column',default='prompt',help='Pinned Hub PPO prompt_column')
     p.add_argument('--ppo-hf-reference-column',default='reference',help='Pinned Hub PPO reference_column')
     p.add_argument('--pt-weight',type=float,default=1.,help='Pretraining objective gradient coefficient')
     p.add_argument('--sft-weight',type=float,default=1.,help='Response-only SFT objective coefficient')
+    p.add_argument('--rl-algorithm',choices=('ppo','grpo'),default='ppo',help='Local RL objective (GRPO uses no Critic or reference KL)')
+    p.add_argument('--grpo-group-size',type=int,default=4,help='Fresh completions per prompt, 2..8')
     p.add_argument('--ppo-weight',type=float,default=.2,help='Clipped PPO objective coefficient')
     p.add_argument('--ppo-clip',type=float,default=.2,help='PPO actor and value clipping epsilon')
     p.add_argument('--ppo-kl-coef',type=float,default=.02,help='Penalty relative to frozen rollout behavior policy')

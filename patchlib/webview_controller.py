@@ -15,9 +15,11 @@ import subprocess
 import sys
 import datetime
 import time
+import math
 from pathlib import Path
 
 from .gui import DesktopController
+from .diagnostic_files import cap_log, log_tail, cleanup_eval_scratch, CompletedLogs
 from .room_manifest import (make_hf_manifest, manifest_digest, validate_manifest,
                             validate_hf_sources, load_manifest)
 from .roomid import create_room_id, validate_room, fetch_room_manifest, list_public_rooms, register_room_manifest
@@ -39,6 +41,7 @@ class WebviewController:
         self._full_reset_armed = False
         self.imported: dict[str, dict] = {}
         self.profiles = {}  # one stable, exclusive profile per GUI instance / room
+        self._retired_logs = CompletedLogs()
         self._bench_proc = None
         self._bench_log = None
         self._bench_output = None
@@ -48,9 +51,14 @@ class WebviewController:
         self._pause_file = None
         self._current_room = None
         self._snapshot_request_file = None
+        self._live_eval_job = None
+        self._live_eval_room = None
         self._eval_proc = None
+        self._eval_room = None
         self._eval_result = None
         self._eval_log = None
+        self._eval_options = None
+        self._eval_cpu_retry_attempted = False
         self._last_gui_status = {'running':False,'telemetry':[],'logs':'','model_id':None}
 
 
@@ -83,6 +91,57 @@ class WebviewController:
         except (OSError,UnicodeError,ValueError):
             pass
         return None
+
+    def _last_training_room_file(self):
+        return self.workdir / '.kcia-gui' / 'last-training-room.txt'
+
+    def _remember_training_room(self, room: str):
+        """Persist only *launched* rooms, separately from browsing/selecting."""
+        validate_room(room)
+        location = self._last_training_room_file()
+        location.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = location.with_name('.last-training-room-' + secrets.token_hex(8))
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            with os.fdopen(fd, 'w', encoding='ascii') as out:
+                out.write(room + '\n')
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, location)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _last_training_room(self):
+        """Use actual launches, with a telemetry migration path for older GUIs.
+
+        Selecting another model should not erase the last trained model. A
+        damaged or deleted preference must never cause an invalid room load.
+        """
+        try:
+            value = self._last_training_room_file().read_text(encoding='ascii').strip()
+            if self._room_path(value).is_file():
+                return value
+        except (OSError, UnicodeError, ValueError):
+            pass
+        # v150.2 and earlier recorded only last *selection*. Existing actual
+        # training can be identified more reliably by local telemetry history.
+        history = self.workdir / '.kcia-gui' / 'telemetry'
+        rooms = self.workdir / '.kcia-gui' / 'rooms'
+        if history.is_dir() and rooms.is_dir():
+            try:
+                existing = [(room.name, room/'manifest.json') for room in rooms.iterdir()
+                            if room.is_dir()]
+                for log in sorted(history.glob('history-*.jsonl'),
+                                  key=lambda item: item.stat().st_mtime_ns, reverse=True):
+                    if log.is_file():
+                        for room, manifest in existing:
+                            if (log.name.startswith('history-' + room + '-')
+                                    and manifest.is_file()):
+                                return room
+            except OSError:
+                pass
+        return self._last_room()
 
     def _network_path(self) -> Path:
         return self.workdir / '.kcia-gui' / 'network.json'
@@ -164,8 +223,12 @@ class WebviewController:
         if not isinstance(payload,dict):
             raise ValueError('training preferences must be an object')
         valid_keys={'publish_mode','local_steps','snapshot_priority',
-                    'turn_transport','relay_only','bandit_wire_cost'}
-        required=valid_keys-{'bandit_wire_cost'}
+                    'turn_transport','relay_only','bandit_wire_cost',
+                    'partial_loha_fraction','staleness_half_life_events','diloco_inner_steps',
+                    'resource_cpu_threads','resource_max_memory_gib',
+                    'resource_gpu_fraction','resource_train_minutes',
+                    'max_global_delta_rms'}
+        required={'publish_mode','local_steps','snapshot_priority','turn_transport','relay_only'}
         if not required.issubset(payload) or set(payload)-valid_keys:
             raise ValueError('training preference keys are invalid or incomplete')
         mode=payload['publish_mode']
@@ -186,13 +249,41 @@ class WebviewController:
         import math
         if not math.isfinite(cost) or not 0 <= cost <= 10:
             raise ValueError('bandit_wire_cost must be finite in [0,10]')
-        return dict(payload)
+        frac=payload.get('partial_loha_fraction',1.0)
+        if (not isinstance(frac,(float,int)) or isinstance(frac,bool) or
+                not math.isfinite(frac) or not 0 < frac <= 1):
+            raise ValueError('partial LoHA fraction must be in (0,1]')
+        half=payload.get('staleness_half_life_events',0.)
+        if (not isinstance(half,(float,int)) or isinstance(half,bool) or
+                not math.isfinite(half) or not 0 <= half <= 100000):
+            raise ValueError('staleness half-life out of range')
+        inner=payload.get('diloco_inner_steps',0)
+        if type(inner) is not int or not 0 <= inner <= 8192:
+            raise ValueError('DiLoCo-inspired inner steps out of range')
+        from .participant_resources import ResourcePolicy
+        ResourcePolicy(payload.get('resource_cpu_threads',4),
+                       payload.get('resource_max_memory_gib',0.),
+                       payload.get('resource_gpu_fraction',.8),
+                       0.)
+        v=payload.get('max_global_delta_rms',1.)
+        if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<v<=10:
+            raise ValueError('max_global_delta_rms must be finite in (0,10]')
+        # Normalize legacy finite minute values, but keep schemas that omit
+        # this optional field backward compatible. Either way worker gets 0.
+        normalized=dict(payload)
+        if 'resource_train_minutes' in normalized:
+            normalized['resource_train_minutes']=0.
+        return normalized
 
     def training_preferences(self):
         path=self._training_preferences_path()
         defaults={'publish_mode':'wan','local_steps':32,
                   'snapshot_priority':'training','turn_transport':'auto',
-                  'relay_only':False}
+                  'partial_loha_fraction':1.0,'staleness_half_life_events':0.,
+                  'diloco_inner_steps':0,
+                  'relay_only':False, 'resource_cpu_threads':4,
+                  'resource_max_memory_gib':0.,'resource_gpu_fraction':.8,
+                  'resource_train_minutes':0.,'max_global_delta_rms':1.0}
         if not path.is_file():
             return defaults
         try:
@@ -222,15 +313,19 @@ class WebviewController:
         return prefs
 
     def settings(self):
-        return {'last_room':self._last_room(), 'room':create_room_id(), 'model':'roneneldan/TinyStories-1M',
+        return {'last_room':self._last_room(), 'last_training_room':self._last_training_room(), 'room':create_room_id(), 'model':'roneneldan/TinyStories-1M',
                 'revision':'77f1b168e219585646439073245fe87e56b3023e', 'task':'causal-lm', 'ws':self._signaling_url(),
                 'seed':42,'kind':'loha','rank':16,'initialization':'random',
                 'reinit_every':20,'lr':0.0001,'local_steps':32,'max_length':64,
-                'publish_mode':'wan','snapshot_priority':'training','turn_transport':'auto','relay_only':False,
+                'publish_mode':'wan','snapshot_priority':'training','turn_transport':'auto',
+                  'partial_loha_fraction':1.0,'staleness_half_life_events':0.,
+                  'diloco_inner_steps':0,'relay_only':False,
+                'resource_cpu_threads':4,'resource_max_memory_gib':0.,'resource_gpu_fraction':.8,
+                'resource_train_minutes':0.,'max_global_delta_rms':1.,
                 'wide_lora_rank':4,'rounds':0,'push_fanout':2,
                 'max_journal_gb':4,'streaming_base':False,'disk_cache_fraction':.6,
                 'sources':[{'repo':'roneneldan/TinyStories','revision':'f54c09fd23315a6f9c86f9dc80f725de7d8f9c64','config':None,
-                            'split':'train','columns':{'text':'text'},'weight':1.0}],
+                            'split':'__all__','columns':{'text':'text'},'weight':1.0}],
                 **self.training_preferences()}
 
     def save(self, payload: dict):
@@ -239,6 +334,8 @@ class WebviewController:
         if not isinstance(payload, dict):
             raise TypeError('room settings must be an object')
         if not payload.get('room'):
+            if payload.get('prevent_duplicate') is True:
+                raise ValueError('GUI model creation requires an explicit room ID')
             payload = {**payload, 'room': create_room_id()}
         result = save_room(self, payload)
         return {**result, 'room': payload['room']}
@@ -442,6 +539,38 @@ class WebviewController:
         raw=json.loads(file.read_text(encoding='utf8'))
         return {'sources':validate_hf_sources(raw),'mode':'custom'}
 
+    def peer_dataset_settings(self, payload):
+        from .peer_datasets import read, infer_choices, resolve
+        from .room_training_v119 import shared_options
+        room=validate_room(payload['room'])
+        with self.lock:
+            manifest=load_manifest(self._room_path(room))
+            local=self.mixed_settings({'room':room})
+            pt=self.peer_pt_settings({'room':room})
+            path=self._room_path(room).parent/('peer-datasets-'+self.profiles[room].name+'.json')
+            saved=read(path,room) if path.exists() else {'room':room,'pt_sources':pt['sources'],'choices':infer_choices(manifest,local)}
+            shared=shared_options(manifest)
+            try: effective=resolve(manifest,saved['choices'],local=local) if shared else None
+            except (ValueError,OSError): effective=None
+            return {**saved,'room_pt':manifest['datasets']['sources'],
+                    'room_mixed':shared,'effective_mixed':effective,
+                    'legacy_mixed':bool(local.get('pinned_policy') and shared is None)}
+
+    def save_peer_datasets(self, payload):
+        from .peer_datasets import validate_pt, resolve
+        from .mix_gui_v66 import atomic_json
+        if not isinstance(payload,dict) or set(payload)!={'room','pt_sources','choices'}:
+            raise ValueError('Invalid private dataset preferences')
+        room=validate_room(payload['room'])
+        with self.lock:
+            manifest=load_manifest(self._room_path(room))
+            pt=validate_pt(manifest,payload['pt_sources'])
+            resolve(manifest,payload['choices'])
+            if room not in self.profiles:self.profiles[room]=allocate_profile(self._room_path(room).parent)
+            path=self._room_path(room).parent/('peer-datasets-'+self.profiles[room].name+'.json')
+            atomic_json(path,{'room':room,'pt_sources':pt,'choices':payload['choices']})
+            return self.peer_dataset_settings({'room':room})
+
     def mixed_settings(self, payload: dict):
         """Return this machine's private datasets/critic selections for a room.
 
@@ -464,6 +593,13 @@ class WebviewController:
             if not isinstance(data,dict) or data.get('room')!=room or not (set(data)-{'room'}).issubset(DEFAULT):
                 raise ValueError('Local mixed training configuration is malformed')
             result={**DEFAULT,**{k:data[k] for k in data if k!='room'}}
+            # Older (pre-HF) local settings did not have split keys. Preserve
+            # their historic `train` interpretation instead of silently
+            # broadening a saved run to validation/test data.
+            if 'sft_hf_split' not in data and 'sft_hf_repo' not in data:
+                result['sft_hf_split']='train'
+            if 'ppo_hf_split' not in data and 'ppo_hf_repo' not in data:
+                result['ppo_hf_split']='train'
         manifest=load_manifest(self._room_path(room))
         from .room_training_v119 import shared_options, shared_policy
         shared=shared_options(manifest)
@@ -509,6 +645,39 @@ class WebviewController:
                 raise RuntimeError('KCIA data reset is scheduled; no training can start')
             return start_training(self, payload, profile_allocator=allocate_profile)
 
+    def switch_training(self, payload: dict):
+        """Explicit Start-driven handoff between immutable rooms.
+
+        Normal SIGTERM cleanup must finish before a new trainer can obtain GPU,
+        journal or RTC resources. Never SIGKILL a peer with unpublished work.
+        Selection and directory browsing alone must not stop training.
+        """
+        from .webview_lifecycle_v110 import start_training
+        if not isinstance(payload, dict):
+            raise ValueError('training options must be an object')
+        target = validate_room(payload['room'])
+        with self.lock:
+            if self._full_reset_armed:
+                raise RuntimeError('KCIA data reset is scheduled; cannot switch training')
+            current = self._current_room
+            running = bool(self.train.status())
+            if running:
+                expected = payload.get('expected_active_room')
+                if expected != current:
+                    raise RuntimeError('Active worker changed during model switch; refresh status and retry')
+                if current == target:
+                    raise RuntimeError('The selected model is already training; use Resume')
+                if not self._room_path(target).is_file():
+                    raise FileNotFoundError('Selected model is not saved locally')
+                # This call waits for the trainer's graceful exit. Its 30s
+                # timeout leaves the journal intact and never forces a kill.
+                self.train.stop(wait=True)
+                if self.train.status():
+                    raise RuntimeError('Previous worker is still stopping; retry after it exits')
+            # The existing launch path pins the new room's OWN journal,
+            # genesis, profile, telemetry and checkpoint under its room ID.
+            return start_training(self, payload, profile_allocator=allocate_profile)
+
     def arm_full_reset(self):
         """Allow reset only while all GUI-managed worker processes are idle."""
         with self.lock:
@@ -516,7 +685,8 @@ class WebviewController:
                 raise RuntimeError('Disconnect training and wait for the worker to exit before resetting')
             if self._bench_proc is not None and self._bench_proc.poll() is None:
                 raise RuntimeError('Stop benchmark before resetting')
-            if self._eval_proc is not None and self._eval_proc.poll() is None:
+            if ((self._eval_proc is not None and self._eval_proc.poll() is None) or
+                    (self._live_eval_job is not None and self._live_eval_job.status()['running'])):
                 raise RuntimeError('Stop evaluation before resetting')
             self._full_reset_armed = True
 
@@ -525,7 +695,20 @@ class WebviewController:
         # long-running room operation holding self.lock: starving WebView RPC
         # threads makes *every* button seem dead even when training is healthy.
         if not self.lock.acquire(blocking=False):
-            return {**self._last_gui_status, 'busy':True}
+            # A long model switch can hold the controller lock while the old
+            # worker exits. Never report cached `running=True` as live state.
+            running=self.train.status()
+            proc=self.train.proc
+            from .training_health_v15041 import classify_training
+            cached={**self._last_gui_status,'busy':True,'running':running,
+                    'pid':proc.pid if running and proc else None,
+                    'exit_code':proc.returncode if proc and not running else None}
+            cached['training_health']=classify_training(
+                running=running, exit_code=cached['exit_code'],
+                stopping=bool(running and self.train.stop_requested),
+                relay_only=bool(running and self._pause_file and self._pause_file.exists()),
+                samples=cached.get('telemetry') or (), logs=cached.get('logs') or '')
+            return cached
         try:
             running=self.train.status()
             proc=self.train.proc
@@ -541,23 +724,97 @@ class WebviewController:
                     'checkpoint_ready':bool(self._checkpoint_path and self._checkpoint_path.is_file()),
                     'model_storage_dir':str(self._model_storage_path) if self._model_storage_path else None,
                     'logs':self.train.tail()}
+            from .training_health_v15041 import classify_training
+            result['training_health']=classify_training(
+                running=running,exit_code=result['exit_code'],
+                stopping=result['stopping'],relay_only=result['relay_only'],
+                samples=samples,logs=result['logs'])
             self._last_gui_status=result
             return result
         finally:
             self.lock.release()
 
     def training_history(self, payload: dict):
-        """Bounded sampling of this GUI's private on-disk telemetry."""
+        """Read a whole-room graph without losing history on profile changes.
+
+        The live worker remains owned by its profile.  This method only reads
+        local telemetry and its bounded historical sketch; never a journal.
+        """
         if not isinstance(payload, dict):
             raise ValueError('history options required')
-        from .live_telemetry import history_samples
+        from .live_telemetry import history_samples, ALLOWED_HISTORY_WINDOWS
+        requested = payload.get('room')
+        if requested is not None:
+            requested = validate_room(requested)
+            if not self._room_path(requested).is_file():
+                raise FileNotFoundError('Requested room is not saved locally')
         with self.lock:
-            path=self._telemetry_path
-            room=self._current_room
-        samples=history_samples(path,window_seconds=payload.get('window_seconds',1800),
-                                max_points=payload.get('max_points',420))
-        return {'model_id':room,'telemetry':samples,
-                'window_seconds':payload.get('window_seconds',1800)}
+            room = requested or self._current_room
+            current = self._telemetry_path if room == self._current_room else None
+        window = payload.get('window_seconds', 1800)
+        budget = payload.get('max_points', 420)
+        if type(window) is not int or window not in ALLOWED_HISTORY_WINDOWS:
+            raise ValueError('unsupported history period')
+        if type(budget) is not int or not 32 <= budget <= 2400:
+            raise ValueError('invalid history point budget')
+        paths = []
+        if room is not None:
+            directory = self.workdir / '.kcia-gui' / 'telemetry'
+            try:
+                if directory.is_dir():
+                    paths = [p for p in directory.glob('history-' + room + '-*.jsonl')
+                             if p.is_file() and not p.name.endswith('.archive.jsonl')]
+                    # A truncated/removed live tail must not hide the older
+                    # archived preview of that same locally saved profile.
+                    for archive in directory.glob('history-' + room + '-*.jsonl.archive.jsonl'):
+                        if archive.is_file() and not archive.is_symlink():
+                            raw = archive.with_name(archive.name.removesuffix('.archive.jsonl'))
+                            if raw not in paths:
+                                paths.append(raw)
+            except OSError:
+                pass
+        if current is not None and Path(current).is_file() and Path(current) not in paths:
+            paths.append(Path(current))
+        if len(paths) <= 1:
+            path = paths[0] if paths else None
+            rows = history_samples(path, window_seconds=window, max_points=budget)
+            return {'model_id': room, 'telemetry': rows,
+                    'history_sources': len(paths), 'window_seconds': window}
+        # Profiles are isolated writers.  Merge their wall-clock ordered
+        # samples for the selected room, without pretending that independent
+        # profile-local step counters are the same global counter.
+        entries = []
+        for index, path in enumerate(sorted(paths)):
+            rows = history_samples(path, window_seconds=0, max_points=budget)
+            for row in rows:
+                stamp = row.get('wall_time_epoch')
+                if type(stamp) in (int, float) and math.isfinite(float(stamp)):
+                    entries.append((float(stamp), index, row))
+        if not entries:
+            return {'model_id': room, 'telemetry': [],
+                    'history_sources': len(paths), 'window_seconds': window}
+        entries.sort(key=lambda x: (x[0], x[1], x[2]['steps']))
+        latest = entries[-1][0]
+        if window:
+            entries = [x for x in entries if x[0] >= latest-window]
+        if not entries:
+            return {'model_id': room, 'telemetry': [],
+                    'history_sources': len(paths), 'window_seconds': window}
+        if len(entries) > budget:
+            entries = [entries[i * (len(entries) - 1) // (budget - 1)]
+                       for i in range(budget)]
+        # Use elapsed wall time as a monotone graph X coordinate across
+        # independent profiles; raw steps reset when profile/peer changes.
+        origin = entries[0][0]
+        merged = []
+        for stamp, _, row in entries:
+            sample = dict(row)
+            sample['steps'] = round((stamp-origin)*1000) / 1000
+            sample['elapsed_s'] = stamp-origin
+            merged.append(sample)
+        return {'model_id': room, 'telemetry': merged,
+                'history_sources': len(paths), 'history_axis': 'elapsed',
+                'window_seconds': window}
 
     def storage_paths(self, payload: dict):
         """Return stable room-owned save locations, not an arbitrary user path."""
@@ -634,7 +891,15 @@ class WebviewController:
             fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             try:
                 with os.fdopen(fd,'wb') as out,logfile.open('rb') as source:
-                    shutil.copyfileobj(source,out,length=256*1024)
+                    # Snapshot the length once. A live append-only writer may
+                    # otherwise keep extending the copy while the GUI lock is held.
+                    remaining = os.fstat(source.fileno()).st_size
+                    while remaining:
+                        chunk = source.read(min(remaining, 256*1024))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        remaining -= len(chunk)
             except BaseException:
                 dest.unlink(missing_ok=True)
                 raise
@@ -676,8 +941,31 @@ class WebviewController:
         except (ValueError,TypeError,AttributeError):ws=self._signaling_url()
         items=[]
         if base.exists():
-            for candidate in __import__('itertools').islice(base.glob('*/manifest.json'), 200):
+            # Include the last trained room even with >200 local manifests.
+            last_trained=self._last_training_room()
+            preferred=self._room_path(last_trained) if last_trained else None
+            candidates=([preferred] if preferred is not None and preferred.is_file() else [])
+            # glob order is filesystem-dependent. Using the FIRST 200 hid
+            # recent rooms and made users create replacements they could not
+            # find. Scan metadata only, then retain the most recent 200.
+            import heapq
+            def _recent_candidates():
+                for candidate in base.glob('*/manifest.json'):
+                    try:
+                        if candidate.is_symlink() or candidate.parent.is_symlink():
+                            continue
+                        yield (candidate.stat().st_mtime_ns,candidate)
+                    except OSError:
+                        # Another GUI may be atomically updating this path.
+                        continue
+            recent=heapq.nlargest(200,_recent_candidates(),key=lambda pair: pair[0])
+            candidates += [p for _,p in recent]
+            visited=set()
+            for candidate in candidates:
+                if candidate in visited:continue
+                visited.add(candidate)
                 try:
+                    if candidate.is_symlink() or candidate.parent.is_symlink():continue
                     obj=load_manifest(candidate)
                     if obj['version'] != 2: continue
                     registered=self._read_wan_registration(candidate.parent.name,ws)
@@ -698,15 +986,15 @@ class WebviewController:
         try:
             d=detect_device_budget(directory=str(self.workdir),memory_fraction=.6)
             import torch
-            mps_available=bool(torch.backends.mps.is_available())
+            from .mps_policy_v92 import mps_allowed
+            mps_available=bool(torch.backends.mps.is_available()) and mps_allowed()
             accelerator_bytes=d.available_accelerator_bytes
-            if mps_available and not accelerator_bytes:
-                # The v92 automatic safety policy intentionally reports a CPU
-                # planning budget; still display the available unified GPU
-                # working-set size (do NOT add it to the RAM budget).
+            if mps_available and d.device=='cpu' and not accelerator_bytes:
+                # Report the available unified GPU working-set size when
+                # auto-selection is explicitly disabled (never add it to RAM).
                 try:
-                    accelerator_bytes=max(0,int(torch.mps.recommended_max_memory())
-                                       -int(torch.mps.current_allocated_memory()))
+                    from .gpu_headroom import mps_headroom
+                    accelerator_bytes=min(d.available_ram_bytes,mps_headroom(torch) or 0)
                 except (AttributeError,RuntimeError):pass
             return {'device':d.device,'mps_available':mps_available,
                     'cuda_available':bool(torch.cuda.is_available()),
@@ -792,13 +1080,47 @@ class WebviewController:
                        'assumed_uplink_mib_s':cadence['assumed_uplink_mib_s'],
                        'reason':cadence['reason']+' '+policy['reason']})
         capacity=rank_plan['rank_capacity']
-        policy.update({'rank':rank,'local_physical_rank_estimate':min(rank,rank_plan['rank']),
+        policy.update({'rank':rank,'local_physical_rank_estimate':(max(8,min(rank,rank_plan['rank'])) if kind=='loha' else min(rank,rank_plan['rank'])),
                        'local_rank_memory_saving':True,'rank_pinned':bool(pinned),
                        'wide_lora_rank':pinned['wide_lora_rank'] if pinned else 4,
                        'rank_capacity':capacity,
-                       'can_train':capacity is None or capacity>=4,
+                       'can_train':(rank>=8 if kind=='loha' else capacity is None or capacity>=4),
+                       'memory_warning':(kind=='loha' and capacity is not None and capacity<8),
                        'kind':kind,'rank_estimated_wire_bytes':rank_plan['wire_estimate_bytes']})
         return policy
+
+    def preflight_datasets(self, payload):
+        """Validate a NEW MODEL draft before the shared descriptor becomes immutable."""
+        from .hf_preflight_v15034 import check_pt_sources
+        if not isinstance(payload, dict) or not isinstance(payload.get('sources'), list):
+            raise TypeError('Expected a Hugging Face dataset source array')
+        result = check_pt_sources(payload['sources'])
+        if not result['ok']:
+            raise ValueError('データセット設定を修正してからモデルを作成してください:\n'
+                             + '\n'.join('・' + error for error in result['errors']))
+        return result
+
+    def preflight_training(self, payload):
+        """Read-only dataset and disk checks before starting an expensive model worker."""
+        from .hf_preflight_v15034 import check_pt_sources, check_free_disk
+        room = validate_room(payload['room'])
+        path = self._room_path(room)
+        if not path.is_file():
+            raise FileNotFoundError('Save the room before checking training readiness')
+        manifest = load_manifest(path)
+        pt_sources = payload.get('peer_pt_sources') or manifest['datasets']['sources']
+        # Both checks run so the user sees every actionable blocker at once.
+        # Match the GUI trainer's actual 512 MiB signed-write reserve.
+        # Snapshot exports still require independently verified free space.
+        from .disk_budget_v15043 import GUI_MIN_FREE_MIB
+        disk = check_free_disk(path.parent, min_free_gib=GUI_MIN_FREE_MIB / 1024)
+        datasets = check_pt_sources(pt_sources)
+        errors = disk['errors'] + datasets['errors']
+        warnings = disk['warnings'] + datasets['warnings']
+        if errors:
+            raise ValueError('学習開始前の確認で問題が見つかりました:\n' + '\n'.join('・' + x for x in errors))
+        return {'ok': True, 'warnings': warnings, 'disk_free_gib': disk['free_gib'],
+                'dataset_count': datasets['checked_sources']}
 
     def inspect_dataset(self, payload):
         """Bounded read-only Hub inspection; never import remote dataset scripts."""
@@ -813,20 +1135,9 @@ class WebviewController:
             from huggingface_hub import HfApi
         except ImportError as exc:
             raise RuntimeError('Install huggingface_hub to inspect datasets') from exc
-        hub=HfApi()
-        # Hub parquet listings are metadata, not dataset downloads or execution.
-        entries=hub.list_dataset_parquet_files(repo,revision=revision)
-        variants=[]
-        seen=set()
-        for item in entries:
-            config=str(getattr(item,'config','') or '')
-            split=str(getattr(item,'split','') or '')
-            if not config or not split or len(config)>120 or len(split)>120:continue
-            if (config,split) not in seen:
-                variants.append({'config':config,'split':split})
-                seen.add((config,split))
-            if len(variants)>=64:break
-        return {'repo':repo,'revision':revision,'variants':variants,'available':bool(variants)}
+        from .hf_preflight_v15034 import dataset_variants
+        variants = dataset_variants(repo, revision, api=HfApi())
+        return {'repo': repo, 'revision': revision, 'variants': variants, 'available': bool(variants)}
 
     def pin_mixed_dataset(self, payload):
         """Resolve a Hub dataset ID to a commit and optional config/split metadata.
@@ -847,21 +1158,19 @@ class WebviewController:
         sha=str(getattr(info,'sha','') or '')
         if not _SHA.fullmatch(sha):
             raise ValueError('Hub did not return a valid immutable dataset SHA')
-        variants=[];seen=set()
+        from .hf_preflight_v15034 import dataset_variants
+        variants=[];metadata_warning=''
         try:
-            for entry in api.list_dataset_parquet_files(repo,revision=sha):
-                config=str(getattr(entry,'config','') or '')
-                split=str(getattr(entry,'split','') or '')
-                if config and split and (config,split) not in seen:
-                    variants.append({'config':config,'split':split})
-                    seen.add((config,split))
-                if len(variants)>=64:break
-        except Exception:
-            # Not every Hub dataset exposes Parquet metadata; the pinned SHA
-            # remains valid and the user can supply split/config manually.
-            pass
+            variants=dataset_variants(repo,sha,api=api)
+            if not variants:
+                metadata_warning='HubのSplit一覧を取得できません。全Splitは選択可能です。個別Splitは必要なら手入力してください。'
+        except Exception as exc:
+            # The pinned commit stays valid even if Parquet metadata is missing.
+            # Report failure; never silently invent a `train` split.
+            metadata_warning=f'HubのSplit一覧を取得できません: {type(exc).__name__}: {exc}'
         return {'repo':repo,'revision':sha.lower(),'variants':variants,
-                'gated':bool(getattr(info,'gated',False))}
+                'gated':bool(getattr(info,'gated',False)),
+                'metadata_warning':metadata_warning}
 
     def probe_mixed_dataset(self, payload):
         """Explicit opt-in: validate first streaming row, never download model weights.
@@ -878,6 +1187,11 @@ class WebviewController:
         opts={role+'_hf_'+k:payload.get(k,'') for k in
               ('repo','revision','config','split','prompt_column',other+'_column')}
         opts[role+'_jsonl']=None
+        if role=='sft':
+            opts['sft_hf_rejected_column']=payload.get('rejected_column') or 'rejected'
+            opts['sft_pref_coef']=1.0 if payload.get('require_rejected') is True else 0.0
+        else:
+            opts['ppo_reward']=payload.get('reward','token_match')
         # source_spec handles repo/SHA/field validation; no trust_remote_code.
         spec=source_spec(SimpleNamespace(**opts),role)
         if spec is None:raise ValueError('Choose a pinned Hub dataset first')
@@ -961,41 +1275,80 @@ class WebviewController:
             for item in matches]}
 
     def available_checkpoints(self,payload):
-        """Find local completed learned-weight snapshots; no entire shard scans."""
-        from .shards import read_manifest
+        """Locate valid snapshot manifests and report rejected ones without deleting them.
+
+        Sort candidates by modification time, but do not let a corrupt newest
+        manifest mask an older valid checkpoint. Inference still rechecks every
+        shard's cryptographic digest before any learned weight is used.
+        """
+        from .shards import read_manifest, shard_map, _blob_path
+        import heapq
+        import stat
         room=validate_room(payload.get('room',''))
         root=self._room_path(room).parent.resolve()
-        candidates=[]
+        descriptor=load_manifest(self._room_path(room))['model']
         collection=root/'checkpoints'
-        if collection.is_dir():
-            # Bounded result, O(total file count) scan but no memory proportional
-            # to the number of checkpoints/profiles. Refuse symlink escapes.
-            import heapq
-            newest=[]
+        newest=[]
+        if collection.is_dir() and not collection.is_symlink():
             for folder in collection.iterdir():
                 if not folder.is_dir() or folder.is_symlink():continue
                 for file in folder.glob('*.shards.json'):
                     try:
-                        if file.is_symlink() or not file.resolve().is_relative_to(root):continue
-                        key=(file.stat().st_mtime_ns,str(file))
-                        if len(newest)<8:heapq.heappush(newest,(key,file))
+                        file_stat=file.lstat()
+                        if not stat.S_ISREG(file_stat.st_mode) or not file.resolve().is_relative_to(root):continue
+                        key=(file_stat.st_mtime_ns,str(file))
+                        if len(newest)<512:heapq.heappush(newest,(key,file))
                         elif key>newest[0][0]:heapq.heapreplace(newest,(key,file))
                     except OSError:continue
-            candidates=[file for key,file in sorted(newest,reverse=True)]
-        result=[]
-        for path in candidates:
+        from .eval_identity_v15024 import allowed_eval_revisions, require_checkpoint_identity
+        result=[];failures=[]
+        allowed_cache={}
+        # Only within this advisory scan; the EVAL worker verifies all hashes.
+        # Bound metadata cache even for 512 invalid candidate manifests.
+        checked_shards=set()
+        for _,path in sorted(newest,reverse=True):
             try:
                 info=read_manifest(path,max_state_bytes=2048*1024**3)
-                descriptor=load_manifest(self._room_path(room))
-                if (info['model_id']!=descriptor['model']['id'] or
-                    info['revision']!=descriptor['model']['revision']):continue
+                profile=path.parent.name
+                if profile not in allowed_cache:
+                    allowed_cache[profile]=allowed_eval_revisions(root,descriptor,profile=profile)
+                require_checkpoint_identity(info,descriptor,
+                                            allowed_revisions=allowed_cache[profile])
                 store=root/'models'/path.parent.name
-                if not store.is_dir() or store.is_symlink() or not store.resolve().is_relative_to(root):continue
+                if not store.is_dir() or store.is_symlink() or not store.resolve().is_relative_to(root):
+                    raise ValueError('snapshot shard store is missing')
+                # A manifest alone is not a usable snapshot: verify that all
+                # referenced immutable shards are present at their declared size.
+                # Full SHA-256 validation is performed during inference restore.
+                store_root=store.resolve()
+                import itertools
+                objects=shard_map(info)
+                # Bounded metadata-only probes for very large LLMs. Full
+                # SHA-256 verification of *all* objects remains mandatory in
+                # the worker at load time, even when this fast scan is sampled.
+                if len(objects)>4096:
+                    probes=itertools.chain(itertools.islice(objects.items(),2048),
+                                           itertools.islice(reversed(objects.items()),2048))
+                else:
+                    probes=objects.items()
+                for digest,size in probes:
+                    key=(store_root,digest,size)
+                    if key in checked_shards:continue
+                    blob=_blob_path(store,digest)
+                    blob_stat=blob.lstat()
+                    if (not stat.S_ISREG(blob_stat.st_mode) or
+                            not blob.resolve().is_relative_to(store_root) or blob_stat.st_size!=size):
+                        raise ValueError('missing or incomplete weight shard: '+digest[:12])
+                    if len(checked_shards)<16384:
+                        checked_shards.add(key)
                 result.append({'file':str(path),'store':str(store),'seq':info['seq'],
                                'bytes':info['total_tensor_bytes'],
-                               'revision':info['revision'], 'tensors':len(info['tensors'])})
-            except (OSError,ValueError,KeyError):continue
-        return {'checkpoints':result}
+                               'revision':info['revision'],'tensors':len(info['tensors'])})
+                if len(result)>=16:break
+            except (OSError,ValueError,KeyError) as exc:
+                if len(failures)<5:
+                    failures.append({'file':path.name,'reason':str(exc)[:300]})
+        return {'checkpoints':result,'invalid':failures}
 
     def _queue_eval_snapshot(self):
         if not self._snapshot_request_file:
@@ -1003,20 +1356,34 @@ class WebviewController:
         if self._snapshot_request_file.exists():
             return {'requested':True,'pending':True}
         status=self._snapshot_request_file.with_suffix('.status.json')
-        # Existing 'saving' is not an invitation to start two exports.
+        # A previous 'saving' status is NOT proof that the corresponding
+        # request is still running.  It can be left by an interrupted export,
+        # a write failure, or a restarted worker.  A user-initiated retry is
+        # harmless: the single training loop serializes requests at a safe
+        # step boundary, so a second export cannot overlap the first one.
+        # Crucially do NOT unlink an active export's status, as that would
+        # hide its result and make the GUI report an idle save.
         try:
             old=json.loads(status.read_text(encoding='utf8'))
-            if old.get('state')=='saving' and self.train.status():
-                return {'requested':True,'pending':True}
-        except (OSError,ValueError,AttributeError):pass
-        fd=os.open(self._snapshot_request_file,
-                   os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0),0o600)
+            saving=(old.get('state')=='saving' and self.train.status())
+        except (OSError,ValueError,AttributeError):
+            saving=False
+        if not saving:
+            # Clear stale status BEFORE making the request visible to the
+            # worker, avoiding the original sentinel/status deletion race.
+            status.unlink(missing_ok=True)
+        try:
+            fd=os.open(self._snapshot_request_file,
+                       os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0),0o600)
+        except FileExistsError:
+            # Another window/process created the sentinel just now.
+            return {'requested':True,'pending':True}
         with os.fdopen(fd,'wb') as f:
             f.write(b'eval\n')
-        status.unlink(missing_ok=True)
-        return {'requested':True,'pending':False,
+        return {'requested':True,'pending':bool(saving),
                 'path':str(self._checkpoint_path),
-                'message':'Saving learned weights; EVAL will be ready after completion.'}
+                'message':('Checkpoint retry queued behind the active export.' if saving else
+                           'Saving learned weights; EVAL will be ready after completion.')}
 
     def request_eval_snapshot(self,payload):
         """Asynchronous on-demand learned-model export without dropping Gossip."""
@@ -1042,24 +1409,44 @@ class WebviewController:
                 if info.get('state') not in ('saving','complete','error'):
                     raise ValueError('invalid save status')
                 if info['state']=='complete':
-                    if not (self._checkpoint_path and self._checkpoint_path.is_file()):
-                        return {'state':'error','error':'Completed checkpoint manifest is missing'}
-                    # File existence is not proof of a valid exported model.
-                    # Make the status actionable rather than silently retrying
-                    # the same snapshot forever when the manifest is corrupt.
-                    from .shards import read_manifest
+                    # A worker can change generations or the GUI can restart
+                    # while a large export is underway.  The status file's
+                    # checkpoint is authoritative for THAT export; the GUI's
+                    # mutable current-run path is not.  Never follow a status
+                    # path outside the selected room's checkpoint directory.
+                    from .eval_checkpoint_recovery_v15023 import validate_saved_checkpoint
                     try:
-                        checkpoint=read_manifest(self._checkpoint_path,max_state_bytes=2048*1024**3)
-                        expected=load_manifest(self._room_path(room))['model']
-                        if checkpoint['model_id']!=expected['id'] or checkpoint['revision']!=expected['revision']:
-                            raise ValueError('checkpoint model/revision mismatch')
+                        candidate=info.get('checkpoint')
+                        if not candidate:
+                            raise ValueError('save status did not name a checkpoint')
+                        info_valid=validate_saved_checkpoint(
+                            self._room_path(room).parent,candidate,
+                            load_manifest(self._room_path(room))['model'],
+                            verify_hashes=False)
+                        info['checkpoint']=info_valid['file']
                     except (OSError,KeyError,ValueError) as exc:
-                        return {'state':'error','error':'Checkpoint manifest invalid: '+str(exc)[:500]}
-                if info['state']=='saving' and not self.train.status():
-                    return {'state':'error','error':'Worker exited before save completion. Check TRAINING log.'}
+                        older=self.available_checkpoints({'room':room})['checkpoints']
+                        if older:
+                            return {'state':'complete','room':room,'checkpoint':older[0]['file'],
+                                    'warning':'Last export is unusable: '+str(exc)[:300]+
+                                    '; showing an earlier checkpoint (full SHA256 checked at inference).'}
+                        return {'state':'error','error':'Checkpoint manifest invalid: '+str(exc)[:500]+
+                                '。保存要求を再発行できます。原因はTRAININGログのEVAL SNAPSHOT ERRORも確認してください。'}
+                if info['state']=='saving':
+                    if not self.train.status():
+                        return {'state':'error','error':'Worker exited before save completion. Check TRAINING log.'}
+                    # A stalled export is still owned by the living worker;
+                    # never falsely claim the bytes are already available.
+                    age=max(0.,time.time()-float(info.get('timestamp',time.time())))
+                    if age>1800:
+                        return {'state':'saving','room':room,'warning':
+                            'Weight export has been running over 30 minutes. Check TRAINING log for blocked I/O.'}
                 return info
             except (OSError,ValueError,TypeError,KeyError):
-                if request.exists():return {'state':'queued','room':room}
+                if request.exists():
+                    if not self.train.status():
+                        return {'state':'error','error':'Save request is queued but the trainer has stopped. Resume training to retry.'}
+                    return {'state':'queued','room':room}
                 return {'state':'idle','room':room}
 
     def evaluate(self,payload):
@@ -1082,76 +1469,199 @@ class WebviewController:
         tokens=payload.get('max_tokens',128)
         if type(tokens) is not int or not 1<=tokens<=512:
             raise ValueError('max_tokens must be 1..512')
+        chat_messages=payload.get('messages')
+        if chat_messages is not None:
+            from .eval_chat import validate_chat_messages
+            chat_messages=validate_chat_messages(chat_messages)
+            if manifest['model']['architecture'] not in ('causal-lm','seq2seq-lm'):
+                raise ValueError('チャット形式には生成型のモデル（Causal LMまたはSeq2Seq）が必要です')
         scope=payload.get('scope','trained')
-        if scope not in ('trained','base'):raise ValueError('unsupported inference scope')
+        if scope not in ('trained','checkpoint','base'):raise ValueError('unsupported inference scope')
+        explicit_checkpoint = scope == 'checkpoint'
+        if explicit_checkpoint: scope = 'trained'
         options={'model':name,'revision':revision,'manifest':manifest,
                  'precision':mode,'prompt':prompt,'max_tokens':tokens,'scope':scope}
+        if chat_messages is not None:options['messages']=chat_messages
+        # Prefer the actual resident model even if a saved checkpoint exists.
+        # The socket belongs to this GUI's child, never a peer or another room.
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError('KCIA is busy with another controller operation; retry EVAL shortly')
+        try:
+            if self._live_eval_job is not None and self._live_eval_job.status()['running']:
+                raise RuntimeError('An inference job is already running')
+            if self._eval_proc and self._eval_proc.poll() is None:
+                raise RuntimeError('An inference job is already running')
+            if scope == 'trained' and not explicit_checkpoint and self.train.status() and self._current_room == room:
+                if mode != 'auto':
+                    raise ValueError('Live EVAL uses resident precision. Select AUTO or explicitly choose Saved checkpoint.')
+                client = self.train.live_eval
+                if client is None:
+                    raise RuntimeError('Live EVAL channel unavailable. Restart the trainer or explicitly choose Saved checkpoint.')
+                if self.train.stop_requested:
+                    raise RuntimeError('Trainer is stopping; resume before Live EVAL')
+                # Send only inference options, not paths, manifests or code.
+                request = {'prompt': prompt, 'max_tokens': tokens, 'precision': mode}
+                if chat_messages is not None: request['messages'] = chat_messages
+                client.submit(request)
+                self._live_eval_job = client
+                self._live_eval_room = room
+                return {'pid': self.train.proc.pid, 'precision': 'resident',
+                        'scope': 'KCIA live effective weights', 'live': True, 'device': 'trainer'}
+        finally:
+            self.lock.release()
+        # On Apple Silicon a training worker and EVAL have separate MPS
+        # allocators, but share the same unified GPU memory. Never start a
+        # second MPS model during training by default: use CPU inference.
+        # Users can opt out explicitly for machines with ample shared memory.
+        if (sys.platform=='darwin' and self.train.status() and
+                mode in ('auto','fp32','fp16','bf16') and
+                os.environ.get('KCIA_EVAL_SHARED_MPS','')!='1'):
+            options['device_preference']='cpu'
+            if mode in ('fp16','bf16'):
+                options['precision']='fp32'
         if scope=='trained':
-            saved=self.available_checkpoints({'room':room})['checkpoints']
+            discovered=self.available_checkpoints({'room':room})
+            saved=discovered['checkpoints']
             if not saved:
-                # One-click trained inference: first snapshot the exact learned
-                # weights, then let the UI retry the same evaluation request
-                # after the file is atomically published. Never use base silently.
-                with self.lock:
-                    if self.train.status() and self._current_room==room:
-                        pending=self._queue_eval_snapshot()
-                        return {'pending_snapshot':True,'message':pending.get('message','Saving learned weights')}
+                # If the just-completed export is unusable, do not keep
+                # auto-requesting it indefinitely and silently burning disk.
                 progress=self.eval_snapshot_status({'room':room})
                 if progress.get('state') in ('saving','queued'):
                     return {'pending_snapshot':True,'message':'Checkpoint export is in progress'}
                 reason=(' 保存エラー: '+str(progress.get('error')) if progress.get('state')=='error' else '')
-                raise FileNotFoundError('学習済みモデルが未保存です。学習を開始または再開し、'
-                                        '重み保存を完了してから推論してください。'+reason)
+                rejected=discovered['invalid']
+                detail=(' 無効な保存データ: '+rejected[0]['file']+' ('+rejected[0]['reason']+')' if rejected else '')
+                raise FileNotFoundError('使用可能な学習済みチェックポイントがありません。学習を開始または再開し、'
+                                        '「現在の重みを保存」で再エクスポートしてください。'+reason+detail)
             chosen=saved[0]
             options.update({'checkpoint':chosen['file'],'store':chosen['store'],
-                            'checkpoint_revision':chosen['revision']})
+                            'checkpoint_revision':chosen['revision'],
+                            'checkpoint_room_root':str(self._room_path(room).parent.resolve()),
+                            # Metadata discovery is fast but cannot detect a
+                            # same-size corrupted shard. EVAL's isolated worker
+                            # verifies SHA256 and can use a previous good save.
+                            'checkpoint_candidates':[
+                                {'checkpoint':item['file'],'store':item['store'],
+                                 'checkpoint_revision':item['revision']}
+                                for item in saved[:16]]})
         with self.lock:
             if self._eval_proc and self._eval_proc.poll() is None:
                 raise RuntimeError('An inference job is already running')
+            if self._live_eval_job is not None and self._live_eval_job.status()['running']:
+                raise RuntimeError('An inference job is already running')
+            if scope == 'trained' and not explicit_checkpoint and self.train.status() and self._current_room == room:
+                raise RuntimeError('Trainer started during EVAL selection; retry for live weights')
+            self._live_eval_job = None
+            self._live_eval_room = None
             root=self.workdir/'.kcia-gui'/'evals'
             root.mkdir(parents=True,exist_ok=True,mode=0o700)
             options['temp_dir']=str(root.resolve())
-            token=secrets.token_hex(12)
-            inp=root/(token+'.input.json');out=root/(token+'.output.json');log=root/(token+'.log')
-            fd=os.open(inp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            self._launch_eval_worker(options)
+            self._eval_options=dict(options)
+            self._eval_room=room
+            self._eval_cpu_retry_attempted=False
+            return {'pid':self._eval_proc.pid,'precision':options['precision'],
+                    'scope':('KCIA trained effective weights' if scope=='trained' else 'Explicit HF base'),
+                    'checkpoint_seq':chosen['seq'] if scope=='trained' else None,
+                    'device':options.get('device_preference','auto')}
+
+    def _launch_eval_worker(self,options):
+        """Start a fresh isolated worker. Never reuse a consumed request file."""
+        root=self.workdir/'.kcia-gui'/'evals'
+        root.mkdir(parents=True,exist_ok=True,mode=0o700)
+        if self._eval_proc is not None:
+            if self._eval_proc.poll() is None:
+                raise RuntimeError('previous EVAL worker is still running')
+            cleanup_eval_scratch(self._eval_result)
+            cap_log(self._eval_log)
+        previous_log=self._eval_log
+        token=secrets.token_hex(12)
+        inp=root/(token+'.input.json');out=root/(token+'.output.json');log=root/(token+'.log')
+        fd=os.open(inp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0),0o600)
+        try:
             with os.fdopen(fd,'w',encoding='utf8') as file:
                 json.dump(options,file,ensure_ascii=False)
-            with log.open('wb') as fh:
+            logfd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_APPEND|getattr(os,'O_NOFOLLOW',0),0o600)
+            with os.fdopen(logfd,'ab') as fh:
                 proc=subprocess.Popen([sys.executable,'-m','patchlib.kcia_eval_worker',str(inp),str(out)],
                     cwd=Path(__file__).resolve().parent.parent,stdout=fh,stderr=subprocess.STDOUT,
                     start_new_session=(os.name=='posix'))
-            self._eval_proc=proc;self._eval_result=out;self._eval_log=log
-            return {'pid':proc.pid,'precision':mode,
-                    'scope':('KCIA trained effective weights' if scope=='trained' else 'Explicit HF base'),
-                    'checkpoint_seq':chosen['seq'] if scope=='trained' else None}
+        except Exception:
+            inp.unlink(missing_ok=True)
+            raise
+        self._eval_proc=proc;self._eval_result=out;self._eval_log=log
+        self._retired_logs.retire(previous_log)
+
+    @staticmethod
+    def _is_eval_gpu_oom(result):
+        if not isinstance(result,dict) or not result.get('error'):
+            return False
+        value=str(result['error']).lower()
+        return ('out of memory' in value and ('mps' in value or 'cuda' in value))
 
     def eval_status(self,_payload=None):
-        with self.lock:
+        if not self.lock.acquire(blocking=False):
+            return {'busy': True, 'running': False, 'done': False}
+        try:
+            if self._live_eval_job is not None:
+                return {**self._live_eval_job.status(), 'room': self._live_eval_room}
             proc=self._eval_proc
             if proc is None:return {'running':False,'done':False}
             code=proc.poll()
+            if code is not None:
+                cleanup_eval_scratch(self._eval_result)
             result=None
             if code is not None and self._eval_result and self._eval_result.exists():
                 try:result=json.loads(self._eval_result.read_text(encoding='utf8'))
                 except (OSError,ValueError):result={'error':'inference result unreadable'}
+            # MPS/CUDA OOM can be transient when training and inference share
+            # VRAM. Retry once in a NEW subprocess on CPU (never skip the shard
+            # checks, never switch to HF base, never retry a broken checkpoint).
+            # The old subprocess has exited before CPU inference is launched.
+            if (code is not None and not self._eval_cpu_retry_attempted and
+                    self._eval_options is not None and
+                    self._eval_options.get('device_preference','auto')!='cpu' and
+                    self._eval_options.get('precision','auto') in ('auto','fp16','bf16','fp32') and
+                    self._is_eval_gpu_oom(result)):
+                self._eval_cpu_retry_attempted=True
+                recovery={**self._eval_options,'device_preference':'cpu','precision':'fp32'}
+                try:
+                    self._launch_eval_worker(recovery)
+                except OSError as exc:
+                    result={'error':str(result.get('error'))+'; CPU retry failed: '+str(exc),
+                            'hint':'Free CPU RAM or stop training, then retry EVAL.'}
+                else:
+                    return {'running':True,'done':False,'room':self._eval_room,'retry':'cpu',
+                            'message':'GPU memory exhausted; retrying verified EVAL on CPU'}
             # An abrupt kill/import failure may produce logs but no result JSON.
             # Never display such a job as a successful generation.
             if code is not None and result is None:
                 result={'error':'Inference worker exited without a result file (exit='+str(code)+')',
                         'hint':'Check the EVAL log and install requirements-eval.txt into the interpreter launching KCIA.'}
-            logs=''
-            if self._eval_log and self._eval_log.exists():
-                with self._eval_log.open('rb') as fh:
-                    fh.seek(0,2)
-                    fh.seek(max(0,fh.tell()-3000))
-                    logs=fh.read().decode('utf8','replace')
-            return {'running':code is None,'done':code is not None,'exit_code':code,'result':result,'logs':logs}
+            logs=log_tail(self._eval_log,3000)
+            cap_log(self._eval_log)
+            return {'running':code is None,'done':code is not None,'room':self._eval_room,'exit_code':code,'result':result,'logs':logs,
+                    'cpu_retry':self._eval_cpu_retry_attempted}
+
+        finally:
+            self.lock.release()
 
     def cancel_eval(self,_payload=None):
-        with self.lock:
+        job = self._live_eval_job
+        if job is not None and job.status()['running']:
+            job.cancel()
+            return {'cancelled':True}
+        if not self.lock.acquire(blocking=False):
+            return {'cancelled':False, 'busy':True}
+        try:
+            if self._live_eval_job is not None:
+                self._live_eval_job.cancel()
+                return {'cancelled':True}
             if self._eval_proc and self._eval_proc.poll() is None:
                 self._eval_proc.terminate()
             return {'cancelled':True}
+        finally:
+            self.lock.release()
 
     def start_benchmark(self, payload: dict):
         """One local subprocess per GUI. This does not open signaling sockets."""
@@ -1209,9 +1719,10 @@ class WebviewController:
             env=os.environ.copy()
             env['OMP_NUM_THREADS']='1'
             env['MKL_NUM_THREADS']='1'
-            with logfile.open('wb') as out:
+            with logfile.open('ab') as out:
                 self._bench_proc=subprocess.Popen(command,cwd=str(Path(__file__).resolve().parent.parent),
                      env=env,stdout=out,stderr=subprocess.STDOUT)
+            self._retired_logs.retire(self._bench_log)
             self._bench_log=logfile
             self._bench_output=dest
             return {'pid':self._bench_proc.pid,'output_dir':str(dest)}
@@ -1223,11 +1734,8 @@ class WebviewController:
                 return {'running':False,'exit_code':None,'logs':'','result':None}
             code=proc.poll()
             logfile=self._bench_log
-            logs=''
-            if logfile and logfile.is_file():
-                with logfile.open('rb') as fh:
-                    fh.seek(0,2);fh.seek(max(0,fh.tell()-5000))
-                    logs=fh.read().decode('utf8','replace')
+            logs=log_tail(logfile,5000)
+            cap_log(logfile)
             summary=None
             report=self._bench_output/'effectiveness-result.json'
             if code==0 and report.is_file():
@@ -1245,6 +1753,18 @@ class WebviewController:
     def close(self):
         # Do not release the identity while our training child is still alive.
         with self.lock:
+            if self.train.live_eval is not None:
+                self.train.live_eval.close()
+            if self._eval_proc is not None:
+                if self._eval_proc.poll() is None:
+                    try:
+                        self._eval_proc.terminate()
+                        self._eval_proc.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass  # Never delete scratch while its worker is alive.
+                if self._eval_proc.poll() is not None:
+                    cleanup_eval_scratch(self._eval_result)
+                    cap_log(self._eval_log)
             if self._bench_proc is not None and self._bench_proc.poll() is None:
                 self._bench_proc.terminate()
                 try:self._bench_proc.wait(timeout=3)

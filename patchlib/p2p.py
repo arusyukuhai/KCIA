@@ -8,21 +8,71 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import time
 import secrets
 import os
 import tempfile
+from contextlib import aclosing
 from pathlib import Path
 
+from .error_diagnostics import detached_error
 from .core import MAX_PATCH, PatchError, decode_patch
 from .state import inspect_state
 from .transport_keepalive import signaling_keepalive
+from .mps_runtime_v91 import await_worker_boundary
+from .wire_chunks import CODEC, RAW_CHUNK, AdaptiveChunkEncoder, decode_chunk
 
 log = logging.getLogger('kcia.p2p')
 CHUNK = 16 * 1024
 WINDOW = 256 * 1024
+# Keep standalone PatchNode's legacy limit; authenticated ElasticNode uses a
+# larger, separately bounded window to cover WAN RTT on live LoHA patches.
+PATCH_BURST = 256 * 1024
+
+
+def patch_window() -> int:
+    """Bounded SCTP queue depth for regular signed LoHA updates (not snapshots)."""
+    raw = os.environ.get('KCIA_PATCH_WINDOW_KIB', '2048')
+    try:
+        kib = int(raw)
+        if not 256 <= kib <= 8192:
+            raise ValueError('out of range')
+    except ValueError as exc:
+        raise ValueError('KCIA_PATCH_WINDOW_KIB must be 256..8192') from exc
+    return kib * 1024
+
+
+class PayloadBurst:
+    """Record successful sends before any callback/await; pace in batches."""
+    def __init__(self, pacer, burst=PATCH_BURST):
+        self.pacer = pacer
+        self.burst = burst
+        self.pending = 0
+        self.deadline = None
+        self.charge = getattr(pacer, 'charge', None)
+        self.pace_charged = getattr(pacer, 'pace_charged', None)
+
+    def sent(self, size):
+        if self.pacer is None:
+            return False
+        self.pending += size
+        if self.charge is not None and self.pace_charged is not None:
+            deadline = self.charge(size)
+            self.deadline = deadline if self.deadline is None else max(self.deadline, deadline)
+        return self.pending >= self.burst
+
+    async def flush(self):
+        if not self.pending:
+            return
+        size, deadline = self.pending, self.deadline
+        self.pending, self.deadline = 0, None
+        if deadline is not None:
+            await self.pace_charged(size, deadline)
+        else:
+            await self.pacer.pace(size)
 
 
 class BulkPacer:
@@ -30,13 +80,13 @@ class BulkPacer:
 
     A limit on bufferedAmount alone is not a network rate limit: a healthy local
     SCTP queue can drain while the remote ICE consent requests are starved.
-    This pacer yields on EVERY frame, including when the send window is empty.
+    Callers must yield at bounded intervals even when the send window is empty.
     """
 
     def __init__(self, mebibytes_per_second: float):
         rate=float(mebibytes_per_second)
-        if not 0.125 <= rate <= 32.0:
-            raise ValueError('bulk transfer rate must be 0.125..32 MiB/s')
+        if not 0.125 <= rate <= 256.0:
+            raise ValueError('bulk transfer rate must be 0.125..256 MiB/s')
         self.bytes_per_second=rate*1024*1024
         self.next_at=0.0
 
@@ -47,25 +97,90 @@ class BulkPacer:
         await asyncio.sleep(max(0.0,self.next_at-now))
 
 
-def bulk_rate(name: str, *, default: float = 1.0) -> BulkPacer:
-    """Per-process WAN tuning; avoid unbounded or zero-rate configuration."""
+class AdaptiveBulkPacer(BulkPacer):
+    """AIMD pacing bounded by SCTP backpressure and an operator max rate.
+
+    This is a conservative *application* congestion controller, NOT a
+    replacement for SCTP congestion control. It keeps cooperative event-loop
+    yields for ICE timers, increases slowly on a draining queue and reduces
+    aggressively when bufferedAmount persists / flow-control waits occur.
+    """
+    def __init__(self, *, initial_mib=1.0, maximum_mib=16.0):
+        super().__init__(min(initial_mib, maximum_mib))
+        if not 0.5 <= maximum_mib <= 256.0:
+            raise ValueError('adaptive maximum rate must be 0.5..256 MiB/s')
+        self.max_bytes_per_second=maximum_mib*1024*1024
+        self.min_bytes_per_second=.25*1024*1024
+        self._last_change=0.0
+        self._low_samples=0
+        self._congestion_samples=0
+        self.auto=True
+
+    def feedback(self, *, buffered: int, waited: float, window: int = WINDOW):
+        # Drain/backpressure feedback is not an RTT or a verified remote ACK.
+        now=time.monotonic()
+        if waited > .035 or buffered >= window * 2:
+            self._congestion_samples += 1
+            self._low_samples=0
+        elif buffered <= window // 4 and waited < .005:
+            self._low_samples += 1
+            self._congestion_samples=0
+        else:
+            self._low_samples=0
+            self._congestion_samples=0
+        if now-self._last_change < 2.0:
+            return
+        if self._congestion_samples >= 2:
+            self.bytes_per_second=max(self.min_bytes_per_second,self.bytes_per_second*.65)
+            self._last_change=now
+            self._congestion_samples=0
+        elif self._low_samples >= 8:
+            self.bytes_per_second=min(self.max_bytes_per_second,self.bytes_per_second*1.5)
+            self._last_change=now
+            self._low_samples=0
+
+
+def bulk_rate(name: str, *, default: str | float = 'auto', initial_mib: float = 1.0,
+              default_max_mib: float = 16.0) -> BulkPacer:
+    """'auto' follows backpressure; a numeric env value keeps legacy fixed rate."""
     value=os.environ.get(name,str(default))
+    if value.strip().lower() == 'auto':
+        raw_max=os.environ.get('KCIA_BULK_RATE_MAX_MIB',str(default_max_mib))
+        try:
+            max_rate=float(raw_max)
+            if not 0.5 <= max_rate <= 256.0:
+                raise ValueError('out of range')
+            return AdaptiveBulkPacer(initial_mib=min(initial_mib,max_rate),maximum_mib=max_rate)
+        except ValueError as exc:
+            raise ValueError(f'KCIA_BULK_RATE_MAX_MIB must be 0.5..256 MiB/s, got {raw_max!r}') from exc
     try:
         return BulkPacer(float(value))
     except ValueError as exc:
-        raise ValueError(f'{name} must be 0.125..32 MiB/s, got {value!r}') from exc
+        raise ValueError(f'{name} must be auto or 0.125..256 MiB/s, got {value!r}') from exc
 
 
-async def wait_send_window(channel, *, stall_seconds: float = 45.0):
+async def paced_send_window(channel, pacer=None, *, window: int = WINDOW):
+    start=time.monotonic()
+    before=channel.bufferedAmount
+    await wait_send_window(channel,window=window)
+    if pacer is not None and hasattr(pacer,'feedback'):
+        pacer.feedback(buffered=max(before,channel.bufferedAmount),
+                       waited=time.monotonic()-start,window=window)
+
+
+async def wait_send_window(channel, *, stall_seconds: float = 45.0,
+                           window: int = WINDOW):
     """Event-driven SCTP flow control, with bounded fallback polling.
 
     Older aiortc / fake channels may not emit bufferedamountlow; in that case
     poll at 2ms instead of the former 15ms. Do not busy-spin, retain a hard
     no-progress deadline, and unregister transient callbacks on cancellation.
     """
+    if not WINDOW <= window <= 16 * 1024 * 1024:
+        raise ValueError('SCTP send window outside safe limits')
     previous=None
     deadline=time.monotonic()+stall_seconds
-    while channel.readyState == 'open' and channel.bufferedAmount > WINDOW:
+    while channel.readyState == 'open' and channel.bufferedAmount > window:
         remaining=channel.bufferedAmount
         if previous is None or remaining < previous:
             deadline=time.monotonic()+stall_seconds
@@ -81,14 +196,17 @@ async def wait_send_window(channel, *, stall_seconds: float = 45.0):
         try:
             if hasattr(channel,'once') and hasattr(channel,'remove_listener'):
                 try:
-                    threshold = min(WINDOW // 2, remaining - 1)
+                    # Wake at the *actual* send window, not half of it.
+                    # The old 128-KiB threshold unnecessarily delayed a
+                    # healthy channel that had already drained below 256 KiB.
+                    threshold = min(window, remaining - 1)
                     channel.bufferedAmountLowThreshold=threshold
                     channel.once('bufferedamountlow',callback)
                     subscribed=True
                 except (AttributeError,ValueError,RuntimeError):
                     subscribed=False
             if subscribed:
-                if channel.readyState!='open' or channel.bufferedAmount<=WINDOW:
+                if channel.readyState!='open' or channel.bufferedAmount<=window:
                     continue
                 try:
                     await asyncio.wait_for(signal.wait(),timeout=.25)
@@ -99,18 +217,58 @@ async def wait_send_window(channel, *, stall_seconds: float = 45.0):
         finally:
             if subscribed:
                 try: channel.remove_listener('bufferedamountlow',callback)
-                except (AttributeError,ValueError,RuntimeError): pass
+                except (AttributeError,ValueError,RuntimeError,KeyError): pass
     if channel.readyState!='open':
         raise ConnectionError('DataChannel closed during transfer')
 
 
 class FrameReceiver:
     """At most one incoming patch at a time; bounded by max_bytes."""
-    def __init__(self, max_bytes: int = MAX_PATCH, verifier=None):
-        self.max_bytes = max_bytes
+    def __init__(self, max_bytes: int = MAX_PATCH, verifier=None, *, receive_budget=None):
+        from .large_event_budget_v15020 import event_limit_bytes
+        self.max_bytes = event_limit_bytes(0) if max_bytes is None else max_bytes
         self.verifier = verifier
+        self.receive_budget = receive_budget
+        self._reservation = 0
+        self._discard = False
+        self._last_progress = 0.0
         self.head: dict | None = None
-        self.data = bytearray()
+        # BytesIO.getvalue() can expose a complete immutable bytes payload
+        # without the additional full-size bytes(bytearray) allocation.  A
+        # 158-MiB signed patch used to peak near 2x its received payload size.
+        self.data = io.BytesIO()
+        self.received = 0
+        self._digest = hashlib.sha256()
+
+    def _release_reservation(self):
+        if self._reservation:
+            self.receive_budget.release(self._reservation)
+            self._reservation = 0
+
+    def expire_idle(self, now: float, timeout: float = 120.0) -> bool:
+        """Discard a stalled body but keep frame boundaries until END."""
+        if not self._reservation or now - self._last_progress < timeout:
+            return False
+        self.data.close()
+        self._release_reservation()
+        self._discard = True
+        self.receive_budget.expired += 1
+        return True
+
+    def close(self):
+        """Release a partially received large signed event on RTC retirement.
+
+        The old RTC channel can remain referenced by aiortc listeners while
+        ICE/DTLS shut down.  Its BytesIO must not pin hundreds of MiB until
+        those references are eventually garbage-collected.
+        """
+        self.data.close()
+        self._release_reservation()
+        self._discard = False
+        self._last_progress = 0.0
+        self.data = io.BytesIO()
+        self.head = None
+        self.received = 0
         self._digest = hashlib.sha256()
 
     def feed(self, message: str | bytes) -> bytes | None:
@@ -129,52 +287,144 @@ class FrameReceiver:
                 if self.head is not None:
                     raise PatchError('overlapping patch transmissions')
                 size, digest = msg.get('size'), msg.get('sha256')
+                if msg.get('codec') not in (None, CODEC):
+                    raise PatchError('unsupported patch wire compression')
                 if type(size) is not int or not 0 < size <= self.max_bytes:
                     raise PatchError('invalid patch size')
                 if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
                     raise PatchError('invalid checksum')
                 if self.verifier is not None:
                     self.verifier(msg)
+                # Authenticate START before allowing it to claim shared RAM.
+                self._discard = False
+                if self.receive_budget is not None:
+                    if self.receive_budget.reserve(size):
+                        self._reservation = size
+                    else:
+                        # Do not reset the SCTP link for local memory pressure.
+                        # Consume the bounded chunks and END without retaining
+                        # the body; signed frontier/NEED repairs missed delivery.
+                        self._discard = True
+                self._last_progress = time.monotonic()
                 self.head = msg
-                self.data = bytearray()
+                self.data = io.BytesIO()
+                self.received = 0
                 self._digest = hashlib.sha256()
             elif msg.get('type') == 'end':
                 if self.head is None or msg.get('id') != self.head.get('id'):
                     raise PatchError('invalid patch end marker')
-                if len(self.data) != self.head['size']:
+                if self.received != self.head['size']:
                     raise PatchError('truncated patch')
                 if self._digest.hexdigest() != self.head['sha256']:
                     raise PatchError('checksum mismatch')
-                result = bytes(self.data)
-                self.head, self.data = None, bytearray()
-                self._digest = hashlib.sha256()
+                result = None if self._discard else self.data.getvalue()
+                # ElasticNode admits the returned wire into its shared-budget
+                # queue synchronously, with no event-loop yield in between.
+                self.close()
                 return result
             else:
                 raise PatchError('unknown frame type')
         elif isinstance(message, bytes):
             if self.head is None or not message or len(message) > CHUNK:
                 raise PatchError('unexpected binary patch frame')
-            if len(self.data) + len(message) > self.head['size']:
-                raise PatchError('patch exceeds announced size')
-            self.data.extend(message)
-            self._digest.update(message)
+            raw=decode_chunk(message) if self.head.get('codec') == CODEC else message
+            if self.received + len(raw) > self.head['size']:
+                raise PatchError('decompressed patch exceeds announced size')
+            if not self._discard:
+                self.data.write(raw)
+            self.received += len(raw)
+            self._digest.update(raw)
+            self._last_progress = time.monotonic()
         else:
             raise PatchError('invalid message data type')
         return None
 
 
+# One prefetched batch is at most 64 transport frames (~1 MiB). This is
+# deliberately bounded: large FPEL patches can exceed 150 MiB, and preparing
+# their entire compressed representation before send would double peak memory.
+_PATCH_ENCODE_BATCH = 64
+_PATCH_ENCODE_OFFLOOP_MIN = 1024 * 1024
+
+
+async def _patch_frames(data: bytes, *, compress: bool):
+    """Produce byte-identical 16-KiB frames without blocking ICE consent timers.
+
+    Large compressed updates use a one-batch lookahead: a background worker
+    compresses the next 64 frames while SCTP drains the current 64. Only one
+    worker touches AdaptiveChunkEncoder, preserving its state across batches.
+    A cancelled send cancels / joins the lookahead; no unbounded task fanout.
+    """
+    block_size = RAW_CHUNK if compress else CHUNK
+    if not compress or len(data) < _PATCH_ENCODE_OFFLOOP_MIN:
+        encoder = AdaptiveChunkEncoder() if compress else None
+        for start in range(0, len(data), block_size):
+            raw = data[start:start+block_size]
+            yield encoder.encode(raw) if encoder is not None else raw
+        return
+
+    encoder = AdaptiveChunkEncoder()
+    batch_bytes = block_size * _PATCH_ENCODE_BATCH
+
+    def make_batch(start: int) -> list[bytes]:
+        end = min(start+batch_bytes, len(data))
+        return [encoder.encode(data[pos:pos+block_size])
+                for pos in range(start,end,block_size)]
+
+    pending = asyncio.create_task(asyncio.to_thread(make_batch,0),
+                                  name='kcia-patch-encode')
+    try:
+        for start in range(0, len(data), batch_bytes):
+            frames = await await_worker_boundary(pending)
+            next_start = start+batch_bytes
+            pending = (asyncio.create_task(asyncio.to_thread(make_batch,next_start),
+                                           name='kcia-patch-encode')
+                       if next_start<len(data) else None)
+            for frame in frames:
+                yield frame
+    finally:
+        if pending is not None:
+            # A cancelled to_thread future does not stop its compressor.
+            # Drain the lookahead before releasing the owning wire's budget.
+            await await_worker_boundary(asyncio.gather(pending, return_exceptions=True))
+
+
+async def _enumerate_patch_frames(data: bytes, *, compress: bool):
+    index = 0
+    async with aclosing(_patch_frames(data,compress=compress)) as frames:
+        async for chunk in frames:
+            yield index, chunk
+            index += 1
+
+
 async def transmit(channel, data: bytes, max_bytes: int = MAX_PATCH, signer=None,
-                   *, pacer=None, pause_when=None):
+                   *, pacer=None, pause_when=None, compress=False,
+                   known_digest: str | None = None, window: int = WINDOW):
+    if max_bytes is None:
+        from .large_event_budget_v15020 import event_limit_bytes
+        max_bytes=event_limit_bytes(0)
     if not 0 < len(data) <= max_bytes:
         raise PatchError('patch too large')
+    if not WINDOW <= window <= 8 * 1024 * 1024:
+        raise ValueError('patch send window outside safe limits')
     patch_id = secrets.token_hex(12)
     # Large signed updates must not hash dozens of MiB synchronously on the
     # WebRTC event loop. Small controls can avoid a thread-hop.
-    if len(data) >= 1024 * 1024:
-        digest = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
+    if known_digest is not None:
+        # Used only by the trusted same-process SharedWire object. A received
+        # frame still performs its own full independent SHA-256 verification.
+        if (not isinstance(known_digest, str) or len(known_digest) != 64 or
+                any(c not in '0123456789abcdef' for c in known_digest)):
+            raise ValueError('invalid precomputed digest')
+        digest = known_digest
+    elif len(data) >= 1024 * 1024:
+        digest = await await_worker_boundary(asyncio.create_task(
+            asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())))
     else:
         digest = hashlib.sha256(data).hexdigest()
     head = {'v':1, 'type':'start', 'id':patch_id, 'size':len(data), 'sha256':digest}
+    if compress:
+        head['codec']=CODEC
     if signer is not None: head['sig'] = signer(len(data), digest)
     # A snapshot gets priority over a potentially 158 MiB signed patch.
     # Pausing between frames is safe: each patch DataChannel is ordered and
@@ -186,21 +436,36 @@ async def transmit(channel, data: bytes, max_bytes: int = MAX_PATCH, signer=None
             await asyncio.sleep(.05)
 
     await defer_to_snapshot()
+    await paced_send_window(channel,pacer,window=window)
     channel.send(json.dumps(head))
-    # SCTP messages are modestly sized for compatibility with browsers.
-    for start in range(0, len(data), CHUNK):
-        await defer_to_snapshot()
-        await wait_send_window(channel)
-        chunk=data[start:start + CHUNK]
-        if pacer is not None:
-            await pacer.pace(len(chunk))
-        channel.send(chunk)
+    # Keep the 16 KiB wire frames / signed SHA unchanged. Unlike v150.17,
+    # avoid a timer + SCTP window await on EACH frame. Yield every 16 frames
+    # (<=256 KiB) and pace a batch of physical encoded bytes instead.
+    # A live snapshot may preempt the transfer at ANY frame boundary.
+    sent_payload=0
+    burst=PayloadBurst(pacer)
+    async with aclosing(_enumerate_patch_frames(data, compress=compress)) as frames:
+        async for frame_idx, chunk in frames:
+            if frame_idx % 16 == 0:
+                await asyncio.sleep(0)  # ICE, DTLS, signed heartbeats and UI
+            await defer_to_snapshot()
+            # Check each frame against the hard bound but only wait when full,
+            # otherwise re-evaluate adaptive feedback at a cooperative yield.
+            if (frame_idx % 16 == 0 or channel.readyState != 'open'
+                    or channel.bufferedAmount > window):
+                await paced_send_window(channel,pacer,window=window)
+            channel.send(chunk)
+            sent_payload+=len(chunk)
+            if burst.sent(len(chunk)):
+                await burst.flush()
+    await burst.flush()
     await defer_to_snapshot()
-    await wait_send_window(channel)
+    await paced_send_window(channel,pacer,window=window)
     channel.send(json.dumps({'v':1,'type':'end','id':patch_id}))
+    return sent_payload
 
 
-async def transmit_file(channel, path: Path, max_bytes: int, signer=None):
+async def transmit_file(channel, path: Path, max_bytes: int, signer=None, *, pacer=None):
     """Stream a multi-GB snapshot from disk (two read passes, bounded memory)."""
     path = Path(path)
     size = path.stat().st_size
@@ -212,15 +477,26 @@ async def transmit_file(channel, path: Path, max_bytes: int, signer=None):
             for chunk in iter(lambda: fp.read(1024*1024), b''):
                 checksum.update(chunk)
         return checksum.hexdigest()
-    digest=await asyncio.to_thread(digest_file)
+    digest=await await_worker_boundary(asyncio.create_task(asyncio.to_thread(digest_file)))
     head = {'v':1,'type':'start','id':secrets.token_hex(12), 'size':size,
             'sha256':digest}
     if signer is not None: head['sig'] = signer(size, head['sha256'])
+    await wait_send_window(channel)
     channel.send(json.dumps(head))
+    burst=PayloadBurst(pacer)
     with path.open('rb') as fp:
+        frame_idx = 0
         while chunk := fp.read(CHUNK):
-            await wait_send_window(channel)
+            if frame_idx % 16 == 0:
+                await asyncio.sleep(0)
+                await paced_send_window(channel,pacer)
+            elif channel.readyState != 'open' or channel.bufferedAmount > WINDOW:
+                await paced_send_window(channel,pacer)
             channel.send(chunk)
+            frame_idx += 1
+            if burst.sent(len(chunk)):
+                await burst.flush()
+    await burst.flush()
     await wait_send_window(channel)
     channel.send(json.dumps({'v':1,'type':'end','id':head['id']}))
 
@@ -237,13 +513,13 @@ class DiskFrameReceiver:
         self.written = 0
 
     def close(self):
-        if self.handle is not None:
-            self.handle.close()
-            self.handle = None
-        if self.path is not None:
-            self.path.unlink(missing_ok=True)
-            self.path = None
+        handle,self.handle=self.handle,None
+        path,self.path=self.path,None
         self.head = None
+        try:
+            if handle is not None:handle.close()
+        finally:
+            if path is not None:path.unlink(missing_ok=True)
 
     def feed(self, message: str | bytes) -> Path | None:
         try:
@@ -362,7 +638,8 @@ class PatchNode:
         if not signal_url.startswith(('wss://','ws://')):
             raise ValueError('signaling URL must be ws:// or wss://')
         self.url, self.room, self.token = signal_url, room, token
-        self.max_bytes = max_bytes
+        from .large_event_budget_v15020 import event_limit_bytes
+        self.max_bytes = event_limit_bytes(0) if max_bytes is None else max_bytes
         # WAN pilot can require relay candidates without changing the shared
         # train-live CLI. Keep the normal P2P path unchanged unless explicitly
         # requested. Invalid values fail closed rather than silently using a
@@ -391,6 +668,7 @@ class PatchNode:
         self._channel = None
         self._framer = None
         self._send_task = None
+        self._retired_base_sends=set()
         self.sent = asyncio.Event()
         # Observable finite-state negotiation. A slow ICE gather is not a dead link.
         self.phase = 'created'
@@ -428,17 +706,19 @@ class PatchNode:
         self.outgoing.put_nowait(path)
 
     async def _pump(self):
-        while True:
+        channel=self._channel
+        while self._channel is channel and channel.readyState=='open':
             data = await self.outgoing.get()
             self.sent.clear()
             try:
                 if isinstance(data, Path):
-                    await transmit_file(self._channel, data, max_bytes=self.max_bytes, signer=self.signer)
+                    await transmit_file(channel, data, max_bytes=self.max_bytes, signer=self.signer)
                     log.info('P2P state archive sent: %s', data)
                 else:
-                    await transmit(self._channel, data, max_bytes=self.max_bytes, signer=self.signer)
+                    await transmit(channel, data, max_bytes=self.max_bytes, signer=self.signer)
                     log.info('P2P patch sent (%s bytes)', len(data))
-                self.sent.set()
+                if self._channel is channel:
+                    self.sent.set()
             except (asyncio.CancelledError, ConnectionError, TimeoutError):
                 # A transport may disappear while a signed update is in the
                 # SCTP buffer. Put it back for the next attachment if space is
@@ -447,17 +727,36 @@ class PatchNode:
                     self.outgoing.put_nowait(data)
                 raise
 
+    def _cancel_base_send(self):
+        task,self._send_task=self._send_task,None
+        if task is None:
+            return
+        self._retired_base_sends.add(task)
+        def finished(done):
+            self._retired_base_sends.discard(done)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(finished)
+        if not task.done():
+            task.cancel()
+
     def _attach_channel(self, ch):
+        if self.stopped.is_set():
+            ch.close()
+            return
+        if self._channel is ch:
+            return
+        previous=self._channel
         if self._channel is not ch:
             self.connected.clear()
-            if self._send_task is not None:
-                self._send_task.cancel()
-                self._send_task=None
+            self._cancel_base_send()
             # The retired DataChannel may never emit its close callback once
             # replaced. Do not leak an unfinished .incoming-*.part snapshot.
-            if isinstance(self._framer, DiskFrameReceiver):
+            if self._framer is not None:
                 self._framer.close()
         self._channel = ch
+        if previous is not None and previous.readyState!='closed':
+            previous.close()
         self.link_closed.clear()
         opened_once = False
         framer = (DiskFrameReceiver(self.state_dir,self.max_bytes,self.verifier)
@@ -468,7 +767,7 @@ class PatchNode:
         @ch.on('open')
         def on_open():
             nonlocal opened_once
-            if self._channel is not ch or opened_once:
+            if self._channel is not ch or opened_once or self.stopped.is_set() or ch.readyState!='open':
                 return
             opened_once=True
             self.connected.set()
@@ -479,19 +778,18 @@ class PatchNode:
         def on_close():
             if self._channel is not ch:
                 return
-            if isinstance(framer, DiskFrameReceiver): framer.close()
+            framer.close()
             self.connected.clear()
             self.link_closed.set()
             if self.last_error is None:
                 self.last_error=ConnectionError('patch DataChannel closed')
-            if self._send_task:
-                self._send_task.cancel()
+            self._cancel_base_send()
 
         @ch.on('message')
         def on_message(message):
             # A callback queued by an obsolete channel can run after the new
             # one opened. It must not deliver stale frames into a fresh link.
-            if self._channel is not ch or ch.readyState != 'open':
+            if self._channel is not ch or self.stopped.is_set() or ch.readyState != 'open':
                 return
             try:
                 result = framer.feed(message)
@@ -502,7 +800,10 @@ class PatchNode:
                     self.incoming.put_nowait(result)
                     log.info('P2P %s received', 'state' if self.state_dir else 'patch')
             except (PatchError, asyncio.QueueFull, ValueError, OSError) as e:
-                self.last_error = e
+                # A malformed or rejected multi-MiB transfer must release
+                # its partial BytesIO immediately, even if the link survives.
+                framer.close()
+                self.last_error = detached_error(e)
                 log.warning('Rejected incoming patch: %s', e)
 
         # Remote-created aiortc channels are often already open here; no
@@ -557,15 +858,22 @@ class PatchNode:
 
                 @pc.on('datachannel')
                 def datachannel(ch):
+                    if self.stopped.is_set():
+                        ch.close()
+                        return
                     if ch.label == 'kcia-patch':
                         attach_channel(ch)
                     elif ch.label == 'kcia-state' and hasattr(self, '_attach_extra_channel'):
                         self._attach_extra_channel(ch)
+                    elif ch.label == 'kcia-genesis' and hasattr(self, '_attach_genesis_channel'):
+                        self._attach_genesis_channel(ch)
                     else:
                         ch.close()
 
                 @pc.on('connectionstatechange')
                 async def connection_change():
+                    if self.stopped.is_set():
+                        return
                     self.rtc_state = pc.connectionState
                     log.info('P2P room=%s ICE/DTLS=%s role=%s', self.room, self.rtc_state, role)
                     if pc.connectionState == 'connected':
@@ -574,7 +882,8 @@ class PatchNode:
                         # The recv loop wakes within one second and owns
                         # connection teardown. Never re-close the WebSocket
                         # from a late callback on an already-closed aiortc pc.
-                        self.last_error=ConnectionError('ICE/DTLS failed')
+                        if not self.protocol_failure.is_set():
+                            self.last_error=ConnectionError('ICE/DTLS failed')
                         self.link_closed.set()
 
                 async def signal(message):
@@ -598,6 +907,8 @@ class PatchNode:
                     attach_channel(pc.createDataChannel('kcia-patch', ordered=True))
                     if hasattr(self, '_attach_extra_channel'):
                         self._attach_extra_channel(pc.createDataChannel('kcia-state', ordered=True))
+                    if hasattr(self, '_attach_genesis_channel') and getattr(self,'bootstrap_manifest',None):
+                        self._attach_genesis_channel(pc.createDataChannel('kcia-genesis', ordered=True))
 
                 peer_left = False
                 last_signal_ping=time.monotonic()
@@ -685,7 +996,7 @@ class PatchNode:
             # Keep the original authenticated-control error, not the later
             # generic "signaling aborted" wrapper, for GUI diagnostics.
             if not self.protocol_failure.is_set() or self.last_error is None:
-                self.last_error = exc
+                self.last_error = detached_error(exc)
             log.error('WebRTC link failure room=%s role=%s phase=%s ice=%s rtc=%s: %s: %s',
                       self.room,self.role,self.phase,self.ice_state,self.rtc_state,
                       type(exc).__name__,exc)
@@ -694,21 +1005,40 @@ class PatchNode:
         finally:
             self.connected.clear()
             self.stopped.set()
-            if self._send_task:
-                self._send_task.cancel()
-            if pc is not None:
-                await pc.close()
+            # A spool close failure must not skip RTC/send-worker retirement.
+            async def cleanup():
+                try:
+                    if self._framer is not None:
+                        self._framer.close()
+                finally:
+                    self._cancel_base_send()
+                    try:
+                        if pc is not None:
+                            await pc.close()
+                    finally:
+                        if self._retired_base_sends:
+                            await asyncio.gather(*tuple(self._retired_base_sends),return_exceptions=True)
+            await await_worker_boundary(asyncio.create_task(cleanup()))
 
 
 async def exchange_file(node: PatchNode, source: Path | None, output_dir: Path, timeout: float = 120):
     """One-shot transfer; both peers optionally send their local snapshot."""
+    mine = None
     if source is not None:
-        data = source.read_bytes()
-        decode_patch(data, node.max_bytes)
+        with source.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > node.max_bytes:
+                raise PatchError('patch exceeds configured limit')
+            data = stream.read(size + 1)
+        if len(data) != size:
+            raise PatchError('patch changed while reading')
+        mine, _ = decode_patch(data, node.max_bytes)
+        del _
         node.publish(data)
+        del data
     task = asyncio.create_task(node.run())
+    receive = asyncio.create_task(node.incoming.get())
     try:
-        receive = asyncio.create_task(node.incoming.get())
         done, _ = await asyncio.wait((receive, task), timeout=timeout,
                                      return_when=asyncio.FIRST_COMPLETED)
         if task in done:
@@ -719,8 +1049,8 @@ async def exchange_file(node: PatchNode, source: Path | None, output_dir: Path, 
             raise TimeoutError('Timed out waiting for a P2P patch')
         result = receive.result()
         meta, _ = decode_patch(result, node.max_bytes)
+        del _
         if source is not None:
-            mine, _ = decode_patch(source.read_bytes(), node.max_bytes)
             for field in ('model_id', 'revision', 'layout', 'kind', 'rank', 'alpha'):
                 if mine.get(field) != meta.get(field):
                     raise PatchError('received patch incompatible: '+field)
@@ -738,9 +1068,10 @@ async def exchange_file(node: PatchNode, source: Path | None, output_dir: Path, 
                 await asyncio.sleep(0.03)
         return dest
     finally:
-        task.cancel()
-        try: await task
-        except asyncio.CancelledError: pass
+        # A disconnected/timed-out exchange must not leave Queue.get alive.
+        for child in (receive, task):
+            if not child.done(): child.cancel()
+        await asyncio.gather(receive, task, return_exceptions=True)
 
 
 async def exchange_state(node: PatchNode, source: Path | None, timeout: float = 600):
@@ -752,8 +1083,8 @@ async def exchange_state(node: PatchNode, source: Path | None, timeout: float = 
         source_meta = inspect_state(source, max_bytes=node.max_bytes)
         node.publish_file(source)
     task = asyncio.create_task(node.run())
+    receive = asyncio.create_task(node.incoming.get())
     try:
-        receive = asyncio.create_task(node.incoming.get())
         done,_ = await asyncio.wait((receive,task),timeout=timeout,return_when=asyncio.FIRST_COMPLETED)
         if task in done:
             await task
@@ -777,6 +1108,7 @@ async def exchange_state(node: PatchNode, source: Path | None, timeout: float = 
                 await asyncio.sleep(.05)
         return result
     finally:
-        task.cancel()
-        try: await task
-        except asyncio.CancelledError: pass
+        # A disconnected/timed-out exchange must not leave Queue.get alive.
+        for child in (receive, task):
+            if not child.done(): child.cancel()
+        await asyncio.gather(receive, task, return_exceptions=True)

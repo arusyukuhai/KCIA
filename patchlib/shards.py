@@ -44,18 +44,47 @@ def _blob_path(store: Path, digest: str) -> Path:
     return Path(store) / 'objects' / digest[:2] / (digest + '.shard')
 
 
-def _check_object(path: Path, digest: str, size: int) -> bool:
-    """Untrusted cache entries never become trusted merely by existing."""
+def _open_regular(path: Path):
+    """Open one regular file, without following a substituted final symlink.
+
+    NONBLOCK prevents a regular-file-to-FIFO race from blocking the worker.
+    Check the opened descriptor even on platforms without O_NOFOLLOW.
+    """
+    path = Path(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise PatchError('not a regular checkpoint file')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+             getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+    fd = os.open(path, flags)
     try:
-        mode = path.lstat().st_mode
-        if not stat.S_ISREG(mode) or path.stat().st_size != size:
-            return False
+        actual = os.fstat(fd)
+        if (not stat.S_ISREG(actual.st_mode) or
+                (before.st_dev, before.st_ino) != (actual.st_dev, actual.st_ino)):
+            raise PatchError('checkpoint file changed during open')
+        stream = os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+    return stream
+
+
+def _check_object(path: Path, digest: str, size: int) -> bool:
+    """Hash exactly the expected bytes from the checked descriptor."""
+    try:
         h = hashlib.sha256()
-        with path.open('rb') as f:
-            for piece in iter(lambda: f.read(1024*1024), b''):
+        with _open_regular(path) as f:
+            if os.fstat(f.fileno()).st_size != size:
+                return False
+            remaining = size
+            while remaining:
+                piece = f.read(min(1024*1024, remaining))
+                if not piece:
+                    return False
                 h.update(piece)
-        return h.hexdigest() == digest
-    except FileNotFoundError:
+                remaining -= len(piece)
+            return not f.read(1) and h.hexdigest() == digest
+    except (FileNotFoundError, PatchError):
         return False
 
 
@@ -78,14 +107,80 @@ def _atomic_write(path: Path, contents: bytes) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _link_identical_gui_blob_into_resume(store: Path, digest: str, size: int) -> bool:
+    """Deduplicate matching immutable GUI/resume shards without deleting either.
+
+    Only the same GUI peer's Fast Resume may borrow an existing, SHA-verified
+    GUI object. Different shard layouts produce different IDs and are copied
+    normally. The GUI barrier fences online GC until the hardlink is durable.
+    """
+    store=Path(store).expanduser().absolute()
+    if not (store.name=='store' and store.parent.name=='events.sqlite3.fast-resume'
+            and store.parent.parent.parent.name=='peers'):
+        return False
+    room=store.parent.parent.parent.parent
+    peer=store.parent.parent.name
+    if room.parent.name!='rooms' or not re.fullmatch(r'peer-[0-9a-f]{16}',peer):
+        return False
+    source=room/'models'/peer
+    if not source.is_dir() or source.is_symlink():return False
+    src=_blob_path(source,digest)
+    if src.is_symlink() or not src.is_file():return False
+    if src.stat().st_size!=size:return False
+    from .online_storage_gc_v15057 import store_use_lease
+    import secrets
+    with store_use_lease(source):
+        if not has_object(source,digest,size):return False
+        target=_blob_path(store,digest)
+        target.parent.mkdir(parents=True,exist_ok=True)
+        if source.stat().st_dev!=target.parent.stat().st_dev:return False
+        tmp=target.parent/('.kcia-linked-'+secrets.token_hex(12)+'.part')
+        try:
+            # Link only to a content-verified SOURCE. Revalidate target if an
+            # interrupted writer already published it in the meantime.
+            os.link(src,tmp,follow_symlinks=False)
+            if not _check_object(tmp,digest,size):
+                raise PatchError('linked resume shard changed during publication')
+            os.replace(tmp,target)
+            return True
+        except OSError:
+            # An APFS/volume policy may disallow linking. Fall back to the
+            # existing atomic shard write, never silently omit the object.
+            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _write_verified_object(store: Path, digest: str, contents: bytes) -> Path:
+    # The content was already SHA-256 hashed by the caller. Existing entries
+    # remain untrusted until their bytes are revalidated by has_object().
+    target = _blob_path(Path(store), digest)
+    if not has_object(store, digest, len(contents)):
+        if not _link_identical_gui_blob_into_resume(store,digest,len(contents)):
+            _atomic_write(target, contents)
+    return target
+
+
+def save_object(store: Path, contents: bytes) -> str:
+    """Compute the content ID once and store a verified immutable shard.
+
+    Previously snapshot export hashed each new shard in _sha(data) and then
+    *again* in put_object, duplicating the CPU/disk preparation work for
+    every large model checkpoint. No hash check is skipped on cache reuse.
+    """
+    if not 0 < len(contents) <= MAX_SHARD_BYTES:
+        raise PatchError('bad shard content length')
+    digest = _sha(contents)
+    _write_verified_object(store, digest, contents)
+    return digest
+
+
 def put_object(store: Path, digest: str, contents: bytes) -> Path:
+    """Legacy public API: untrusted caller-provided hashes are always checked."""
     _check_hash(digest)
     if not 0 < len(contents) <= MAX_SHARD_BYTES or _sha(contents) != digest:
         raise PatchError('shard content hash/size mismatch')
-    target = _blob_path(Path(store), digest)
-    if not has_object(store, digest, len(contents)):
-        _atomic_write(target, contents)
-    return target
+    return _write_verified_object(store, digest, contents)
 
 
 def manifest_bytes(meta: dict, *, max_bytes: int = MAX_SHARD_MANIFEST) -> bytes:
@@ -166,9 +261,14 @@ def parse_manifest(data: bytes, *, max_state_bytes: int = 32*1024**3,
 
 def read_manifest(path: Path, **kwargs) -> dict:
     path = Path(path)
-    if path.stat().st_size > MAX_SHARD_MANIFEST:
-        raise PatchError('shard manifest too large')
-    return parse_manifest(path.read_bytes(), **kwargs)
+    with path.open('rb') as source:
+        size = os.fstat(source.fileno()).st_size
+        if size > MAX_SHARD_MANIFEST:
+            raise PatchError('shard manifest too large')
+        data = source.read(size + 1)
+    if len(data) != size:
+        raise PatchError('shard manifest size changed during read')
+    return parse_manifest(data, **kwargs)
 
 
 def shard_map(meta: dict) -> dict[str,int]:
@@ -187,19 +287,25 @@ def export_state_sharded(model, store: Path, output: Path, *, model_id: str,
                          revision: str, peer_id: str, seq: int = 0,
                          adapter=None, shard_bytes: int = DEFAULT_SHARD_BYTES,
                          max_state_bytes: int = 32*1024**3,
-                         frozen_base_sources=None, committed_base_only: bool = False) -> dict:
+                         frozen_base_sources=None, committed_base_only: bool = False,
+                         save_shard=None, save_shard_positioned: bool = False) -> dict:
     """Export live PyTorch state directly into shards, with no intermediate .fstate.
 
     Includes effective LoRA/LoHA-adapted weights, embeddings, and buffers.
     CUDA tensors are moved to CPU in individually bounded blocks.
     """
     import torch
-    # A sparse page COW engine deliberately leaves the raw nn.Parameter at
-    # immutable genesis values. Exporting it without materializing would
-    # silently certify INCORRECT weights, so require an explicit full export.
+    save_shard = (lambda data: save_object(store,data)) if save_shard is None else save_shard
+    if not callable(save_shard):
+        raise ValueError('save_shard must be callable')
+    # Paged COW and factor ledgers keep raw Parameters at their immutable
+    # genesis values. The exporter must substitute each virtual source while
+    # holding adapter.lock; never dump stale base tensors or materialize a
+    # whole model just to save a checkpoint.
     manager=getattr(model,'_kcia_lazy_mutable_weights',None)
-    if manager is not None and getattr(manager,'stores',None):
-        raise PatchError('paged COW needs explicit manager.materialize_all(adapter) before full-state export')
+    paged=(manager if manager is not None and getattr(manager,'stores',None) else None)
+    if paged is not None and (adapter is None or not callable(getattr(paged,'export_context',None))):
+        raise PatchError('paged COW export requires an adapter and verified virtual source')
     # The factor ledger supports direct bounded sharded export; the immutable
     # original Parameter alone is NOT the effective model.  Thread-local scope
     # suppresses its state_dict hook only for this controlled serialization.
@@ -216,12 +322,16 @@ def export_state_sharded(model, store: Path, output: Path, *, model_id: str,
     guard = adapter.lock if adapter is not None else None
     from contextlib import nullcontext
     ledger=(manager if getattr(manager,'_kcia_is_factor_ledger',False) else None)
-    with guard if guard is not None else nullcontext(), torch.no_grad(), (ledger.export_context() if ledger is not None else nullcontext()):
-        if ledger is not None:ledger._healthy()
+    virtual=ledger if ledger is not None else paged
+    with guard if guard is not None else nullcontext(), torch.no_grad(), (virtual.export_context() if virtual is not None else nullcontext()):
+        if virtual is not None:virtual._healthy()
         sources_by_alias=(frozen_base_sources if frozen_base_sources is not None
                           else ({alias:ledger.sources[g.canonical]
                           for g in adapter.groups for alias in g.aliases
-                          if g.canonical in ledger.sources} if ledger is not None else {}))
+                          if g.canonical in ledger.sources} if ledger is not None else
+                            {alias:paged.stores[g.canonical]
+                          for g in adapter.groups for alias in g.aliases
+                          if g.canonical in paged.stores} if paged is not None else {}))
         if frozen_base_sources is not None and ledger is None:
             raise PatchError('frozen factor ledger sources require a factor-ledger manager')
         tensors = effective_state_sources(model, adapter)
@@ -249,18 +359,31 @@ def export_state_sharded(model, store: Path, output: Path, *, model_id: str,
                                           base_source=sources_by_alias.get(name)):
                 tensor_hash.update(piece)
                 written += len(piece)
-                buffer.extend(piece)
-                while len(buffer) >= shard_bytes:
-                    data=bytes(buffer[:shard_bytes])
-                    del buffer[:shard_bytes]
-                    digest=_sha(data)
-                    put_object(store,digest,data)
+                # Keep at most one incomplete shard in the staging buffer.
+                # A full immutable bytes piece can go directly to the writer.
+                pos = 0
+                while pos < len(piece):
+                    if not buffer and len(piece)-pos >= shard_bytes:
+                        data = piece if pos == 0 and len(piece) == shard_bytes else piece[pos:pos+shard_bytes]
+                        pos += shard_bytes
+                    else:
+                        take = min(shard_bytes-len(buffer), len(piece)-pos)
+                        buffer.extend(memoryview(piece)[pos:pos+take])
+                        pos += take
+                        if len(buffer) < shard_bytes:
+                            continue
+                        data = bytes(buffer)
+                        buffer.clear()
+                    digest=(save_shard(data,name=name,index=len(spec['shards']))
+                            if save_shard_positioned else save_shard(data))
                     spec['shards'].append({'sha256':digest,'size':len(data)})
+                    del data
             if buffer:
                 data=bytes(buffer)
-                digest=_sha(data)
-                put_object(store,digest,data)
+                digest=(save_shard(data,name=name,index=len(spec['shards']))
+                        if save_shard_positioned else save_shard(data))
                 spec['shards'].append({'sha256':digest,'size':len(data)})
+                del data
             if written != size:
                 raise PatchError('unexpected tensor byte count')
             spec['sha256'] = tensor_hash.hexdigest()
@@ -295,8 +418,7 @@ def shard_state(source: Path, store: Path, output: Path, *, shard_bytes: int = D
                     if not data:
                         raise PatchError('truncated state tensor')
                     tensor_hash.update(data)
-                    digest = _sha(data)
-                    put_object(store,digest,data)
+                    digest = save_object(store,data)
                     local['shards'].append({'sha256':digest,'size':len(data)})
                     remaining -= len(data)
                 if inp.read(1):
@@ -381,30 +503,32 @@ def _install_verified_shards(meta, store, destinations, *, chunk_bytes=4*1024*10
         if (not isinstance(t,torch.Tensor) or t.device.type=='meta'
             or tuple(t.shape)!=tuple(spec['shape']) or str(t.dtype)!=spec['dtype']):
             raise PatchError('sharded snapshot destination shape/dtype mismatch: '+spec['name'])
-        key=(t.untyped_storage().data_ptr(),t.storage_offset(),tuple(t.shape),tuple(t.stride()))
+        key=(t.device,t.dtype,t.untyped_storage().data_ptr(),t.storage_offset(),tuple(t.shape),tuple(t.stride()))
         if key in tied and tied[key] != spec['sha256']:
             raise PatchError('shared/tied snapshot weights disagree')
         tied[key]=spec['sha256']
     verify_shards(meta,store)  # All referenced data is checked before first write.
     with torch.no_grad():
         already=set()
+        read_buffer = bytearray(min(chunk_bytes, meta['shard_bytes']))
         for spec in meta['tensors']:
             target=destinations[spec['name']]
-            key=(target.untyped_storage().data_ptr(),target.storage_offset(),tuple(target.shape),tuple(target.stride()))
+            key=(target.device,target.dtype,target.untyped_storage().data_ptr(),target.storage_offset(),tuple(target.shape),tuple(target.stride()))
             if key in already:
                 continue
             already.add(key)
             flat=target.view(-1) if target.is_contiguous() else None
             def store_range(start,values):
                 if flat is not None:
-                    flat[start:start+values.numel()].copy_(values)
+                    # copy_ handles the CPU->device transfer directly.
+                    flat[start:start+values.numel()].copy_(values, non_blocking=False)
                     return
                 coords=[]
                 indices=torch.arange(start,start+values.numel(),device=target.device,dtype=torch.long)
                 for dim in reversed(tuple(target.shape)):
                     coords.append(indices.remainder(dim))
                     indices=torch.div(indices,dim,rounding_mode='floor')
-                target[tuple(reversed(coords))]=values
+                target[tuple(reversed(coords))]=values.to(target.device)
             offset=0
             full_hash=hashlib.sha256()
             for chunk in spec['shards']:
@@ -417,13 +541,14 @@ def _install_verified_shards(meta, store, destinations, *, chunk_bytes=4*1024*10
                         amount-=amount % target.element_size()
                         if not amount:
                             raise PatchError('unaligned tensor shard')
-                        data=src.read(amount)
-                        if len(data)!=amount:
+                        data=memoryview(read_buffer)[:amount]
+                        if src.readinto(data)!=amount:
                             raise PatchError('unexpected EOF in verified shard')
                         full_hash.update(data)
-                        raw=torch.frombuffer(bytearray(data),dtype=torch.uint8).view(target.dtype)
+                        raw=torch.frombuffer(data,dtype=torch.uint8).view(target.dtype)
                         count=amount//target.element_size()
-                        store_range(offset,raw.to(target.device))
+                        store_range(offset,raw)
+                        del raw, data
                         offset+=count
                         remaining-=amount
                     if src.read(1):
@@ -446,6 +571,8 @@ def apply_sharded_state(model, manifest: Path, store: Path, *, model_id: str,
     meta=read_manifest(manifest,max_state_bytes=max_state_bytes)
     if (meta['model_id'],meta['revision'])!=(model_id,revision):
         raise PatchError('sharded snapshot model identity/revision mismatch')
+    from .layer_offload import invalidate_model_weight_caches
+    invalidate_model_weight_caches(model)
     _install_verified_shards(meta,store,_sharded_destinations(model),chunk_bytes=chunk_bytes)
     return meta
 
@@ -464,6 +591,10 @@ def apply_sharded_effective_state(model, adapter, manifest: Path, store: Path, *
         # read-only safetensors genesis mapping. Prepare private scratch first.
         from .lazy_mutable_weights_v60 import materialize_all
         materialize_all(adapter)
+        # A previously materialized group does not invalidate its resident
+        # GPU copy again. Clear shared caches before overwriting any base.
+        from .layer_offload import invalidate_model_weight_caches
+        invalidate_model_weight_caches(model)
         _install_verified_shards(meta,store,_sharded_destinations(model,adapter),
                                  chunk_bytes=chunk_bytes)
         from .relora import _refresh_spec
@@ -484,3 +615,30 @@ def semantic_shard_sha256(meta: dict) -> str:
     tensors=[{k:spec[k] for k in ('name','dtype','shape','sha256')} for spec in meta['tensors']]
     return hashlib.sha256(_canonical_json({'model_id':meta['model_id'],
                       'revision':meta['revision'],'tensors':tensors})).hexdigest()
+
+
+# v150.57: one cooperative file-system lease covers each complete GUI export
+# (all objects AND the final manifest). Readers similarly protect the whole
+# restore, rather than locking only individual blobs. Non-GUI stores no-op.
+from functools import wraps as _gc_wraps
+
+def _gc_guard_store(function, position, keyword):
+    @_gc_wraps(function)
+    def guarded(*args, **kwargs):
+        from .online_storage_gc_v15057 import store_use_lease
+        store = kwargs.get(keyword, args[position] if len(args)>position else None)
+        if store is None:return function(*args,**kwargs)
+        with store_use_lease(store):
+            return function(*args,**kwargs)
+    return guarded
+
+export_state_sharded = _gc_guard_store(export_state_sharded, 1, 'store')
+shard_state = _gc_guard_store(shard_state, 1, 'store')
+assemble_state = _gc_guard_store(assemble_state, 1, 'store')
+apply_sharded_state = _gc_guard_store(apply_sharded_state, 2, 'store')
+apply_sharded_effective_state = _gc_guard_store(apply_sharded_effective_state, 3, 'store')
+
+# Protect direct single-shard publishes and SHA256 verification used by EVAL.
+save_object = _gc_guard_store(save_object, 0, 'store')
+put_object = _gc_guard_store(put_object, 0, 'store')
+verify_shards = _gc_guard_store(verify_shards, 1, 'store')

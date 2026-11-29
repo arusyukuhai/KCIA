@@ -65,10 +65,14 @@ def root_for(journal):
 def _pointer(root):
     """Treat invalid/incomplete local caches as unavailable; journal remains authority."""
     path = root / 'latest.json'
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > 32768:
-        return None
     try:
-        p = json.loads(path.read_text(encoding='utf8'))
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open('rb') as fh:
+            raw = fh.read(32769)
+        if len(raw) > 32768:
+            return None
+        p = json.loads(raw.decode('utf8'))
         if (not isinstance(p, dict) or p.get('format') != FORMAT or
                 not all(isinstance(p.get(k), str) and HEX.fullmatch(p[k])
                         for k in ('manifest', 'factors')) or
@@ -94,34 +98,46 @@ def _factor_tensors(adapter):
     with adapter.lock, torch.no_grad():
         for i, group in enumerate(adapter.groups):
             for j, part in enumerate(group.overlay.local.parts):
-                result[f'l.{i}.{j}'] = part.detach().to('cpu').contiguous().clone()
-                result[f'a.{i}.{j}'] = getattr(group.overlay.anchor, f'part{j}').detach().to('cpu').contiguous().clone()
+                result[f'l.{i}.{j}'] = part.detach().to(device='cpu', copy=True, memory_format=torch.contiguous_format)
+                result[f'a.{i}.{j}'] = getattr(group.overlay.anchor, f'part{j}').detach().to(device='cpu', copy=True, memory_format=torch.contiguous_format)
     return result
 
 
-def _restore_factors(reader, adapter):
-    expected = set()
-    staged = []
+def _factor_destinations(adapter):
+    for i, group in enumerate(adapter.groups):
+        for j, part in enumerate(group.overlay.local.parts):
+            yield f'l.{i}.{j}', part
+            yield f'a.{i}.{j}', getattr(group.overlay.anchor, f'part{j}')
+
+
+def _validate_factors(reader, adapter):
+    # Validate the complete inventory before importing any base weights. Do not
+    # retain all mapped tensors (or their finite-check temporaries) at once.
     with adapter.lock, torch.no_grad():
-        for i, group in enumerate(adapter.groups):
-            for j, part in enumerate(group.overlay.local.parts):
-                anchor = getattr(group.overlay.anchor, f'part{j}')
-                for code, dest in [('l', part), ('a', anchor)]:
-                    key = f'{code}.{i}.{j}'
-                    expected.add(key)
-                    src = reader.get_tensor(key)
-                    if (src.shape != dest.shape or src.dtype != dest.dtype or
-                            not torch.isfinite(src).all().item()):
-                        raise PatchError('resume factor/anchor shape, dtype or finite check failed')
-                    staged.append((dest, src))
-        if set(reader.keys()) != expected:
+        expected = dict(_factor_destinations(adapter))
+        if set(reader.keys()) != set(expected):
             raise PatchError('unexpected factor inventory in materialized resume')
-        # Apply only after all factors were validated (state has already passed
-        # manifest/shard verification before importing the committed model).
-        for dest, src in staged:
-            dest.copy_(src.to(dest.device))
+        for key, dest in expected.items():
+            src = reader.get_tensor(key)
+            if src.shape != dest.shape or src.dtype != dest.dtype:
+                raise PatchError('resume factor/anchor shape, dtype or finite check failed')
+            flat = src.reshape(-1)
+            for lo in range(0, flat.numel(), 262144):
+                if not torch.isfinite(flat[lo:lo+262144]).all().item():
+                    raise PatchError('resume factor/anchor shape, dtype or finite check failed')
+            del flat, src
+
+
+def _restore_factors(reader, adapter, *, prevalidated=False):
+    with adapter.lock, torch.no_grad():
+        if not prevalidated:
+            _validate_factors(reader, adapter)
+        for key, dest in _factor_destinations(adapter):
+            src = reader.get_tensor(key)
+            dest.copy_(src)
             if isinstance(dest, torch.nn.Parameter):
                 dest.grad = None
+            del src
 
 
 def _clean_unreferenced(root, new_manifest, new_factors):
@@ -206,11 +222,15 @@ def save(journal, engine, *, max_state_bytes, shard_bytes=4 * 1024**2,
     elif carry_cursor is not None:
         raise PatchError('carry cursor supplied without carry archive')
     tensors = _factor_tensors(engine.adapter)
+    factor_count = len(tensors)
     root.joinpath('factors').mkdir(exist_ok=True)
     root.joinpath('manifests').mkdir(exist_ok=True)
     name = root / 'factors' / ('.' + uuid.uuid4().hex + '.part')
     try:
         save_file(tensors, str(name), metadata={'format': FORMAT})
+        # The writer is synchronous; no reason to retain the CPU snapshot
+        # during the much larger committed-base export.
+        del tensors
         with name.open('rb') as fh: os.fsync(fh.fileno())
         factor_hash = _sha(name)
         factor_path = _factor_path(root, factor_hash)
@@ -254,7 +274,7 @@ def save(journal, engine, *, max_state_bytes, shard_bytes=4 * 1024**2,
             'peer': engine.self_id, 'model_id':engine.adapter.model_id,
             'revision':engine.adapter.revision, 'layout':engine.adapter.layout,
             'kind':engine.adapter.kind, 'rank':engine.adapter.rank,
-            'alpha':engine.adapter.alpha, 'factor_count':len(tensors),
+            'alpha':engine.adapter.alpha, 'factor_count':factor_count,
             'cursor':cursor, 'manifest':manifest_hash, 'factors':factor_hash}
     if carry_archive is not None:
         info['carry'] = {'genesis':carry_archive.genesis, 'cursor':carry_cursor}
@@ -330,13 +350,14 @@ def restore(journal, engine, *, max_state_bytes, carry_archive=None):
     with safe_open(str(f),framework='pt',device='cpu') as reader:
         if (reader.metadata() or {}).get('format') != FORMAT:
             raise PatchError('invalid local resume factor encoding')
+        _validate_factors(reader, engine.adapter)
         # Sharded import rebuilds the *committed* base and clears overlays;
         # afterward restore the exact committed local+anchor factor coordinates.
         apply_sharded_effective_state(
             engine.adapter.model,engine.adapter,m,root/'store',
             model_id=engine.adapter.model_id,revision=engine.adapter.revision,
             max_state_bytes=max_state_bytes)
-        _restore_factors(reader,engine.adapter)
+        _restore_factors(reader,engine.adapter,prevalidated=True)
     print(f'KCIA FAST RESUME loaded materialized committed base '
           f'at event={p["cursor"]["count"]}',flush=True)
     return (rowid, carry_rowid) if carry_archive is not None else rowid

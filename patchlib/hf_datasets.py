@@ -11,6 +11,7 @@ from typing import Iterable
 import torch
 from .core import PatchError
 from .room_manifest import validate_manifest
+from .hf_all_splits_v15036 import ALL_SPLITS, AllSplitStream
 
 
 def _datasets_package():
@@ -41,15 +42,20 @@ def rows_from_room(manifest: dict, *, peer_id: str='', loader=None, shuffle_buff
     rng=random.Random(seed)
     streams=[]
     for i, source in enumerate(sources):
-        opts=dict(path=source['repo'],split=source['split'],revision=source['revision'],
-                  streaming=True)
+        all_splits = source['split'] == ALL_SPLITS
+        opts=dict(path=source['repo'], split=None if all_splits else source['split'],
+                  revision=source['revision'], streaming=True)
         if source['config'] is not None:
             opts['name']=source['config']
-        # datasets>=4 rejects datasets backed by executable repository scripts.
+        # split=None returns a lazy IterableDatasetDict. Keep one source-level
+        # weight even when the source contains many splits (no 12-source cap).
         ds=loader(**opts)
-        if not hasattr(ds,'shuffle'):
-            raise PatchError('HF loader must return a streaming iterable dataset')
-        ds=ds.shuffle(seed=(seed+i) & 0x7FFFFFFF,buffer_size=shuffle_buffer)
+        if all_splits:
+            ds=AllSplitStream(ds,seed=seed+i,shuffle_buffer=shuffle_buffer)
+        else:
+            if not hasattr(ds,'shuffle'):
+                raise PatchError('HF loader must return a streaming iterable dataset')
+            ds=ds.shuffle(seed=(seed+i) & 0x7FFFFFFF,buffer_size=shuffle_buffer)
         streams.append([ds,iter(ds)])
     weights=[src['weight'] for src in sources]
     while True:
@@ -57,6 +63,8 @@ def rows_from_room(manifest: dict, *, peer_id: str='', loader=None, shuffle_buff
         ds,it=streams[i]
         try:
             row=next(it)
+        except ValueError as exc:
+            raise PatchError(f'Hugging Face dataset {sources[i]["repo"]}: {exc}') from exc
         except StopIteration:
             # Empty streams must raise rather than hang endlessly.
             it=iter(ds)
@@ -105,19 +113,52 @@ def batches_from_room(args, manifest: dict, *, rows=None):
     if rows is None:
         rows=rows_from_room(manifest,peer_id=getattr(args,'peer_id',None) or '',
                             shuffle_buffer=getattr(args,'hf_shuffle_buffer',512))
+    rows=iter(rows)
     mlm=task=='masked-lm'
     # Only masked LM needs HF's masking collator. Its CLM path masks by token
     # VALUE, which destroys real EOS targets if pad_token_id == eos_token_id.
     collator=(DataCollatorForLanguageModeling(tokenizer,mlm=True,mlm_probability=0.15)
               if mlm else None)
+    # Hugging Face streaming corpora may contain occasional empty text rows.
+    # In particular, a GPT-style tokenizer can encode an empty string as [B, 0],
+    # and GPT-Neo subsequently fails in hidden_states.view(..., 0, hidden).
+    # Bound retries so a completely empty/too-short source reports an actionable
+    # error instead of spinning forever or sending a malformed training batch.
+    unusable_batches=0
     while True:
-        samples=list(itertools.islice(rows,args.batch_size))
-        if not samples:
-            raise PatchError('dataset iterator exhausted unexpectedly')
         if task in ('causal-lm','masked-lm'):
+            samples=[]
+            rejected=0
+            max_rejected=max(64,args.batch_size*8)
+            while len(samples)<args.batch_size:
+                try:
+                    sample=next(rows)
+                except StopIteration as exc:
+                    raise PatchError('dataset iterator exhausted unexpectedly') from exc
+                if sample['text'].strip():
+                    samples.append(sample)
+                else:
+                    rejected+=1
+                    if rejected >= max_rejected:
+                        raise PatchError('streaming text dataset contains too many blank rows; '
+                                         'select a corpus with usable token sequences')
             encoded=tokenizer([x['text'] for x in samples],padding=True,truncation=True,
                               max_length=args.max_length,return_tensors='pt',
                               **({'return_token_type_ids':False} if not mlm else {}))
+            # One token cannot supply a next-token PT target. Masked LM only
+            # requires a nonempty sequence. Check the mask, not padding width.
+            min_tokens=1 if mlm else 2
+            mask=encoded.get('attention_mask')
+            if (not isinstance(mask,torch.Tensor) or mask.ndim != 2 or
+                    mask.shape[0] != len(samples) or
+                    not bool((mask.sum(dim=1)>=min_tokens).any().item())):
+                unusable_batches+=1
+                if unusable_batches>=16:
+                    raise PatchError('streaming text tokenization produced 16 consecutive '
+                                     'batches without usable tokens; check tokenizer, '
+                                     'dataset rows and --max-length')
+                continue
+            unusable_batches=0
             if mlm:
                 batch=collator([{k:v[j] for k,v in encoded.items()} for j in range(len(samples))])
             else:
@@ -125,15 +166,20 @@ def batches_from_room(args, manifest: dict, *, rows=None):
                 batch=dict(encoded)
                 batch['labels']=causal_labels_from_attention(batch['input_ids'],
                                                              batch['attention_mask'])
-        elif task=='seq2seq-lm':
+        else:
+            samples=list(itertools.islice(rows,args.batch_size))
+            if not samples:
+                raise PatchError('dataset iterator exhausted unexpectedly')
+        if task=='seq2seq-lm':
             batch=tokenizer([x['input'] for x in samples],padding=True,truncation=True,
                             max_length=args.max_length,return_tensors='pt',
                             return_token_type_ids=False)
-            labels=tokenizer(text_target=[x['target'] for x in samples],padding=True,
-                             truncation=True,max_length=args.max_length,return_tensors='pt')['input_ids']
-            labels[labels==tokenizer.pad_token_id]=-100
+            target=tokenizer(text_target=[x['target'] for x in samples],padding=True,
+                             truncation=True,max_length=args.max_length,return_tensors='pt')
+            labels=target['input_ids']
+            labels.masked_fill_(target['attention_mask']==0,-100)
             batch['labels']=labels
-        else:
+        elif task=='sequence-classification':
             batch=tokenizer([x['text'] for x in samples],padding=True,truncation=True,
                             max_length=args.max_length,return_tensors='pt')
             batch['labels']=torch.tensor([x['label'] for x in samples],dtype=torch.long)

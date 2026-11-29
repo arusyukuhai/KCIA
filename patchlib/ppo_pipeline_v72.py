@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 _EMPTY = object()
 
@@ -31,6 +32,8 @@ class PrefetchedRows:
         self.stop=threading.Event()
         self.closed=False
         self._peeked=_EMPTY
+        self._consumer=threading.RLock()
+        self._state=threading.Lock()
         self.worker=threading.Thread(target=self._produce,name='kcia-hub-prefetch',daemon=True)
         self.worker.start()
 
@@ -53,32 +56,69 @@ class PrefetchedRows:
             # Keep one owning thread for dataset.close even under failure.
             try:self.source.close()
             except Exception:pass
+            # close() may drain just before a blocked queue.put() succeeds.
+            # Drain again after the producer can no longer publish a row.
+            if self.stop.is_set():
+                self._discard_queue()
+
+    def _discard_queue(self):
+        while True:
+            try:self.queue.get_nowait()
+            except queue.Empty:return
 
     def peek(self):
         """Validate one row early without losing it from the training stream."""
-        if self._peeked is _EMPTY:
-            self._peeked=self.next()
-        return self._peeked
+        with self._consumer:
+            with self._state:
+                if self.closed:
+                    raise RuntimeError('Dataset prefetcher was closed')
+                if self._peeked is not _EMPTY:
+                    return self._peeked
+            row=self._next()
+            with self._state:
+                if self.closed:
+                    raise RuntimeError('Dataset prefetcher was closed')
+                self._peeked=row
+                return row
 
     def next(self):
+        with self._consumer:
+            return self._next()
+
+    def _next(self):
+        with self._state:
+            if self.closed:
+                raise RuntimeError('Dataset prefetcher was closed')
+            if self._peeked is not _EMPTY:
+                result=self._peeked
+                self._peeked=_EMPTY
+                return result
+        deadline=time.monotonic()+self.read_timeout
+        while True:
+            if self.closed:
+                raise RuntimeError('Dataset prefetcher was closed')
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                self.close()
+                raise TimeoutError('Hub dataset prefetch stalled; check network, resume the trainer from its last durable checkpoint')
+            try:
+                valid,result=self.queue.get(timeout=min(.05,remaining))
+                break
+            except queue.Empty:
+                continue
         if self.closed:
             raise RuntimeError('Dataset prefetcher was closed')
-        if self._peeked is not _EMPTY:
-            result=self._peeked
-            self._peeked=_EMPTY
-            return result
-        try:
-            valid,result=self.queue.get(timeout=self.read_timeout)
-        except queue.Empty as exc:
-            self.close()
-            raise TimeoutError('Hub dataset prefetch stalled; check network, resume the trainer from its last durable checkpoint') from exc
         if not valid:
             self.close()
             raise result
         return result
 
     def close(self):
-        self.closed=True
-        self.stop.set()
+        with self._state:
+            self.closed=True
+            self._peeked=_EMPTY
+            self.stop.set()
+        self._discard_queue()
         # Do not block on a hung remote dataset read during shutdown.
         self.worker.join(timeout=.05)
+        self._discard_queue()

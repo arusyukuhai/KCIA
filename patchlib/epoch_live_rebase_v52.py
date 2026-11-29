@@ -84,7 +84,7 @@ class StreamingCertifiedRebase:
     modified shadow model in-process on error.
     """
     def __init__(self, source, archive, engine, proposal: dict, *, batch_limit=16,
-                 max_batch_bytes=16 * 1024**2):
+                 max_batch_bytes=128 * 1024**2):
         if (not 1 <= batch_limit <= 128 or not 64*1024 <= max_batch_bytes <= 256*1024**2):
             raise ValueError('invalid carry memory budget')
         if (not isinstance(proposal,dict) or not isinstance(proposal.get('cutoffs'),dict)
@@ -174,9 +174,23 @@ class StreamingCertifiedRebase:
         spent=0
         try:
             for rowid,origin,seq,wire_len,wire_digest in rows:
-                if (type(wire_len) is not int or wire_len <= 0 or
-                        wire_len > self.max_batch_bytes):
-                    raise PatchError('carry event exceeds configured byte cap')
+                if type(wire_len) is not int or wire_len <= 0:
+                    raise PatchError('invalid source carry event length')
+                # Certified prefix events are *already* materialized in the
+                # authenticated checkpoint and are NEVER carried or decoded.
+                # Rejecting their size against the *transfer* budget made a
+                # ~95-MB signed journal permanently poison epoch prewarm,
+                # even if that event was covered by the certified cut.
+                if seq <= self.proposal['cutoffs'].get(origin,0):
+                    self.cursor=rowid
+                    self.scanned+=1
+                    continue
+                # Only the uncovered suffix consumes the carry byte budget.
+                # A genuinely oversized single event still fails closed;
+                # raising the default to 128 MiB does not override the hard
+                # 256-MiB caller-configured maximum or signature validation.
+                if wire_len > self.max_batch_bytes:
+                    raise PatchError('uncovered carry event exceeds configured byte cap')
                 if spent and spent + wire_len > self.max_batch_bytes:
                     break
                 if seq > self.proposal['cutoffs'].get(origin,0):

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
+from contextlib import ExitStack, closing
 import asyncio
-from .mps_runtime_v91 import model_task
+from .mps_runtime_v91 import model_task, await_worker_boundary
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import sqlite3
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -92,6 +93,8 @@ class EventInfo:
     # after a certified generation transition. The carry lane must never
     # populate the CURRENT epoch's applied cache (origin, seq).
     genesis: str | None = None
+    frontier: tuple[tuple[str, int], ...] = ()
+    mix_weight: float = 1.0  # durable receiver-local coefficient, NOT a new signed identity
 
 
 class EventJournal:
@@ -112,23 +115,39 @@ class EventJournal:
             raise ValueError('invalid genesis / log cap')
         if sync not in ('FULL', 'NORMAL'):
             raise ValueError('journal sync must be FULL or NORMAL')
+        if type(min_free_mib) is not int or min_free_mib < 0:
+            raise ValueError("invalid minimum free disk limit")
         self.sync = sync
         self._write_lock = threading.RLock()
         self._async_slots = None
-        self._journal_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kcia-journal")
         self._worker_connection = None
         self.path = Path(path)
+        self._lock_fd = None
+        self._log_fd = None
+        self.db = None
+        self._closed = False
+        self._count_cache = None
+        self._frontier_cache = None
+        self._missing_prefix_cache = OrderedDict()
+        # Register each resource immediately on acquisition. A failed open,
+        # migration or recovery must never retain the trainer lock.
+        with ExitStack() as resources:
+            self._journal_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kcia-journal")
+            resources.callback(self._journal_executor.shutdown, wait=True)
+            self._open(genesis, max_bytes, min_free_mib, resources)
+            resources.pop_all()
+
+    def _open(self, genesis, max_bytes, min_free_mib, resources):
         if Path(str(self.path)+'.retired.json').exists():
             raise PatchError('journal belongs to a retired KCIA generation; load the certified replacement checkpoint')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # SQLite permits multiple writers, but two trainers MUST NOT share an
         # identity and append conflicting gradients to the same peer journal.
-        self._lock_fd = None
         # Preserve the explicit immutable-genesis diagnostic even if a live
         # trainer currently holds the exclusive write lock.
         if self.path.exists():
             try:
-                lookup=sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=2)
+                lookup=sqlite3.connect(self.path.absolute().as_uri()+'?mode=ro',uri=True,timeout=2)
                 try:
                     row=lookup.execute("SELECT value FROM meta WHERE name='genesis'").fetchone()
                 finally:
@@ -141,6 +160,7 @@ class EventJournal:
             import fcntl
             lockfile = Path(str(self.path)+'.train.lock')
             self._lock_fd = os.open(lockfile, os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),0o600)
+            resources.callback(os.close, self._lock_fd)
             try: fcntl.flock(self._lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except OSError as e:
                 if e.errno in (errno.EWOULDBLOCK,errno.EAGAIN,errno.EACCES):
@@ -149,6 +169,7 @@ class EventJournal:
         except ImportError:
             raise RuntimeError('safe journal locking requires POSIX flock')
         self.db = sqlite3.connect(self.path, timeout=30)
+        resources.callback(self.db.close)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous='+self.sync)
         # Live workers checkpoint the WAL on a separate connection. SQLite's
@@ -167,14 +188,14 @@ class EventJournal:
             self.db.execute('ALTER TABLE events ADD COLUMN log_offset INTEGER')
         if 'log_size' not in columns:
             self.db.execute('ALTER TABLE events ADD COLUMN log_size INTEGER')
+        if 'mix_weight' not in columns:
+            self.db.execute('ALTER TABLE events ADD COLUMN mix_weight REAL NOT NULL DEFAULT 1.0')
         self.db.execute('CREATE INDEX IF NOT EXISTS event_origin_seq ON events(origin,seq)')
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO meta(name,value) VALUES('archive_used_bytes', (SELECT CAST(COALESCE(SUM(wire_len),0) AS TEXT) FROM events))")
+            if self.db.execute("SELECT 1 FROM meta WHERE name='archive_used_bytes'").fetchone() is None:
+                self.db.execute("INSERT OR IGNORE INTO meta(name,value) VALUES('archive_used_bytes', (SELECT CAST(COALESCE(SUM(wire_len),0) AS TEXT) FROM events))")
         old = self.db.execute("SELECT value FROM meta WHERE name='genesis'").fetchone()
         if old and old[0] != genesis:
-            self.db.close()
-            self._journal_executor.shutdown(wait=True)
-            if self._lock_fd is not None: os.close(self._lock_fd)
             raise PatchError('local update journal belongs to a DIFFERENT genesis checkpoint')
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO meta(name,value) VALUES('genesis',?)", (genesis,))
@@ -185,27 +206,14 @@ class EventJournal:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO meta(name,value) "
                             "VALUES('last_local_journal_cap_bytes',?)", (str(max_bytes),))
-        if type(min_free_mib) is not int or min_free_mib < 0:
-            raise ValueError("invalid minimum free disk limit")
         self.min_free_mib = min_free_mib
         # The trainer holds the exclusive .train.lock for the whole lifetime.
-        # Recovery is therefore safe even after a power loss mid-append.
         self.log_path = payload_path(self.path)
-        self._log_fd = None
-        try:
-            self._log_fd = os.open(self.log_path, os.O_RDWR | os.O_CREAT |
-                                   getattr(os, 'O_NOFOLLOW', 0), 0o600)
-            self._committed_end = recover_tail(self.db, self._log_fd)
-            self._install_cut_audit()
-        except BaseException:
-            self.db.close()
-            self._journal_executor.shutdown(wait=True)
-            if self._log_fd is not None:
-                os.close(self._log_fd)
-            if self._lock_fd is not None:
-                os.close(self._lock_fd)
-                self._lock_fd = None
-            raise
+        self._log_fd = os.open(self.log_path, os.O_RDWR | os.O_CREAT |
+                               getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        resources.callback(os.close, self._log_fd)
+        self._committed_end = recover_tail(self.db, self._log_fd)
+        self._install_cut_audit()
 
     def _install_cut_audit(self):
         """Track revisions of already-indexed events for fast certified-cut reuse.
@@ -252,14 +260,19 @@ class EventJournal:
         return schema, int(row[0])
 
     def close(self):
-        # Worker connection is thread-affine, so close it on its own thread.
-        self._journal_executor.submit(self._close_worker_connection).result()
-        self._journal_executor.shutdown(wait=True)
-        os.close(self._log_fd)
-        self.db.close()
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+        # Called by the owning thread after stopping producers. Close the
+        # thread-affine worker first, but release all resources on any error.
+        if self._closed:
+            return
+        self._closed = True
+        with ExitStack() as resources:
+            if self._lock_fd is not None:
+                resources.callback(os.close, self._lock_fd)
+                self._lock_fd = None
+            resources.callback(self.db.close)
+            resources.callback(os.close, self._log_fd)
+            resources.callback(self._journal_executor.shutdown, wait=True)
+            self._journal_executor.submit(self._close_worker_connection).result()
 
     def total_bytes(self):
         return int(self.db.execute("SELECT value FROM meta WHERE name='archive_used_bytes'").fetchone()[0])
@@ -271,7 +284,8 @@ class EventJournal:
     def has(self, origin, seq):
         return self.db.execute('SELECT digest FROM events WHERE origin=? AND seq=?',(origin,seq)).fetchone()
 
-    def _append_using(self, db, origin: str, seq: int, wire: bytes) -> bool:
+    def _append_using(self, db, origin: str, seq: int, wire: bytes,
+                      mix_weight: float = 1.0) -> bool:
         """Serialize writers and commit small indexed rows only after fsync.
 
         The on-disk order is: append signed frame, fsync frame, commit SQLite
@@ -280,6 +294,8 @@ class EventJournal:
         """
         if type(seq) is not int or not 1 <= seq < 2**63:
             raise PatchError('invalid sequence')
+        from .scalable_sync_v15020 import validate_mix_weight
+        mix_weight=validate_mix_weight(mix_weight)
         digest_raw = hashlib.sha256(wire).digest()
         digest = digest_raw.hex()
         with self._write_lock:
@@ -306,9 +322,9 @@ class EventJournal:
             # storing empty bytes keeps old tools able to enumerate metadata.
             with db:
                 db.execute('''INSERT INTO events
-                   (origin,seq,digest,wire,wire_len,log_offset,log_size)
-                   VALUES(?,?,?,?,?,?,?)''',
-                   (origin, seq, digest, b'', len(wire), offset, frame_len))
+                   (origin,seq,digest,wire,wire_len,log_offset,log_size,mix_weight)
+                   VALUES(?,?,?,?,?,?,?,?)''',
+                   (origin, seq, digest, b'', len(wire), offset, frame_len,mix_weight))
                 db.execute("UPDATE meta SET value=CAST(value AS INTEGER)+? WHERE name='archive_used_bytes'", (len(wire),))
             self._committed_end = offset + frame_len
             return True
@@ -325,7 +341,16 @@ class EventJournal:
             raise ValueError('batch size must be 1..8')
         seen = set()
         prepared = []
-        for origin, seq, wire in entries:
+        from .scalable_sync_v15020 import validate_mix_weight
+        for entry in entries:
+            if len(entry)==3:
+                origin, seq, wire=entry
+                mix_weight=1.0
+            elif len(entry)==4:
+                origin, seq, wire, mix_weight=entry
+            else:
+                raise ValueError('event row must contain origin, seq, wire[, mix_weight]')
+            mix_weight=validate_mix_weight(mix_weight)
             if (not isinstance(origin, str) or not PEER_ID.fullmatch(origin)
                     or type(seq) is not int or not 1 <= seq < 2**63
                     or not isinstance(wire, bytes) or not wire):
@@ -335,11 +360,11 @@ class EventJournal:
                 raise PatchError('duplicate event ID in archive batch')
             seen.add(ident)
             digest_raw = hashlib.sha256(wire).digest()
-            prepared.append((origin, seq, wire, digest_raw))
+            prepared.append((origin, seq, wire, digest_raw, mix_weight))
         with self._write_lock:
             new = []
             flags = []
-            for origin, seq, wire, digest_raw in prepared:
+            for origin, seq, wire, digest_raw, mix_weight in prepared:
                 existing = db.execute(
                     'SELECT digest FROM events WHERE origin=? AND seq=?',
                     (origin, seq)).fetchone()
@@ -349,12 +374,12 @@ class EventJournal:
                     flags.append(False)
                 else:
                     flags.append(True)
-                    new.append((origin, seq, wire, digest_raw))
+                    new.append((origin, seq, wire, digest_raw, mix_weight))
             if not new:
                 return flags
             used = int(db.execute(
                 "SELECT value FROM meta WHERE name='archive_used_bytes'").fetchone()[0])
-            extra = sum(len(wire) for _, _, wire, _ in new)
+            extra = sum(len(wire) for _, _, wire, _, _ in new)
             if self.max_bytes and used + extra > self.max_bytes:
                 from .journal_pressure_v87 import cap_message
                 raise PatchError(cap_message(used, extra, self.max_bytes))
@@ -364,20 +389,20 @@ class EventJournal:
             if os.fstat(self._log_fd).st_size != self._committed_end:
                 self._committed_end = recover_tail(db, self._log_fd)
             rows = []
-            for origin, seq, wire, digest_raw in new:
+            for origin, seq, wire, digest_raw, mix_weight in new:
                 offset, frame_len = append_frame(
                     self._log_fd, wire, durable=False, digest=digest_raw)
-                rows.append((origin, seq, digest_raw.hex(), b'', len(wire), offset, frame_len))
+                rows.append((origin, seq, digest_raw.hex(), b'', len(wire), offset, frame_len,mix_weight))
             # A single FULL sync covers every signed payload BEFORE its DB index.
             if self.sync == 'FULL':
                 os.fsync(self._log_fd)
             with db:
                 db.executemany("INSERT INTO events "
-                    "(origin,seq,digest,wire,wire_len,log_offset,log_size) "
-                    "VALUES(?,?,?,?,?,?,?)", rows)
+                    "(origin,seq,digest,wire,wire_len,log_offset,log_size,mix_weight) "
+                    "VALUES(?,?,?,?,?,?,?,?)", rows)
                 db.execute("UPDATE meta SET value=CAST(value AS INTEGER)+? "
                            "WHERE name='archive_used_bytes'", (extra,))
-            self._committed_end = rows[-1][-2] + rows[-1][-1]
+            self._committed_end = rows[-1][-3] + rows[-1][-2]
             return flags
 
     def append_many(self, entries: list[tuple[str, int, bytes]]) -> list[bool]:
@@ -389,20 +414,24 @@ class EventJournal:
             self._async_slots = asyncio.Semaphore(8)
         async with self._async_slots:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(
-                self._journal_executor, self._append_many_worker, entries)
+            return await await_worker_boundary(loop.run_in_executor(
+                self._journal_executor, self._append_many_worker, entries))
 
     def _append_many_worker(self, entries):
         return self._append_many_using(self._worker_db(), entries)
 
-    def append(self, origin: str, seq: int, wire: bytes) -> bool:
-        return self._append_using(self.db, origin, seq, wire)
+    def append(self, origin: str, seq: int, wire: bytes, mix_weight: float=1.0) -> bool:
+        return self._append_using(self.db, origin, seq, wire, mix_weight)
 
     def _worker_db(self):
         if self._worker_connection is None:
             db = sqlite3.connect(self.path, timeout=30)
-            db.execute('PRAGMA synchronous=' + self.sync)
-            db.execute('PRAGMA wal_autocheckpoint=0')
+            try:
+                db.execute('PRAGMA synchronous=' + self.sync)
+                db.execute('PRAGMA wal_autocheckpoint=0')
+            except BaseException:
+                db.close()
+                raise
             self._worker_connection = db
         return self._worker_connection
 
@@ -411,11 +440,12 @@ class EventJournal:
             self._worker_connection.close()
             self._worker_connection = None
 
-    def _append_worker(self, origin: str, seq: int, wire: bytes) -> bool:
+    def _append_worker(self, origin: str, seq: int, wire: bytes, mix_weight: float=1.0) -> bool:
         """Persistent thread-owned connection prevents per-event reconnect."""
-        return self._append_using(self._worker_db(), origin, seq, wire)
+        return self._append_using(self._worker_db(), origin, seq, wire, mix_weight)
 
-    async def append_async(self, origin: str, seq: int, wire: bytes) -> bool:
+    async def append_async(self, origin: str, seq: int, wire: bytes,
+                           mix_weight: float=1.0) -> bool:
         """Bounded one-writer async pipeline; return only after durable commit.
 
         Queue capacity limits uncommitted bytes; signatures and gossip remain
@@ -425,8 +455,8 @@ class EventJournal:
             self._async_slots = asyncio.Semaphore(8)
         async with self._async_slots:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._journal_executor,
-                                              self._append_worker, origin, seq, wire)
+            return await await_worker_boundary(loop.run_in_executor(self._journal_executor,
+                                              self._append_worker, origin, seq, wire, mix_weight))
 
     def migrate_legacy(self, *, limit: int | None = None) -> int:
         """Optional offline-only migration of v13 inline BLOBs to frames.
@@ -435,14 +465,16 @@ class EventJournal:
         Run VACUUM separately if physical DB space must be reclaimed.
         """
         moved = 0
+        last_rowid = -2**63
         with self._write_lock:
             while limit is None or moved < limit:
                 row = self.db.execute(
-                    'SELECT origin,seq,digest,wire,wire_len FROM events '
-                    'WHERE log_offset IS NULL ORDER BY rowid LIMIT 1').fetchone()
+                    'SELECT rowid,origin,seq,digest,wire,wire_len FROM events '
+                    'WHERE rowid>=? AND log_offset IS NULL ORDER BY rowid LIMIT 1',
+                    (last_rowid,)).fetchone()
                 if row is None:
                     break
-                origin, seq, digest, wire, n = row
+                last_rowid, origin, seq, digest, wire, n = row
                 if len(wire) != n or hashlib.sha256(wire).hexdigest() != digest:
                     raise PatchError('legacy inline event is corrupt; refusing migration')
                 if os.fstat(self._log_fd).st_size != self._committed_end:
@@ -465,7 +497,7 @@ class EventJournal:
         PASSIVE never waits for active readers/writers. Any remaining frames
         are still crash-durable in the FULL-synchronous WAL.
         """
-        with sqlite3.connect(self.path, timeout=.2) as db:
+        with closing(sqlite3.connect(self.path.absolute().as_uri()+'?mode=rw', uri=True, timeout=.2)) as db:
             db.execute('PRAGMA synchronous='+self.sync)
             return tuple(db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone())
 
@@ -475,9 +507,25 @@ class EventJournal:
         Busy readers or competing writers keep the WAL intact. NEVER remove
         *-wal by unlinking; only SQLite may checkpoint/truncate it.
         """
-        with sqlite3.connect(self.path, timeout=0.2) as db:
+        with closing(sqlite3.connect(self.path.absolute().as_uri()+'?mode=rw', uri=True, timeout=0.2)) as db:
             db.execute('PRAGMA busy_timeout=200')
             return tuple(db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone())
+
+    def maintain_wal(self):
+        """Background-only maintenance; never unlink SQLite WAL files."""
+        try:
+            size=Path(str(self.path)+'-wal').stat().st_size
+        except FileNotFoundError:
+            return None
+        if size < 32*1024*1024:
+            return None
+        result=self.passive_checkpoint()
+        busy,frames,done=result
+        # Do not request a blocking TRUNCATE when readers already prevented
+        # the passive checkpoint from finishing. Retry on the next cycle.
+        if size >= 128*1024*1024 and busy == 0 and frames >= 0 and frames == done:
+            return self.truncate_wal_if_idle()
+        return result
 
     def inventory(self, offset=0, limit=64):
         if not 0 <= offset or not 1 <= limit <= 96:
@@ -486,15 +534,86 @@ class EventJournal:
                                (limit+1,offset)).fetchall()
         return [list(x) for x in rows[:limit]], len(rows) <= limit
 
-    def frontiers(self):
-        """Compact per-origin high water marks for gap-aware anti-entropy.
+    def inventory_after(self, rowid=0, limit=64):
+        """Keyset page in the same local insertion order as inventory().
 
-        The full inventory remains the authority for digest/equivocation checks.
-        This is only an *advertisement*, never proof that intermediate events
-        exist at the advertiser. In particular it cannot authorize an update.
+        The cursor is local only; peers still receive [origin, seq, digest].
+        Advance only after the control message is accepted by the channel.
         """
-        return [[origin, int(seq)] for origin, seq in self.db.execute(
-            'SELECT origin, MAX(seq) FROM events GROUP BY origin ORDER BY origin')]
+        if type(rowid) is not int or rowid < 0 or not 1 <= limit <= 96:
+            raise ValueError('invalid inventory cursor')
+        rows = self.db.execute(
+            'SELECT rowid,origin,seq,digest FROM events WHERE rowid>? '
+            'ORDER BY rowid LIMIT ?', (rowid, limit+1)).fetchall()
+        page = rows[:limit]
+        return [list(x[1:]) for x in page], len(rows) <= limit, (page[-1][0] if page else rowid)
+
+    def _read_stamp(self):
+        if self.db.in_transaction:
+            return None
+        return (self.db.execute('PRAGMA data_version').fetchone()[0],
+                self.db.execute('PRAGMA schema_version').fetchone()[0],
+                self.db.total_changes)
+
+    def frontiers(self):
+        """Compact high-water marks, not proof of intermediate event presence."""
+        stamp = self._read_stamp()
+        cached = self._frontier_cache
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            return [list(x) for x in cached[1]]
+        # Seek the first key of each distinct origin and its maximum sequence
+        # using the existing (origin,seq) index. One SQLite statement keeps a
+        # consistent read snapshot even when the async writer commits.
+        rows = tuple(self.db.execute(
+            'WITH RECURSIVE origins(origin) AS ('
+            'SELECT MIN(origin) FROM events UNION ALL '
+            'SELECT (SELECT MIN(e.origin) FROM events e WHERE e.origin>origins.origin) '
+            'FROM origins WHERE origins.origin IS NOT NULL) '
+            'SELECT origin,(SELECT MAX(e.seq) FROM events e WHERE e.origin=origins.origin) '
+            'FROM origins WHERE origin IS NOT NULL ORDER BY origin'))
+        if stamp is not None:
+            self._frontier_cache = (stamp, rows)
+        return [list(x) for x in rows]
+
+    def first_missing_seq(self, origin: str):
+        """First gap in 1..MAX(seq), or the next ordinal for a dense prefix."""
+        if not PEER_ID.fullmatch(origin):
+            raise ValueError('invalid frontier origin')
+        # A proven contiguous prefix stays valid across append-only commits.
+        # UPDATE/DELETE or DDL changes invalidate it via the durable cut witness.
+        # Never cache uncommitted state (a later rollback may remove the prefix).
+        guard = None if self.db.in_transaction else self.epoch_cut_guard()
+        cached = self._missing_prefix_cache.get(origin)
+        start = cached[1] if guard is not None and cached and cached[0] == guard else 1
+        if start >= 2**63 or not self.has(origin, start):
+            first = start
+        else:
+            count, high = self.db.execute(
+                'SELECT COUNT(*),COALESCE(MAX(seq),0) FROM events WHERE origin=? AND seq>=?',
+                (origin,start)).fetchone()
+            if count == high-start+1:
+                first = int(high)+1
+            else:
+                low = start
+                while low < high:
+                    mid = (low+high)//2
+                    present = self.db.execute(
+                        'SELECT COUNT(*) FROM events WHERE origin=? AND seq BETWEEN ? AND ?',
+                        (origin,start,mid)).fetchone()[0]
+                    if present == mid-start+1:
+                        low = mid+1
+                    else:
+                        high = mid
+                first = low
+        if guard is not None:
+            if self.epoch_cut_guard() != guard:
+                self._missing_prefix_cache.pop(origin,None)
+                return 1  # conservative repair if history changed during the read
+            self._missing_prefix_cache[origin] = (guard,first)
+            self._missing_prefix_cache.move_to_end(origin)
+            if len(self._missing_prefix_cache) > 256:
+                self._missing_prefix_cache.popitem(last=False)
+        return first
 
     def missing_range(self, origin: str, first: int, last: int):
         """Find absent sequences inside a bounded, advertised interval.
@@ -524,6 +643,16 @@ class EventJournal:
         for row in cursor:
             yield self._wire_from_row(row)
 
+    def events_with_weights(self, after_rowid: int=0):
+        if type(after_rowid) is not int or after_rowid < 0:
+            raise ValueError('invalid replay cursor')
+        cursor = self.db.execute(
+            'SELECT wire,log_offset,log_size,wire_len,digest,mix_weight '
+            'FROM events WHERE rowid>? ORDER BY rowid',(after_rowid,))
+        from .scalable_sync_v15020 import validate_mix_weight
+        for row in cursor:
+            yield self._wire_from_row(row[:5]),validate_mix_weight(row[5])
+
     def fast_resume_cursor(self):
         """Bound local cached base to an append-only SQLite prefix.
 
@@ -533,8 +662,12 @@ class EventJournal:
         guard = self.epoch_cut_guard()
         if guard is None:
             raise PatchError('no trustworthy event-index mutation witness')
+        # COUNT and MAX must describe the same SQLite read snapshot.
+        # Separate subqueries permit the rowid MAX fast path without
+        # walking the full table for both aggregates.
         count, last_id = self.db.execute(
-            'SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM events').fetchone()
+            'SELECT (SELECT COUNT(*) FROM events), '
+            'COALESCE((SELECT MAX(rowid) FROM events),0)').fetchone()
         last = self.db.execute(
             'SELECT origin,seq,digest FROM events WHERE rowid=?',
             (last_id,)).fetchone() if last_id else None
@@ -580,6 +713,12 @@ class EventJournal:
             'FROM events WHERE rowid>? ORDER BY rowid', (rowid,)):
             yield self._wire_from_row(row)
 
+    def wire_size(self, origin, seq):
+        """Read only the indexed payload length before a NEED reservation."""
+        row=self.db.execute('SELECT wire_len FROM events WHERE origin=? AND seq=?',
+                            (origin,seq)).fetchone()
+        return int(row[0]) if row is not None else None
+
     def get(self, origin, seq):
         row = self.db.execute('SELECT wire,log_offset,log_size,wire_len,digest FROM events WHERE origin=? AND seq=?', (origin,seq)).fetchone()
         return self._wire_from_row(row) if row else None
@@ -592,12 +731,28 @@ class EventJournal:
 
     async def get_async(self, origin, seq):
         """Do not hash/load multi-MiB NEED responses on the RTC event loop."""
-        loop=asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._journal_executor, self._get_worker, origin, seq)
+        if self._async_slots is None:
+            self._async_slots = asyncio.Semaphore(8)
+        async with self._async_slots:
+            loop=asyncio.get_running_loop()
+            return await await_worker_boundary(loop.run_in_executor(
+                self._journal_executor, self._get_worker, origin, seq))
 
     def count(self):
-        return self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        # COUNT(*) scans an index. Repeated health/checkpoint polls between
+        # commits need not repeat that scan. data_version tracks other SQLite
+        # connections (including the async worker), total_changes our own.
+        # Do not cache uncommitted state: rollback does not undo total_changes.
+        if self.db.in_transaction:
+            return self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        stamp = self._read_stamp()
+        cached = self._count_cache
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        value = self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        # A commit racing the SELECT changes the next stamp, forcing a refresh.
+        self._count_cache = (stamp, value)
+        return value
 
 
 class AppliedJournalIndex:
@@ -639,7 +794,8 @@ class ElasticEngine:
     def __init__(self, adapter: UniversalAdapter, self_id: str, genesis: str,
                  journal: EventJournal, *, signer=None, trusted=None, unsafe=False,
                  max_delta_rms=10., max_denominator=256, block_elements=524288,
-                 event_public: str | None = None):
+                 event_public: str | None = None, max_global_delta_rms=1.0,
+                 staleness_half_life_events: float=0.0):
         if not PEER_ID.fullmatch(self_id) or journal.genesis != genesis:
             raise ValueError('invalid local ID or genesis')
         existing_owner = journal.db.execute("SELECT value FROM meta WHERE name='owner'").fetchone()
@@ -651,13 +807,19 @@ class ElasticEngine:
         self.journal, self.signer, self.trusted, self.unsafe = journal, signer, trusted or {}, unsafe
         self.event_public=event_public
         self.max_delta_rms, self.max_denominator, self.block_elements = max_delta_rms,max_denominator,block_elements
-        if not math.isfinite(max_delta_rms) or max_delta_rms <= 0 or max_denominator < 1:
+        self.max_global_delta_rms = max_global_delta_rms
+        if not math.isfinite(staleness_half_life_events) or staleness_half_life_events < 0:
+            raise ValueError('invalid staleness half life')
+        self.staleness_half_life_events=staleness_half_life_events
+        if (not math.isfinite(max_global_delta_rms) or max_global_delta_rms <= 0 or
+                not math.isfinite(max_delta_rms) or max_delta_rms <= 0 or max_denominator < 1):
             raise ValueError('invalid delta or denominator limits')
         self.applied = AppliedJournalIndex(journal)
         # Only one local signed sequence may be minted at a time. A second
         # async seal must not read the same MAX(seq) while the first export
         # yields to the GPU/CPU worker before its journal append.
         self._local_seal_lock = asyncio.Lock()
+        self._mutation_failed = False
 
     def _check(self, wire):
         origin, meta, weights, patch = unpack_event(wire, self.trusted,unsafe=self.unsafe)
@@ -667,9 +829,20 @@ class ElasticEngine:
         if meta['seq'] < 1:
             raise PatchError('elastic event sequence must be >=1')
         parts = self.adapter._validate(meta,weights)
+        frontier=meta.get('causal_frontier', [])
+        if (not isinstance(frontier,list) or len(frontier)>256 or
+                any(not isinstance(row,list) or len(row)!=2 or
+                    not isinstance(row[0],str) or not PEER_ID.fullmatch(row[0]) or
+                    type(row[1]) is not int or not 0 <= row[1] < 2**63 for row in frontier) or
+                len({row[0] for row in frontier}) != len(frontier)):
+            raise PatchError('invalid signed causal frontier')
         # Factor multiplications can overflow although the factors are finite.
+        total_power = 0.0
+        total_elements = 0
         with self.adapter.lock, torch.no_grad():
             for gi,g in enumerate(self.adapter.groups):
+                if not parts[gi]:
+                    continue  # sparse signed target contributes exactly zero
                 spec = g.overlay.local
                 d = [t.to(spec.parts[0].device,dtype=torch.float32) for t in parts[gi]]
                 n0 = g.shape[0] if g.shape else 1
@@ -680,11 +853,31 @@ class ElasticEngine:
                     delta = _delta_block(spec,d,lo,min(lo+rows,n0))
                     if not torch.isfinite(delta).all().item():
                         raise PatchError('nonfinite reconstructed elastic update')
+                    # An RMS limit alone permits a single massive value in a
+                    # very large tensor. Reject such spikes before journaling.
+                    # This conservative invariant is deterministic for every
+                    # replica using this protocol implementation.
+                    if delta.abs().max().item() > self.max_delta_rms:
+                        raise PatchError('excessive individual elastic update magnitude')
                     power += squared_l2(delta)
                 rms = math.sqrt(power/math.prod(g.shape))
                 if not math.isfinite(rms) or rms > self.max_delta_rms:
                     raise PatchError('excessive elastic update RMS')
-        return EventInfo(origin,meta['seq'],hashlib.sha256(wire).hexdigest(),meta['denominator'],meta['genesis']),parts
+                total_power += power
+                total_elements += math.prod(g.shape)
+            if total_elements and math.sqrt(total_power / total_elements) > self.max_global_delta_rms:
+                raise PatchError('excessive global elastic update RMS')
+        return EventInfo(origin,meta['seq'],hashlib.sha256(wire).hexdigest(),
+                         meta['denominator'],meta['genesis'],
+                         tuple((row[0],row[1]) for row in frontier)),parts
+
+    def mixing_weight(self, info: EventInfo) -> float:
+        if info.origin == self.self_id:
+            return 1.0
+        from .scalable_sync_v15020 import staleness_weight
+        return staleness_weight(frontier=info.frontier,own_peer=self.self_id,
+                latest_local_seq=self.journal.next_seq(self.self_id)-1,
+                half_life=self.staleness_half_life_events)
 
     def _is_current_event(self, info):
         # None retains compatibility with hand-built EventInfo fixtures. Live
@@ -715,7 +908,9 @@ class ElasticEngine:
                 spec = g.overlay.local
                 device = dest_param.device
                 prepared = [(info, [p.to(device, dtype=torch.float32) for p in parts[gi]])
-                            for info, parts in updates]
+                            for info, parts in updates if parts[gi]]
+                if not prepared:
+                    continue
                 n0 = g.shape[0] if g.shape else 1
                 rows = max(1, self.block_elements //
                            (math.prod(g.shape[1:]) if len(g.shape)>1 else 1))
@@ -724,12 +919,13 @@ class ElasticEngine:
                     dest = dest_param[lo:hi] if g.shape else dest_param
                     summed = None
                     for info, factors in prepared:
-                        update = _delta_block(spec, factors, lo, hi) / info.denominator
+                        update = (_delta_block(spec, factors, lo, hi) *
+                                  (info.mix_weight / info.denominator))
                         summed = update if summed is None else summed + update
-                    val = dest.float() + summed
+                    val = (dest.float() + summed).to(dest.dtype)
                     if not torch.isfinite(val).all().item():
                         raise PatchError('nonfinite summed model weights')
-                    dest.copy_(val.to(dest.dtype))
+                    dest.copy_(val)
                 from .relora import _refresh_spec
                 _refresh_spec(spec)
             # Old-generation carried events are separately deduplicated by
@@ -751,6 +947,8 @@ class ElasticEngine:
             'concurrent seals and generation journal before restarting')
 
     def ingest(self, wire: bytes) -> bool:
+        if getattr(self, "_mutation_failed", False):
+            raise RuntimeError("signed weight application failed; verified replay required")
         info, parts = self._check(wire)
         if (info.origin,info.seq) in self.applied:
             # _check also verifies signature on retransmissions.
@@ -758,20 +956,28 @@ class ElasticEngine:
             if not existing or existing[0] != info.digest:
                 raise self._event_conflict(info, existing)
             return False
-        if not self.journal.append(info.origin,info.seq,wire):
+        info=replace(info,mix_weight=self.mixing_weight(info))
+        if not self.journal.append(info.origin,info.seq,wire,info.mix_weight):
             # Another writer committed the identical event while we verified
             # it. It must not be applied for a second time.
             return False
-        self._apply_checked(info,parts)
+        try:
+            self._apply_checked(info,parts)
+        except Exception as exc:
+            self._mutation_failed = True
+            raise RuntimeError("durable event apply failed; verified replay required") from exc
         return True
 
-    def seal_local(self, denominator: int, *, dtype='float16', max_wire_bytes: int | None = None) -> bytes:
+    def seal_local(self, denominator: int, *, dtype='float16', max_wire_bytes: int | None = None,
+                   selected_targets: tuple[int,...] | None = None) -> bytes:
         if type(denominator) is not int or not 1 <= denominator <= self.max_denominator:
             raise PatchError('invalid live peer count')
         seq = self.journal.next_seq(self.self_id)
         patch = self.adapter.export(self.self_id,seq=seq,dtype=dtype,
+                                    selected_targets=selected_targets,
                                     extra_meta={'elastic_protocol':PROTOCOL, 'genesis':self.genesis,
-                                                'denominator':denominator})
+                                                'denominator':denominator,
+                                                'causal_frontier':self.journal.frontiers()[:256]})
         wire = pack_event(patch,self.self_id,self.signer,public_key=self.event_public)
         if max_wire_bytes is not None and len(wire)>max_wire_bytes:
             raise PatchError('outgoing elastic event exceeds --max-patch-mb')
@@ -788,8 +994,11 @@ class ElasticEngine:
         to a worker. Awaiting each stage serializes all model mutations.
         """
         import time
+        if getattr(self, "_mutation_failed", False):
+            raise RuntimeError("signed weight application failed; verified replay required")
+        from .mps_runtime_v91 import await_worker_boundary
         started = time.monotonic()
-        info, parts = await asyncio.to_thread(self._check, wire)
+        info, parts = await await_worker_boundary(asyncio.create_task(asyncio.to_thread(self._check, wire)))
         check_ms = (time.monotonic() - started)*1000
         ident = (info.origin, info.seq)
         if ident in self.applied:
@@ -798,20 +1007,32 @@ class ElasticEngine:
                 raise self._event_conflict(info, existing)
             return False
         started = time.monotonic()
-        appended = await self.journal.append_async(info.origin, info.seq, wire)
-        if not appended:
-            # A concurrent append won. Re-application would double-count its
-            # signed delta; the durable journal remains authoritative.
-            return False
-        journal_ms = (time.monotonic() - started)*1000
-        started = time.monotonic()
-        await model_task(self._apply_checked, info, parts,model=self.adapter.model)
-        apply_ms = (time.monotonic() - started)*1000
-        self.last_ingest_stages_ms = (check_ms, journal_ms, apply_ms)
-        return True
+        info=replace(info,mix_weight=self.mixing_weight(info))
+        async def commit_and_apply():
+            appended = await self.journal.append_async(info.origin, info.seq, wire,info.mix_weight)
+            if not appended:
+                # A concurrent append won. Re-application would double-count its
+                # signed delta; the durable journal remains authoritative.
+                return False
+            journal_ms = (time.monotonic() - started)*1000
+            apply_started = time.monotonic()
+            try:
+                await model_task(self._apply_checked, info, parts,model=self.adapter.model)
+            except BaseException as exc:
+                self._mutation_failed = True
+                # An append preflight DiskPressureError can be retried; a
+                # failure AFTER durable append cannot be treated that way.
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise RuntimeError("durable event apply failed; verified replay required") from exc
+            apply_ms = (time.monotonic() - apply_started)*1000
+            self.last_ingest_stages_ms = (check_ms, journal_ms, apply_ms)
+            return True
+        return await await_worker_boundary(asyncio.create_task(commit_and_apply()))
 
     async def seal_local_responsive(self, denominator: int, *, dtype='float16',
-                                    max_wire_bytes: int | None = None) -> bytes:
+                                    max_wire_bytes: int | None = None,
+                                    selected_targets: tuple[int,...] | None = None) -> bytes:
         """Export/validate/apply model deltas off-loop; SQLite stays on-loop."""
         if type(denominator) is not int or not 1 <= denominator <= self.max_denominator:
             raise PatchError('invalid live peer count')
@@ -819,8 +1040,10 @@ class ElasticEngine:
             seq = self.journal.next_seq(self.self_id)
             patch = await model_task(
                 self.adapter.export,self.self_id,seq=seq,dtype=dtype,model=self.adapter.model,
+                selected_targets=selected_targets,
                 extra_meta={'elastic_protocol': PROTOCOL, 'genesis': self.genesis,
-                            'denominator': denominator})
+                            'denominator': denominator,
+                            'causal_frontier': self.journal.frontiers()[:256]})
             wire = await asyncio.to_thread(pack_event, patch, self.self_id,
                                            self.signer, public_key=self.event_public)
             if max_wire_bytes is not None and len(wire) > max_wire_bytes:
@@ -839,8 +1062,9 @@ class ElasticEngine:
         seen=0
         last_report=time.monotonic()
         try:
-            for wire in self.journal.events():
+            for wire,weight in self.journal.events_with_weights():
                 info,parts = self._check(wire)
+                info=replace(info,mix_weight=weight)
                 if (info.origin,info.seq) in self.applied:
                     raise PatchError('duplicate journal event')
                 self._apply_checked(info,parts)
@@ -863,8 +1087,9 @@ class ElasticEngine:
         seen = 0
         start = time.monotonic()
         try:
-            for wire in self.journal.events_after_rowid(rowid):
+            for wire,weight in self.journal.events_with_weights(rowid):
                 info, parts = self._check(wire)
+                info=replace(info,mix_weight=weight)
                 self._apply_checked(info, parts)
                 seen += 1
         finally:

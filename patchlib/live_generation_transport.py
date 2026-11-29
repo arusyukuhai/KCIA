@@ -61,6 +61,11 @@ def validate_control(kind, message):
             not 1 <= message['epoch'] < 2**32 or not isinstance(message['manifest'],str) or
             len(message['manifest'])!=64 or any(c not in '0123456789abcdef' for c in message['manifest'])):
             raise PatchError('invalid compact checkpoint control')
+    elif kind == 'generation-compact-delta-request':
+        if (set(message) != {'epoch','manifest'} or type(message['epoch']) is not int or
+                not 2 <= message['epoch'] < 2**32 or not isinstance(message['manifest'],str) or
+                len(message['manifest'])!=64 or any(c not in '0123456789abcdef' for c in message['manifest'])):
+            raise PatchError('invalid delta-first checkpoint request')
     elif kind == 'generation-compact-need':
         if set(message) != {'after'} or type(message['after']) is not int or not 0 <= message['after'] < 2**32:
             raise PatchError('invalid compact generation recovery cursor')

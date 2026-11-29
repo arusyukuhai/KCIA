@@ -88,11 +88,28 @@ def export_at_step_boundary(*, journal, model, adapter, store, incoming, room, e
     os.close(fd)
     temp=Path(temporary)
     try:
-        meta=export_state_sharded(model,store,temp,
-            model_id=adapter.model_id,revision=adapter.revision,peer_id=peer,
-            seq=export_seq,adapter=effective_adapter,shard_bytes=shard_bytes,
-            max_state_bytes=max_state_bytes,
-            frozen_base_sources=(frozen.frozen_base_sources if frozen is not None else None))
+        # v150.44: bounded, pipelined writes land in a private staging area.
+        # A failed/ENOSPC export does not pollute the shared verified store.
+        # Original certified manifest/semantic digests are unchanged.
+        from .epoch_shard_stage_v15044 import CertifiedShardStage
+        with CertifiedShardStage(store) as staged:
+            meta=export_state_sharded(model,store,temp,
+                model_id=adapter.model_id,revision=adapter.revision,peer_id=peer,
+                seq=export_seq,adapter=effective_adapter,shard_bytes=shard_bytes,
+                max_state_bytes=max_state_bytes,
+                frozen_base_sources=(frozen.frozen_base_sources if frozen is not None else None),
+                save_shard=staged)
+            staged.finish()
+            # Validate the signed cut BEFORE committing any new shard names.
+            # A concurrent mutation or failed disk write leaves only private
+            # disposable staging bytes, not orphaned canonical checkpoint data.
+            if frozen is None:
+                if _indexed_frontier(journal)!=(frontier,inventory):
+                    raise PatchError('signed journal changed during snapshot export')
+            else:
+                frozen.assert_immutable_base()
+                verify_certified_cut(journal,frontier,inventory)
+            staged.promote()  # crash-safe hard links + fsynced namespace
         # Harden the content-addressed blobs against a sudden power failure.
         # The regular streaming exporter omits per-shard fsync for throughput;
         # a *certified* checkpoint must not sign undurable shard bytes.

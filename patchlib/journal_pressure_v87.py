@@ -14,11 +14,12 @@ def should_propose_for_pressure(used: int, cap: int, last_attempt: int) -> bool:
     """
     if any(type(x) is not int or x < 0 for x in (used, cap, last_attempt)):
         raise ValueError('invalid signed-journal pressure measurements')
-    if cap == 0 or used * 100 < cap * 35:
+    if cap == 0 or used * 100 < cap * 20:
         return False
     if last_attempt == 0:
         return True
-    # A few attempts across the remaining 65% of the cap, even when the
+    # Early certified compaction starts at 20% for large adapter payloads.
+    # A few attempts across the remaining 80% of the cap, even when the
     # normal export cadence is not reached (e.g. only inbound patches grow).
     step = max(1, min(128 * 1024**2, max(1, cap // 16)))
     return used >= last_attempt + step

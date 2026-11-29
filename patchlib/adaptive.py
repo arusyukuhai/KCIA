@@ -58,7 +58,9 @@ def detect_device() -> DeviceProfile:
         except RuntimeError:
             pass
     elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        acc, vram = 'mps', _mem_available_gib() * .60  # shared unified memory
+        from .gpu_headroom import mps_headroom
+        headroom=mps_headroom(torch)
+        acc, vram = 'mps', min(_mem_available_gib()*.60, (headroom or 0)/2**30)
     return DeviceProfile(max(1, os.cpu_count() or 1), _mem_available_gib(),
                          acc, max(0., vram), shutil.disk_usage('.').free / 2**30)
 
@@ -101,6 +103,8 @@ class AdaptiveController:
     """
     def __init__(self, profile: DeviceProfile, policy: Policy):
         self.profile, self.policy = profile, policy
+        # Never feed the previous adaptive decision back as the baseline.
+        self._baseline_steps = policy.local_steps
         self.peers: dict[str, tuple[float, int]] = {}
         self.last_change = 0.
 
@@ -116,7 +120,7 @@ class AdaptiveController:
         if now-self.last_change < 10.: return self.policy
         next_policy = initial_policy(self.profile,
                                      remote_tiers=[v[1] for v in self.peers.values()],
-                                     requested_local_steps=max(4,self.policy.local_steps // (2 if self.policy.local_steps>64 else 1)),
+                                     requested_local_steps=self._baseline_steps,
                                      max_batch=self.policy.batch_size)
         # Only adjust the runtime pacing. The minibatch iterator and device are fixed.
         if next_policy.local_steps != self.policy.local_steps:

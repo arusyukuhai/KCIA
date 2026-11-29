@@ -22,7 +22,7 @@ def hf_settings(**updates):
     values={**DEFAULT,'enabled':True,'sft_hf_repo':'myorg/sft',
         'sft_hf_revision':REV,'sft_hf_config':'v1', 'sft_hf_split':'train',
         'sft_hf_prompt_column':'instruction','sft_hf_response_column':'output',
-        'ppo_hf_repo':'myorg/ppo','ppo_hf_revision':REV,
+        'ppo_hf_repo':'myorg/ppo','ppo_hf_revision':REV,'ppo_hf_split':'train',
         'ppo_hf_prompt_column':'question','ppo_hf_reference_column':'answer'}
     values.update(updates)
     return values
@@ -75,7 +75,7 @@ def test_streaming_two_splits_nested_columns_and_cycle():
 
 
 def test_ppo_without_reference_requires_external_reward():
-    config=source_spec(SimpleNamespace(**hf_settings()),'ppo')
+    config=source_spec(SimpleNamespace(**hf_settings(ppo_reward='hf_model')),'ppo')
     cycle=HFRowCycle(config,'ppo',dataset_factory=lambda *a,**k:iter([{'question':'Hello'}]))
     assert cycle.next()=={'prompt':'Hello'}
     cycle.close()

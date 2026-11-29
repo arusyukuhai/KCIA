@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
@@ -138,6 +138,15 @@ class TrainerStepRouter:
     def current(self):
         return self._current
 
+    async def replace_optimizer(self, expected, replacement):
+        """Update the same-generation optimizer at a quiescent boundary."""
+        async with self._condition:
+            if (self._active or self._switching or self._fatal or
+                    self._pending_publication is not None or
+                    self._current.optimizer is not expected or replacement is None):
+                raise PatchError('unsafe same-generation optimizer replacement')
+            self._current = replace(self._current, optimizer=replacement)
+
     @asynccontextmanager
     async def step(self):
         async with self._condition:
@@ -216,6 +225,67 @@ class TrainerStepRouter:
                 self._switching = False
                 self._condition.notify_all()
 
+    async def switch_in_place(self, target:TrainerGeneration, *,
+                             verified:Callable[[TrainerGeneration],bool],
+                             flush_old:Callable[[TrainerGeneration],Any],
+                             carry_old:Callable[[TrainerGeneration,TrainerGeneration],Any],
+                             materialize:Callable[[TrainerGeneration,TrainerGeneration],Any],
+                             attest_new:Callable[[TrainerGeneration],Any],
+                             pointer:Path,
+                             activate_new:Callable[[TrainerGeneration,TrainerGeneration],Any]|None=None):
+        """Certified one-model handoff; destructive phase ALWAYS fails closed.
+
+        `target.model` / `target.adapter` MUST deliberately alias the active
+        model: no second resident weights are ever created. `materialize` may
+        replace those weights ONLY after signed old ingress is frozen, the
+        entire uncovered suffix is durably archived, and all in-flight steps
+        have ended. On ANY failure after entering the writer fence, restart
+        must reconstruct the old checkpoint and signed journal; never train on
+        a partially overwritten model or publish an uncertain epoch pointer.
+
+        This differs deliberately from the double-buffered `switch()` API.
+        No caller may use it merely to skip the independence check there.
+        """
+        self._check_generation(target)
+        if any(not callable(c) for c in (verified,flush_old,carry_old,materialize,attest_new)):
+            raise PatchError('single-resident epoch requires all certified hooks')
+        if verified(target) is not True:
+            raise PatchError('single-resident checkpoint not independently verified')
+        async with self._condition:
+            if self._switching or self._fatal:
+                raise PatchError('single-resident epoch already publishing or fatal')
+            old=self._current
+            if (target.epoch!=old.epoch+1 or target.genesis==old.genesis):
+                raise PatchError('single-resident epoch must advance to a new certified base')
+            if target.model is not old.model or target.adapter is not old.adapter:
+                raise PatchError('single-resident epoch must reuse ONE model and adapter')
+            if target.optimizer is old.optimizer or target.journal is old.journal:
+                raise PatchError('single-resident epoch requires independent optimizer and journal')
+            self._switching=True
+        try:
+            async with self._condition:
+                await self._condition.wait_for(lambda:self._active==0)
+            # Fail closed even if the writer fence itself fails halfway.
+            # The source journal stays durable and on disk for clean restart.
+            self._fatal=True
+            await _await_if_needed(flush_old(old))
+            await _await_if_needed(carry_old(old,target))
+            # Never touch weights until the complete signed carry is durable.
+            await _await_if_needed(materialize(old,target))
+            if await _await_if_needed(attest_new(target)) is not True:
+                raise PatchError('single-resident new generation not durably attested')
+            if verified(target) is not True:
+                raise PatchError('single-resident certificate or shards changed during handoff')
+            # Crash-safe active pointer precedes re-keying new WebRTC traffic.
+            self._pending_publication=(old,target,Path(pointer),activate_new)
+            await self._publish_pending()
+            self._current=target
+            return old
+        finally:
+            async with self._condition:
+                self._switching=False
+                self._condition.notify_all()
+
     async def _publish_pending(self):
         old, target, pointer, activate_new = self._pending_publication
         durable_pointer(pointer, epoch=target.epoch, genesis=target.genesis,
@@ -225,6 +295,10 @@ class TrainerStepRouter:
         self._current = target
         self._pending_publication = None
         self._fatal = False
+
+    @property
+    def fatal(self):
+        return self._fatal
 
     @property
     def pending_publication(self):

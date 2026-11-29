@@ -13,12 +13,25 @@ import math
 import os
 import types
 from collections import OrderedDict
+from functools import lru_cache
 from threading import RLock
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+
+@lru_cache(maxsize=64)
+def _cached_cpu_mapping(path, shape, dtype, fingerprint):
+    """Keep only 64 file-backed mappings; OS paging remains authoritative.
+
+    The inode/size/mtime fingerprint distinguishes atomically replaced or
+    regenerated files. A cached tensor must never silently alias a different
+    signed model generation after its disk path is reused.
+    """
+    count=math.prod(shape)
+    return torch.from_file(path, shared=True, size=count, dtype=dtype).view(shape)
 
 
 def _mapping(path, shape, dtype, device):
@@ -30,7 +43,17 @@ def _mapping(path, shape, dtype, device):
         value=path
     else:
         count=math.prod(shape)
-        value=torch.from_file(str(path),shared=True,size=count,dtype=dtype).view(shape)
+        filename=str(path)
+        # Leave a diagnostic escape hatch for unusual filesystems.  CPU
+        # mappings are shared virtual memory and do not pin tensor bytes in RAM.
+        if os.environ.get('KCIA_CPU_MMAP_CACHE', '0' if os.name=='nt' else '1') == '0':
+            value=torch.from_file(filename,shared=True,size=count,dtype=dtype).view(shape)
+        else:
+            stat=os.stat(filename)
+            if stat.st_size != count * dtype.itemsize:
+                raise ValueError('offloaded tensor file changed size')
+            fingerprint=(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            value=_cached_cpu_mapping(filename,tuple(shape),dtype,fingerprint)
     return value if torch.device(device).type=='cpu' else value.to(device=device)
 
 
@@ -73,7 +96,8 @@ class DiskWeightCache:
             except (RuntimeError,AssertionError):pass
         elif self.device.type=='mps':
             try:
-                free=max(0,int(torch.mps.recommended_max_memory())-int(torch.mps.current_allocated_memory()))
+                from .gpu_headroom import mps_headroom
+                free=mps_headroom(torch) or 0
             except (RuntimeError,AttributeError):pass
         return min(self.limit_bytes,int(free*self.fraction)) if self.limit_bytes else int(free*self.fraction)
 
@@ -91,20 +115,36 @@ class DiskWeightCache:
         target_dtype=compute_dtype or dtype
         size=math.prod(shape)*target_dtype.itemsize
         with self.lock:
-            if size>self.max_bytes or self.max_bytes==0:return None
             key=(_source_key(path),tuple(shape),dtype,str(device),target_dtype)
             if key in self.items:
                 self.hits+=1;self.items.move_to_end(key)
                 return self.items[key]
+            # The startup ceiling may be zero while another model is loaded.
+            # Reopen admission when measured free space returns, without
+            # exceeding the explicit limit enforced by _budget(). Do not
+            # allocate eagerly, and keep the post-eviction staging check.
+            self.max_bytes=max(self.max_bytes,self._budget())
+            if size>self.max_bytes or self.max_bytes==0:return None
             while self.items and self.used+size>self.max_bytes:
                 _,old=self.items.popitem(last=False)
                 self.used-=old.numel()*old.element_size()
+                del old
+            # Startup capacity is not a promise: recheck new allocations.
+            # Existing cached entries need no additional device allocation.
+            # Account for the source dtype as well as the converted weight.
+            staging=size if target_dtype==dtype else size+math.prod(shape)*dtype.itemsize
+            if staging>self._budget():return None
             # The caller's activations and optimizer still need headroom. If
             # allocation fails under concurrent demand, back off to tiling.
             try:
                 value=_mapping(path,shape,dtype,device)
                 if value.dtype!=target_dtype:value=value.to(target_dtype)
             except (torch.cuda.OutOfMemoryError,MemoryError):
+                self.invalidate()
+                return None
+            except RuntimeError as exc:
+                from .mps_memory_v15031 import is_mps_oom
+                if device.type!='mps' or not is_mps_oom(exc):raise
                 self.invalidate()
                 return None
             self.items[key]=value;self.used+=size;self.misses+=1
@@ -115,6 +155,21 @@ class DiskWeightCache:
             return dict(budget_bytes=self.max_bytes,resident_bytes=self.used,
                         hits=self.hits,misses=self.misses,entries=len(self.items),
                         tile_bytes=self.tile_bytes)
+
+
+def invalidate_model_weight_caches(model):
+    """Drop device copies before an in-place base mutation at a quiescent boundary.
+
+    The file-backed source and its CPU aliases may be updated via another
+    tensor's copy_(), so source-local version counters cannot replace this.
+    Shared caches are invalidated once per model, not once per layer.
+    """
+    seen = set()
+    for module in model.modules():
+        cache = getattr(module, '_kcia_disk_cache', None)
+        if cache is not None and id(cache) not in seen:
+            seen.add(id(cache))
+            cache.invalidate()
 
 
 def _tiled_linear_forward(x,weight,bias,device,tile_bytes):
@@ -197,19 +252,33 @@ def _factor_linear(x, spec):
         raise ValueError('disk Linear offload requires 2-D weight factors')
     if spec.kind=='lora':
         a,b=parts
-        return F.linear(F.linear(x,b.T),a) * (spec.alpha/spec.rank)
+        value=F.linear(F.linear(x,b.T),a)
+        scale=spec.alpha/spec.rank
+        return value if scale==1 else value*scale
     if spec.kind=='loha':
+        # Avoid eagerly expanding huge output-head Khatri-Rao factors:
+        # for a 250k-vocab layer even rank 8 costs tens of MiB per forward.
+        # Two GEMMs are faster on normal projections; einsum is more memory-
+        # efficient on extremely wide heads. Keep rank >= 8 unchanged.
         a,b,c,d=parts
-        # Hadamard of two rank-r products is rank <= r*r, without creating
-        # an out_features x in_features dense effective weight matrix.
-        projected=torch.einsum('...i,ir,is->...rs',x,b,d)
-        return torch.einsum('...rs,or,os->...o',projected,a,c) * (spec.alpha/spec.rank)
+        expanded_bytes=(a.shape[0]+b.shape[0])*spec.rank**2*a.element_size()
+        tokens=x.numel()//max(1,x.shape[-1])
+        if expanded_bytes>32*1024**2 or tokens>=512:
+            from .core import _loha_hybrid_factor_product
+            return _loha_hybrid_factor_product(x,parts,spec.rank,spec.alpha)
+        # Frozen anchors/remotes already have a version-aware, bounded
+        # expansion cache. Reuse it instead of re-expanding every token.
+        from .core import FrozenDelta, _linear_factor_product
+        if isinstance(spec, FrozenDelta):
+            return spec.linear_update(x)
+        return _linear_factor_product(x,parts,'loha',spec.rank,spec.alpha)
     raise ValueError('unsupported factor type')
 
 
 def _embedding_residual(ids, spec):
     if spec.dense:
-        return spec.parts[0][ids]
+        weight = spec.parts[0] if hasattr(spec, 'parts') else spec.part0
+        return F.embedding(ids, weight)
     parts=list(spec.parts) if hasattr(spec,'parts') else [getattr(spec,f'part{i}') for i in range(spec.nparts)]
     if len(spec.shape)!=2:raise ValueError('disk Embedding requires 2-D weight factors')
     if spec.kind=='lora':
@@ -240,7 +309,8 @@ def _disk_embedding_forward(module, ids):
             residual=residual-_embedding_residual(ids,overlay.anchor)
         for remote in overlay.remotes.values():
             residual=residual+_embedding_residual(ids,remote)
-        residual=residual/(1+len(overlay.remotes))
+        if overlay.remotes:
+            residual=residual/(1+len(overlay.remotes))
         if module.padding_idx is not None:
             # Native nn.Embedding keeps the *value* of the padding row while
             # suppressing its gradient. Reproduce both semantics.
@@ -263,7 +333,7 @@ def _disk_forward(module, x):
             residual=residual-_factor_linear(x,overlay.anchor)
         for remote in overlay.remotes.values():
             residual=residual+_factor_linear(x,remote)
-        y=y+residual/(1+len(overlay.remotes))
+        y=y+(residual/(1+len(overlay.remotes)) if overlay.remotes else residual)
     return y
 
 
@@ -336,7 +406,7 @@ def _disk_conv1d_forward(module,x):
             residual=residual-_factor_conv1d(x,overlay.anchor)
         for remote in overlay.remotes.values():
             residual=residual+_factor_conv1d(x,remote)
-        result=result+residual/(1+len(overlay.remotes))
+        result=result+(residual/(1+len(overlay.remotes)) if overlay.remotes else residual)
     return result
 
 

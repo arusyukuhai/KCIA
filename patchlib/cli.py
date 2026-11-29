@@ -32,6 +32,32 @@ from .local_training_v110 import causal_labels_from_attention, run_step
 from . import local_training_v110 as _training_impl
 
 
+
+def _prepare_automatic_committee_retry(args):
+    """Remove only a committee arg installed by this worker itself.
+
+    `train_elastic` mutates the shared argparse Namespace when it learns the
+    owner-signed automatic roster.  In-process Genesis/certified-epoch retries
+    reuse that Namespace; otherwise its own saved path looks like a forbidden
+    *manual* `--generation-v1-committee` override at the next startup.
+
+    Only call this after a successful first startup has entered a trusted
+    bootstrap-retry exception handler.  Never waive the initial CLI guard.
+    The signed roster is persisted and fully revalidated by AutoCommittee on
+    the next startup; no certificate, pin, or journal bytes are modified here.
+    """
+    if not getattr(args,'generation_auto_v88',False):
+        return False
+    pinned=getattr(args,'generation_v1_committee',None)
+    if pinned is None:
+        return False
+    expected=Path(str(args.journal)+'.generation-autopinned-v88.json')
+    if Path(pinned)!=expected:
+        raise PatchError('unexpected manual generation committee override during automatic bootstrap retry')
+    args.generation_v1_committee=None
+    return True
+
+
 def training_batches(args):
     """Compatibility facade; supports caller-injected batch-file loaders."""
     yield from _training_impl.training_batches(args, batch_file_loader=load_file)
@@ -82,19 +108,15 @@ def _train_impl(args):
         loss = run_step(model, adapter, optimizer, next(iterator), args)
         if step % args.grad_accum == 0:
             with adapter.lock:
-                from .mixed_learning_v65 import clip_actor_grads
-                clip_actor_grads(adapter,args)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+                from .accumulation import commit_actor_window
+                commit_actor_window(adapter,optimizer,args,args.grad_accum)
         if step % args.log_steps == 0 or step == 1:
             print(f'step {step}/{args.steps} loss={loss:.6g}', flush=True)
     # Flush incomplete gradient accumulation.
     if args.steps % args.grad_accum:
         with adapter.lock:
-            from .mixed_learning_v65 import clip_actor_grads
-            clip_actor_grads(adapter,args)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+            from .accumulation import commit_actor_window
+            commit_actor_window(adapter,optimizer,args,args.steps % args.grad_accum)
     if hasattr(optimizer,'flush'): optimizer.flush()
     data = adapter.export(args.peer_id, seq=base_seq + args.steps, dtype=args.wire_dtype)
     Path(args.output).write_bytes(data)
@@ -132,7 +154,9 @@ async def _train_p2p_impl(args):
         optimizer=torch.optim.AdamW(list(adapter.trainable_parameters()),lr=args.lr,
                                     weight_decay=args.weight_decay)
     iterator = training_batches(args)
-    node = PatchNode(args.ws, args.room, args.token, max_bytes=args.max_patch_mb*1024*1024,
+    from .large_event_budget_v15020 import event_limit_bytes
+    node = PatchNode(args.ws, args.room, args.token,
+                     max_bytes=event_limit_bytes(args.max_patch_mb),
                      signer=_signer(args),verifier=_verifier(args))
     net = asyncio.create_task(node.run())
     seq = base_seq
@@ -164,10 +188,8 @@ async def _train_p2p_impl(args):
                                     device=execution_device(args), model=model)
             if step % args.grad_accum == 0:
                 with adapter.lock:
-                    from .mixed_learning_v65 import clip_actor_grads
-                    clip_actor_grads(adapter,args)
-                    optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
+                    from .accumulation import commit_actor_window
+                    commit_actor_window(adapter,optimizer,args,args.grad_accum)
             if step % args.sync_steps == 0:
                 seq += 1
                 node.publish(adapter.export(args.peer_id, seq, args.wire_dtype))
@@ -175,9 +197,8 @@ async def _train_p2p_impl(args):
                 print(f'step {step}/{args.steps} loss={loss:.6g}',flush=True)
         if args.steps % args.grad_accum:
             with adapter.lock:
-                from .mixed_learning_v65 import clip_actor_grads
-                clip_actor_grads(adapter,args)
-                optimizer.step(); optimizer.zero_grad(set_to_none=True)
+                from .accumulation import commit_actor_window
+                commit_actor_window(adapter,optimizer,args,args.steps % args.grad_accum)
         if hasattr(optimizer,'flush'): optimizer.flush()
         seq += 1
         node.publish(adapter.export(args.peer_id, seq, args.wire_dtype))
@@ -463,6 +484,10 @@ def main():
     add_train_args(archprobe)
     trainprobe=sub.add_parser('training-preflight',help='Load one actual dataset batch and verify finite LoHA/LoRA gradients without any optimizer update or P2P')
     add_train_args(trainprobe)
+    # Preflight should test the same adapter policy used by NEW public rooms.
+    # A legacy room can still explicitly pass --target-scope auto.
+    archprobe.set_defaults(target_scope='architecture')
+    trainprobe.set_defaults(target_scope='architecture')
     archprobe.add_argument('--probe-batch',type=Path,required=True,help='Local safetensors mapping containing a representative training batch')
     hfcheck=sub.add_parser('hf-diagnose',help='Inspect existing HF model config and local checkpoint compatibility')
     hfcheck.add_argument('--model',required=True)
@@ -478,14 +503,14 @@ def main():
     live.add_argument('--sync-steps', type=int, default=10)
     live.add_argument('--connect-timeout', type=float, default=120)
     live.add_argument('--sync-grace', type=float, default=10)
-    live.add_argument('--max-patch-mb', type=int, default=512)
+    live.add_argument('--max-patch-mb', type=int, default=0, help='0 = RAM-aware event size, no fixed 512-MiB cap')
     live.add_argument('--merged-output',help='Optional merged Hugging Face checkpoint directory')
     add_identity(live)
     livefed = sub.add_parser('train-live', aliases=['train-elastic'], help='Elastic (default) or synchronous streaming federated training over WebRTC')
     add_train_args(livefed)
     # The old 1e-3 + std=.02 LoHa startup was too aggressive and had extremely
     # weak first gradients. For new live rooms, match benchmark-safe settings.
-    livefed.set_defaults(lr=1e-4,target_scope='auto',init_style='balanced')
+    livefed.set_defaults(lr=1e-4,target_scope=None,init_style='balanced')
     # Offload of live optimizer state is not wired to the durable journal.
     livefed.add_argument('--mode',choices=['elastic','synchronous'],default='elastic',help='Elastic is default; synchronous requires fixed roster')
     livefed.add_argument('--auto-state',action='store_true',help='Automatically create missing genesis .fstate from trusted packaged HF model; no custom code execution')
@@ -524,8 +549,25 @@ def main():
         help='Reinitialize committed LoHa/LoRA factors and optimizer every N local signed events; 0 disables (requires a NEW room)')
     livefed.add_argument('--round-timeout',type=float,default=600)
     livefed.add_argument('--connect-timeout',type=float,default=120)
-    livefed.add_argument('--max-patch-mb',type=int,default=512)
+    livefed.add_argument('--max-patch-mb',type=int,default=0,
+        help='0=RAM-aware event size; no arbitrary 512-MiB cap. Full events remain memory-buffered.')
+    livefed.add_argument('--partial-loha-fraction',type=float,default=1.0,
+        help='Optional sparse rotating LoHA target ratio (0,1]; requires v150.20 on all participants')
+    livefed.add_argument('--staleness-half-life-events',type=float,default=0.0,
+        help='Optional per-receiver causal staleness half-life in local signed events (0=FedSum legacy)')
+    livefed.add_argument('--diloco-inner-steps',type=int,default=0,
+        help='Minimum local steps per signed publication (0=legacy; e.g. 256 for low-communication local AdamW)')
     livefed.add_argument('--max-delta-rms',type=float,default=10.0,help='Maximum RMS of any peer update per tensor')
+    livefed.add_argument('--max-global-delta-rms',type=float,default=1.0,
+        help='Reject an authenticated but excessively large global model delta (RMS across all tensors)')
+    livefed.add_argument('--resource-cpu-threads',type=int,default=4,
+        help='Trainer-only PyTorch CPU thread cap (1..64)')
+    livefed.add_argument('--resource-max-memory-gib',type=float,default=0.,
+        help='Trainer resident RAM budget in GiB (0=automatic free-memory headroom)')
+    livefed.add_argument('--resource-gpu-fraction',type=float,default=.8,
+        help='Trainer-only CUDA/MPS allocator budget fraction (0.1..0.95)')
+    livefed.add_argument('--resource-train-minutes',type=float,default=0.,
+        help='DEPRECATED: ignored for long-running training (no elapsed-time limit)')
     livefed.add_argument('--checkpoint-every',type=int,default=0,help='Write full sharded base every N completed rounds (0 disables)')
     livefed.add_argument('--checkpoint-dir',type=Path,default=Path('live-checkpoints'))
     livefed.add_argument('--signing-key',help='Local Ed25519 private key')
@@ -543,7 +585,9 @@ def main():
     livefed.add_argument('--generation-v1-committee',type=Path,help='EXPERIMENTAL: pinned crash-fault committee for verified WebRTC generation certificate gossip. Does not automatically rebase model weights or delete history.')
     livefed.add_argument('--generation-auto-v88',action='store_true',help='For NEW owner-pinned GUI rooms, sign an immutable 1..3-peer committee after discovery; certificate quorum is 1/1, 2/2, or 2/3 (never reduced on disconnect)')
     livefed.add_argument('--generation-v2-trainer',action='store_true',help='EXPERIMENTAL: permit only fully verified paged-v2 quorum certificates to drive trainer recovery and step-boundary carry')
+    livefed.add_argument('--generation-v2-delta-first',action='store_true',help='EXPERIMENTAL opt-in delta-first Epoch export/voting/transport; certified parent FULL checkpoint is required; retains old shards until verified GC')
     livefed.add_argument('--generation-v2-propose-every',type=int,default=None,help='EXPERIMENTAL: committee leader exports a fenced model checkpoint every N local signed events (defaults to 256 when --generation-v2-trainer is enabled, otherwise 0; explicit 0 disables)')
+    livefed.add_argument('--live-delta-archive-dir',type=Path,default=None,help='v150.46 optional: archive each locally certified Epoch >=2 on an EXISTING external storage volume without affecting signed journal or P2P snapshots (requires separate device; no automatic deletion)')
     livefed.add_argument('--inbound-queue',type=int,default=32,
         help='Maximum signed incoming updates awaiting asynchronous application (1..256)')
     livefed.add_argument('--durable-every',type=int,default=0,help='Unpublished optimizer-state checkpoint every N local steps (0=off, signed events remain FULL durable)')
@@ -816,6 +860,7 @@ def main():
         result=probe_model(model,adapter,batch,task=args.hf_task,
                            policy=args.loss_policy,input_map=args.input_map)
         result['target_scope']=args.target_scope
+        result['architecture_coverage']=adapter.coverage
         result['model_type']=str(getattr(getattr(model,'config',None),'model_type',None))
         result['device']=str(target)
         print(json.dumps(result,indent=2,sort_keys=True))
@@ -829,6 +874,7 @@ def main():
         result=probe_model(model,adapter,batch,task=args.hf_task,
                            policy=args.loss_policy,input_map=args.input_map)
         result['target_scope']=args.target_scope
+        result['architecture_coverage']=adapter.coverage
         print(json.dumps(result,indent=2,sort_keys=True))
         return
     if args.cmd=='hf-diagnose':
@@ -842,6 +888,11 @@ def main():
     elif args.cmd=='train-p2p': asyncio.run(train_p2p(args))
     elif args.cmd in ('train-live','train-elastic'):
         if args.auto_state:
+            # Owner-attested auto-join pins are local metadata, never a claim
+            # of a new room root from an unauthenticated network peer.
+            if args.mode=='elastic':
+                from .genesis_autosync_v1509 import restore_receipt
+                restore_receipt(args)
             from .bootstrap import ensure_state
             ensure_state(args, load_model=load_model)
         if args.mode=='synchronous':
@@ -850,7 +901,51 @@ def main():
             asyncio.run(train_live(args,load_model=load,training_batches=training_batches,run_step=run_step))
         else:
             from .elasticnet import train_elastic
-            asyncio.run(train_elastic(args,load_model=load,training_batches=training_batches,run_step=run_step))
+            from .genesis_autosync_v1509 import AutoGenesisReceived, promote_received
+            from .certified_cold_join_v15015 import CertifiedColdJoinReady
+            genesis_attempts=0
+            certified_join_attempts=0
+            for bootstrap_attempt in range(4):
+                try:
+                    asyncio.run(train_elastic(args,load_model=load,
+                                              training_batches=training_batches,run_step=run_step))
+                    break
+                except AutoGenesisReceived as downloaded:
+                    if genesis_attempts:
+                        raise RuntimeError('owner Genesis changed twice during one join; refusing fork')
+                    genesis_attempts+=1
+                    _prepare_automatic_committee_retry(args)
+                    receipt=promote_received(args,downloaded)
+                    args.journal=Path(receipt['journal'])
+                    # train_elastic() assigned args.peer_id from the ORIGINAL
+                    # journal's Ed25519 identity.  The owner-pinned Genesis
+                    # needs a NEW isolated journal and its own cryptographic
+                    # identity.  Reusing the old ID breaks room-mode startup
+                    # (and would be unsafe if the guard were bypassed).
+                    # Clear ONLY the in-memory ID; never remove either key.
+                    args.peer_id=None
+                    args.state_base=receipt['base']
+                    args._genesis_owner_pin=downloaded.attestation
+                    from .bootstrap import ensure_state
+                    ensure_state(args,load_model=load_model)
+                    print('GENESIS AUTO-SYNC: owner-attested state pinned locally; '
+                          'restarting authenticated training with fresh isolated journal',flush=True)
+                except CertifiedColdJoinReady as joined:
+                    if certified_join_attempts:
+                        raise RuntimeError('repeated certified epoch bootstrap; refusing uncertain state')
+                    certified_join_attempts+=1
+                    # Drop only the in-memory automatic committee path. The
+                    # owner-signed roster is revalidated from disk on restart;
+                    # do not confuse it with a manual committee override.
+                    _prepare_automatic_committee_retry(args)
+                    # The previous worker committed a locally signed admission
+                    # receipt, verified checkpoint and new journal BEFORE the
+                    # durable epoch pointer. The next invocation must verify
+                    # all three again before loading any model state.
+                    args.peer_id=None
+                    print(f'CERTIFIED COLD-JOIN: restarting epoch={joined.epoch} '
+                          'from quorum checkpoint with preserved source journal',flush=True)
+
     elif args.cmd=='merge': merge(args)
     elif args.cmd=='exchange':
         node = PatchNode(args.ws,args.room,args.token,signer=_signer(args),verifier=_verifier(args))

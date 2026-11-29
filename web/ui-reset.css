@@ -1,0 +1,25 @@
+/* KCIA cross-platform baseline: deliberately loaded before app styles.
+   All UI behavior remains offline in the bundled WebView. */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; tab-size: 4; }
+body, h1, h2, h3, h4, h5, h6, p, figure, blockquote, dl, dd { margin: 0; }
+ul, ol { margin: 0; padding: 0; }
+button, input, textarea, select { font: inherit; letter-spacing: inherit; line-height: inherit; }
+button, select { -webkit-tap-highlight-color: transparent; }
+button, input, textarea, select { margin: 0; }
+button { -webkit-appearance: none; appearance: none; }
+input:not([type=checkbox]):not([type=radio]), textarea { -webkit-appearance: none; appearance: none; }
+input[type=checkbox], input[type=radio] { accent-color: #10b981; }
+/* Only reset the native widget here. The visible dropdown chevron belongs in
+   tailwind.cdn.css AFTER its base background shorthand (which otherwise
+   resets background-image and hides the arrow on every platform). */
+select { -webkit-appearance: none; appearance: none; cursor: pointer; }
+select:disabled { cursor: not-allowed; }
+textarea { resize: vertical; }
+img, svg, video, canvas { display: block; max-width: 100%; }
+[hidden] { display: none !important; }
+:focus-visible { outline-offset: 2px; }
+:where(.viewport, .model-cards, .hf-results, .objective-dialog-body) { scrollbar-width: thin; scrollbar-color: #355c47 #09140e; }
+:where(.viewport, .model-cards, .hf-results, .objective-dialog-body)::-webkit-scrollbar { width: 9px; height: 9px; }
+:where(.viewport, .model-cards, .hf-results, .objective-dialog-body)::-webkit-scrollbar-track { background: #09140e; }
+:where(.viewport, .model-cards, .hf-results, .objective-dialog-body)::-webkit-scrollbar-thumb { background: #355c47; border: 2px solid #09140e; border-radius: 8px; }

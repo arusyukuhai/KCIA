@@ -90,25 +90,29 @@ class EpochPaxos:
         self.db_path=Path(db_path)
         self.db_path.parent.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(self.db_path)
-        self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS epoch_state (epoch TEXT PRIMARY KEY, config TEXT NOT NULL, promised INTEGER NOT NULL, accepted_ballot INTEGER NOT NULL, accepted TEXT, committed TEXT)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS epoch_messages (epoch TEXT, digest TEXT, wire TEXT, PRIMARY KEY(epoch,digest))')
-        config=_hash([self.epoch,self.base,list(self.committee)])
-        with self.db:
-            self.db.execute('INSERT OR IGNORE INTO epoch_state VALUES(?,?, -1,-1,NULL,NULL)',(epoch,config))
-        row=self.db.execute('SELECT config,promised,accepted_ballot,accepted,committed FROM epoch_state WHERE epoch=?',(epoch,)).fetchone()
-        if row[0]!=config:raise PatchError('epoch configuration changed after restart')
-        self.promised,self.accepted_ballot=row[1:3]
-        self.accepted=json.loads(row[3]) if row[3] else None
-        self.committed=json.loads(row[4]) if row[4] else None
-        self.ballot=-1
-        self.candidate=None
-        self.promises={}
-        self.accepts={}
-        self.sent_accept=False
-        self.outbox=[]
-        self.known=set(x[0] for x in self.db.execute('SELECT digest FROM epoch_messages WHERE epoch=?',(epoch,)))
+        try:
+            self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS epoch_state (epoch TEXT PRIMARY KEY, config TEXT NOT NULL, promised INTEGER NOT NULL, accepted_ballot INTEGER NOT NULL, accepted TEXT, committed TEXT)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS epoch_messages (epoch TEXT, digest TEXT, wire TEXT, PRIMARY KEY(epoch,digest))')
+            config=_hash([self.epoch,self.base,list(self.committee)])
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO epoch_state VALUES(?,?, -1,-1,NULL,NULL)',(epoch,config))
+            row=self.db.execute('SELECT config,promised,accepted_ballot,accepted,committed FROM epoch_state WHERE epoch=?',(epoch,)).fetchone()
+            if row[0]!=config:raise PatchError('epoch configuration changed after restart')
+            self.promised,self.accepted_ballot=row[1:3]
+            self.accepted=json.loads(row[3]) if row[3] else None
+            self.committed=json.loads(row[4]) if row[4] else None
+            self.ballot=-1
+            self.candidate=None
+            self.promises={}
+            self.accepts={}
+            self.sent_accept=False
+            self.outbox=[]
+            self.known=set(x[0] for x in self.db.execute('SELECT digest FROM epoch_messages WHERE epoch=?',(epoch,)))
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):
         self.db.close()

@@ -122,8 +122,8 @@ def save_room(self, payload: dict):
             available_ram_bytes=resources.get('ram_bytes') or 0,
             available_vram_bytes=resources.get('vram_bytes') or 0,
             kind=kind)
-        adapter_scope=payload.get('adapter_scope','auto')
-        if adapter_scope not in ('auto','universal'):
+        adapter_scope=payload.get('adapter_scope','architecture')
+        if adapter_scope not in ('auto','universal','architecture'):
             raise ValueError('invalid universal adapter coverage setting')
         # This is a CAP on peer ranks, not the creator's local allocation.
         # Low-memory creators must not force high-memory Colab peers to share
@@ -131,8 +131,8 @@ def save_room(self, payload: dict):
         room_max_rank=(32 if kind=='loha' else recommendation['rank'])
         manifest['adapter']={'kind':kind, 'rank':room_max_rank,
                              'wide_lora_rank':4}
-        if adapter_scope=='universal':
-            manifest['adapter']['target_scope']='universal'
+        if adapter_scope in ('universal','architecture'):
+            manifest['adapter']['target_scope']=adapter_scope
     if imported_descriptor is None:
         from .room_training_v119 import canonical_training
         requested=payload.get('mixed_training',{'enabled':False})
@@ -166,7 +166,9 @@ def save_room(self, payload: dict):
         # A catalog-wide lock makes the duplicate test + commit atomic even
         # across two GUI processes creating different IDs concurrently.
         # Legacy/programmatic APIs retain their old semantics unless they
-        # explicitly request duplicate prevention.
+        # explicitly request duplicate prevention. A duplicate's owner key,
+        # adapter rank or cadence can legitimately differ without changing
+        # the base model identity: require explicit experiment opt-in.
         from contextlib import nullcontext
         protect = payload.get('prevent_duplicate') is True
         catalog_dir = path.parent.parent
@@ -174,14 +176,15 @@ def save_room(self, payload: dict):
                         if protect else nullcontext())
         with catalog_lock:
             if protect and not path.is_file() and payload.get('allow_duplicate') is not True:
-                candidate_digest = manifest_digest(manifest)
+                from .room_manifest import room_creation_identity
+                candidate_digest = room_creation_identity(manifest)
                 for existing in catalog_dir.glob('*/manifest.json'):
-                    if existing.parent.name == room or existing.is_symlink():
+                    if (existing.parent.name == room or existing.is_symlink()
+                        or existing.parent.is_symlink()):
                         continue
                     try:
-                        prior=dict(load_manifest(existing))
-                        prior.pop('generation',None)
-                        previous_digest = manifest_digest(prior)
+                        prior=load_manifest(existing)
+                        previous_digest = room_creation_identity(prior)
                     except (OSError, ValueError, KeyError):
                         # Damaged/unreadable entries must not block a new model.
                         continue
@@ -328,6 +331,14 @@ def start_training(self, payload: dict, *, profile_allocator):
             reinit_every=manifest['optimization']['reinit_every']
         from .room_training_v119 import for_local_peer, shared_policy
         requested_mixed=payload.get('mixed_training',{})
+        private_preferences=None
+        if payload.get('use_peer_datasets') is True:
+            from .peer_datasets import read, resolve, validate_pt
+            pref=path.parent/('peer-datasets-'+profile.name+'.json')
+            if pref.exists():
+                private_preferences=read(pref,room)
+                resolved=resolve(manifest,private_preferences['choices'],local=requested_mixed)
+                if resolved is not None:requested_mixed=resolved
         if manifest.get('training'):
             requested_mixed=for_local_peer(manifest,requested_mixed)
         from .mix_gui_v66 import normalize, objective_policy, atomic_json
@@ -374,7 +385,7 @@ def start_training(self, payload: dict, *, profile_allocator):
         # Private PT dataset override: safe HF descriptors only, never added to
         # the signed room manifest, public directory or P2P transport frames.
         private_pt_file=None
-        private_sources=payload.get('peer_pt_sources',[])
+        private_sources=private_preferences['pt_sources'] if private_preferences is not None else payload.get('peer_pt_sources',[])
         if private_sources:
             normalized=validate_hf_sources(private_sources)
             if manifest['version']!=2:
@@ -392,6 +403,9 @@ def start_training(self, payload: dict, *, profile_allocator):
             atomic_json(private_pt_file,normalized)
         elif private_sources is not None and (not isinstance(private_sources,list)):
             raise ValueError('peer PT sources must be a list')
+        elif private_preferences is not None or 'peer_pt_sources' in payload:
+            # Explicit room default must not resurrect a previous private PT override.
+            (path.parent/('peer-pt-sources-'+profile.name+'.json')).unlink(missing_ok=True)
         critic_dir=path.parent/'critics'/profile.name
         pause_file = path.parent / ('pause-'+profile.name+'.flag')
         journal = profile.journal.resolve()
@@ -445,6 +459,14 @@ def start_training(self, payload: dict, *, profile_allocator):
             shard_mb=payload.get('shard_mb',None),
             auto_model_cadence=payload.get('auto_model_cadence',False) is True,
             bandit_wire_cost=payload.get('bandit_wire_cost',.08),
+            partial_loha_fraction=payload.get('partial_loha_fraction',1.0),
+            staleness_half_life_events=payload.get('staleness_half_life_events',0.0),
+            diloco_inner_steps=payload.get('diloco_inner_steps',0),
+            resource_cpu_threads=payload.get('resource_cpu_threads',4),
+            resource_max_memory_gib=payload.get('resource_max_memory_gib',0.),
+            resource_gpu_fraction=payload.get('resource_gpu_fraction',.8),
+            resource_train_minutes=0.,
+            max_global_delta_rms=payload.get('max_global_delta_rms',1.0),
             peer_pt_sources_file=private_pt_file)
         # A bad new setting must never poison a healthy old journal.
         # Record the immutable launch policy before dispatching, so a GUI
@@ -474,6 +496,7 @@ def start_training(self, payload: dict, *, profile_allocator):
         self._checkpoint_path=checkpoint
         self._model_storage_path=model_storage
         self._remember_room(room)
+        self._remember_training_room(room)
         return {'pid':pid,'journal':str(journal),'mixed_enabled':mixed['enabled'],
                 'critic_dir':str(critic_dir) if (mixed['ppo_jsonl'] or mixed.get('ppo_hf_repo')) else None,'profile':profile.name,
                 'checkpoint_file':str(checkpoint),'model_storage_dir':str(model_storage),

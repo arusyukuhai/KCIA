@@ -38,7 +38,7 @@ def check_dns_only_turn(host: str) -> dict:
 def local_report(role: str) -> dict:
     dependencies = ['cryptography', 'websockets']
     if role in ('mac','colab'):
-        dependencies += ['aiortc', 'torch', 'safetensors', 'transformers', 'huggingface_hub', 'datasets']
+        dependencies += ['aiortc', 'torch', 'safetensors', 'transformers', 'huggingface_hub', 'datasets', 'psutil']
     installed = {name: importlib.util.find_spec(name) is not None for name in dependencies}
     report = {'role':role,'python':platform.python_version(), 'platform':platform.platform(),
               'dependencies':installed, 'missing': [name for name, ok in installed.items() if not ok],

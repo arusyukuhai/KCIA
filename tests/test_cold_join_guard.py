@@ -104,6 +104,11 @@ def test_missing_event_requests_retry_after_backpressure():
         ch=FakeChannel()
         node._channel=ch
         node.connected.set()
+        # NEED requests may only be emitted AFTER the peer's signed HELLO
+        # confirms this is not a cross-genesis read-only bootstrap link.
+        # This test isolates outbound backpressure, so model that already-
+        # verified remote HELLO explicitly without running the full handshake.
+        node.hello_received=True
         node.pending={(remote,2),(remote,1)}
         assert not node.retry_missing(10.0)
         assert node.pending=={(remote,1),(remote,2)}

@@ -44,8 +44,8 @@ def append_frame(fd: int, wire: bytes, *, durable: bool = True,
     return start, HEADER.size + len(wire)
 
 
-def read_frame(fd: int, offset: int, frame_len: int, wire_len: int,
-               digest: str) -> bytes:
+def _checked_header(fd: int, offset: int, frame_len: int, wire_len: int,
+                    digest: str) -> bytes:
     if (offset is None or offset < 0 or frame_len != HEADER.size + wire_len or
             wire_len < 0 or frame_len < HEADER.size):
         raise PatchError('invalid indexed event archive range')
@@ -55,17 +55,45 @@ def read_frame(fd: int, offset: int, frame_len: int, wire_len: int,
     magic, n, sha = HEADER.unpack(header)
     if magic != MAGIC or n != wire_len or sha.hex() != digest:
         raise PatchError('committed event archive frame header is corrupt')
+    return sha
+
+
+def _payload_chunks(fd: int, offset: int, wire_len: int):
     remaining = wire_len
     cursor = offset + HEADER.size
-    chunks = []
     while remaining:
         chunk = os.pread(fd, min(4 * 1024 * 1024, remaining), cursor)
         if not chunk:
             raise PatchError('committed event archive payload is truncated')
-        chunks.append(chunk)
         cursor += len(chunk)
         remaining -= len(chunk)
-    wire = b''.join(chunks)
+        yield chunk
+
+
+def verify_frame(fd: int, offset: int, frame_len: int, wire_len: int,
+                 digest: str) -> None:
+    """Verify a durable frame without materializing its entire payload."""
+    sha = _checked_header(fd, offset, frame_len, wire_len, digest)
+    hasher = hashlib.sha256()
+    for chunk in _payload_chunks(fd, offset, wire_len):
+        hasher.update(chunk)
+    if hasher.digest() != sha:
+        raise PatchError('committed event archive payload checksum mismatch')
+
+
+def read_frame(fd: int, offset: int, frame_len: int, wire_len: int,
+               digest: str) -> bytes:
+    sha = _checked_header(fd, offset, frame_len, wire_len, digest)
+    # For a normal-sized event a single pread avoids keeping a second copy
+    # of the payload in a list of chunks. Short reads remain valid on POSIX.
+    # Keep the old bounded chunk path for very large or short reads.
+    if wire_len <= 128 * 1024 * 1024 and os.fstat(fd).st_size >= offset + frame_len:
+        wire = os.pread(fd, wire_len, offset + HEADER.size)
+        if len(wire) != wire_len:
+            del wire
+            wire = b''.join(_payload_chunks(fd, offset, wire_len))
+    else:
+        wire = b''.join(_payload_chunks(fd, offset, wire_len))
     if hashlib.sha256(wire).digest() != sha:
         raise PatchError('committed event archive payload checksum mismatch')
     return wire
@@ -103,7 +131,7 @@ def recover_tail(db, fd: int):
     if end > size:
         raise PatchError('committed event archive is truncated; refusing unsafe replay')
     if last is not None:
-        read_frame(fd, last[0], last[1], last[2], last[3])
+        verify_frame(fd, last[0], last[1], last[2], last[3])
     if size > end:
         os.ftruncate(fd, end)
         os.fsync(fd)

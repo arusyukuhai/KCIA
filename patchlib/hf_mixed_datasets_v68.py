@@ -7,6 +7,7 @@ settings are local and intentionally absent from the room-wide objective policy.
 from __future__ import annotations
 import re
 from collections.abc import Mapping
+from .hf_all_splits_v15036 import ALL_SPLITS, AllSplitStream
 
 _REPO = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$')
 _SHA = re.compile(r'^[0-9a-fA-F]{40}$')
@@ -31,20 +32,22 @@ def source_spec(args, role):
         raise HFMixedDatasetError(f'{role}: choose local JSONL OR a Hub dataset, not both')
     sha=str(getattr(args,prefix+'revision','') or '').strip()
     config=str(getattr(args,prefix+'config','') or '').strip()
-    split=str(getattr(args,prefix+'split','train') or '').strip()
+    split=str(getattr(args,prefix+'split',ALL_SPLITS) or '').strip()
     prompt=str(getattr(args,prefix+'prompt_column','prompt') or '').strip()
     other_name='response' if role=='sft' else 'reference'
     other=str(getattr(args,prefix+other_name+'_column',other_name) or '').strip()
     if not _REPO.fullmatch(repo):raise HFMixedDatasetError(f'{role}: Hub repo must be organization/name')
     if not _SHA.fullmatch(sha):raise HFMixedDatasetError(f'{role}: pin a 40-character immutable Hub commit SHA')
     if config and not _COMPONENT.fullmatch(config):raise HFMixedDatasetError(f'{role}: invalid dataset config')
-    if not _COMPONENT.fullmatch(split):raise HFMixedDatasetError(f'{role}: split must be a single named split')
+    if not _COMPONENT.fullmatch(split):raise HFMixedDatasetError(f'{role}: invalid split selection')
     for value in (prompt,other):
         if not _COMPONENT.fullmatch(value):raise HFMixedDatasetError(f'{role}: columns must be simple names or dotted fields')
     if role=='sft' and prompt==other:
         raise HFMixedDatasetError('SFT prompt and response columns must differ')
     result={'repo':repo,'revision':sha.lower(),'config':config or None,'split':split,
             'prompt_column':prompt,other_name+'_column':other}
+    if role=='ppo' and hasattr(args,'ppo_reward'):
+        result['require_reference']=args.ppo_reward!='hf_model'
     if role=='sft':
         rejected=str(getattr(args,'sft_hf_rejected_column','rejected') or '').strip()
         if not _COMPONENT.fullmatch(rejected) or rejected in (prompt,other):
@@ -126,7 +129,7 @@ def _mapping(row, spec, role):
     other = 'response' if role == 'sft' else 'reference'
     requested = (spec['prompt_column'], spec[other+'_column'])
     prompt_ok, other_ok = (_exists(row, part) for part in requested)
-    if prompt_ok and (other_ok or role == 'ppo'):
+    if prompt_ok and other_ok:
         return ('columns', requested)
 
     # Only defaults can be safely adapted automatically. A caller who supplied
@@ -142,13 +145,15 @@ def _mapping(row, spec, role):
                 inferred.append(pair)
         # With external HF Reward Model only a prompt is needed; a reference
         # is neither required nor synthesized. Never choose among candidates.
-        if role == 'ppo' and not prompt_ok and not inferred:
+        if role == 'ppo' and not spec.get('require_reference',False) and not prompt_ok and not inferred:
             prompts = [name for name in ('question','instruction','query','input','text')
                        if _exists(row, name)]
             if len(prompts) == 1:
                 return ('columns', (prompts[0], requested[1]))
     if len(inferred) == 1:
         return ('columns', inferred[0])
+    if not inferred and role=='ppo' and prompt_ok and not spec.get('require_reference',False):
+        return ('columns',requested)
 
     suggestion = ('; plausible mappings: ' + ', '.join(f'{a}/{b}' for a,b in inferred)
                   if inferred else '')
@@ -186,10 +191,10 @@ class HFRowCycle:
         self.spec=dict(spec)
         self.role=role
         if dataset_factory is None:
-            try:from datasets import load_dataset
-            except ImportError as exc:
-                raise HFMixedDatasetError('Install huggingface datasets for SFT/PPO Hub streaming') from exc
-            dataset_factory=load_dataset
+            from .hf_datasets import _datasets_package
+            try:dataset_factory=_datasets_package().load_dataset
+            except (ImportError,RuntimeError) as exc:
+                raise HFMixedDatasetError('Install huggingface datasets>=4 for safe SFT/PPO Hub streaming') from exc
         self._factory=dataset_factory
         self._resolved_mapping=None
         self._peeked=_EMPTY
@@ -200,8 +205,12 @@ class HFRowCycle:
         # HF Datasets no longer runs remote dataset loading scripts. We never
         # set trust_remote_code=True and do not execute Hub-provided Python.
         try:
-            self._dataset=self._factory(s['repo'],name=s['config'],split=s['split'],
-                                        revision=s['revision'],streaming=True)
+            all_splits=s['split']==ALL_SPLITS
+            loaded=self._factory(s['repo'],name=s['config'],
+                                 split=None if all_splits else s['split'],
+                                 revision=s['revision'],streaming=True)
+            # Never interpret __all__ as a Hugging Face split name.
+            self._dataset=(AllSplitStream(loaded,seed=42) if all_splits else loaded)
             self._rows=iter(self._dataset)
         except Exception as exc:
             raise HFMixedDatasetError(f"Cannot stream {self.role} Hub dataset {s['repo']} at pinned SHA: {exc}") from exc
@@ -235,7 +244,7 @@ class HFRowCycle:
         try:
             value=_field(row,fields[1])
         except HFMixedDatasetError:
-            if self.role=='ppo':return result  # Valid only for an external RM.
+            if self.role=='ppo' and not self.spec.get('require_reference',False):return result  # External RM only in trainer.
             raise
         result[other]=_text(value,other)
         if self.role=='sft' and self.spec.get('require_rejected',False):

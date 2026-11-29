@@ -61,7 +61,7 @@ def test_ppo_external_reward_allows_prompt_only_but_ground_truth_does_not(monkey
     import patchlib.mixed_learning_v65 as mixed
     orig=mixed.HFRowCycle
     monkeypatch.setattr(mixed,'HFRowCycle',lambda spec,role:orig(spec,role,dataset_factory=factory([{'question':'Q'}])))
-    args=make_args(tmp_path,ppo_hf_repo='org/data',ppo_hf_revision=REV,
+    args=make_args(tmp_path,ppo_hf_repo='org/data',ppo_hf_revision=REV,ppo_hf_split='train',
                    ppo_reward='token_match',sft_weight=0.,pt_weight=0.)
     with pytest.raises(MixedLearningError,match='before Reward/Critic model loading.*reference'):
         MixedObjectiveTrainer(args,ToyTokenizer())
@@ -73,8 +73,8 @@ def test_bad_sft_dataset_fails_before_reward_and_critic_download(monkeypatch,tmp
     monkeypatch.setattr(mixed,'HFRowCycle',lambda spec,role:original(spec,role,dataset_factory=factory([{'wrong':'data'}] if role=='sft' else [{'prompt':'Q'}])))
     called=[]
     monkeypatch.setattr(reward,'HFRewardScorer',lambda args:called.append('reward'))
-    args=make_args(tmp_path,sft_hf_repo='org/sft',sft_hf_revision=REV,
-                   ppo_hf_repo='org/ppo',ppo_hf_revision=REV,
+    args=make_args(tmp_path,sft_hf_repo='org/sft',sft_hf_revision=REV,sft_hf_split='train',
+                   ppo_hf_repo='org/ppo',ppo_hf_revision=REV,ppo_hf_split='train',
                    ppo_reward='hf_model',reward_model_id='org/reward',reward_model_revision='b'*40,
                    reward_model_loader='sequence_classification',reward_model_output='logits',
                    reward_model_format='plain',reward_model_index=0,

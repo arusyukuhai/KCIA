@@ -58,8 +58,19 @@ class QuantizedLoHaLinear(nn.Module):
         else:self.register_parameter('bias',None)
     def forward(self,x):
         base=unpack_int4(self.packed_base,self.scales,self.shape,self.group_size,x.device,x.dtype)
+        bias=self.bias.to(x.dtype) if self.bias is not None else None
+        # The 4-bit base still requires unpacking in this pure PyTorch
+        # backend. Avoid allocating another dense LoHA delta for small
+        # float32 token batches; high-token/mixed precision stays legacy.
+        if (x.dtype == torch.float32 and len(self.shape) == 2 and
+                not self.adapter.dense and
+                not torch.is_autocast_enabled() and
+                x.numel()//self.shape[1] *
+                (self.adapter.rank**2 if self.adapter.kind=='loha' else self.adapter.rank) *
+                sum(self.shape) <= 2 * math.prod(self.shape)):
+            return F.linear(x,base,bias) + self.adapter.linear_update(x)
         delta=self.adapter.delta().to(x.dtype)
-        return F.linear(x,base+delta,self.bias.to(x.dtype) if self.bias is not None else None)
+        return F.linear(x,base+delta,bias)
     @property
     def storage_bytes(self):return self.packed_base.numel()+self.scales.numel()*self.scales.element_size()
 

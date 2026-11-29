@@ -11,10 +11,14 @@ class JsonlCycle:
         self.path=Path(path)
         self.file=self.path.open('r',encoding='utf8')
         self.line_number=0
-        self.file.seek(0,2)
-        if self.file.tell()==0:
-            raise MixedLearningError(f'{path}: empty dataset')
-        self.file.seek(0)
+        try:
+            self.file.seek(0,2)
+            if self.file.tell()==0:
+                raise MixedLearningError(f'{path}: empty dataset')
+            self.file.seek(0)
+        except BaseException:
+            self.file.close()
+            raise
 
     def next(self):
         attempts=0

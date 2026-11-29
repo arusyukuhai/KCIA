@@ -53,7 +53,19 @@ def test_reinit_at_exact_signed_event_boundary_and_replay(tmp_path):
     first_factors=[p.clone() for p in a.adapter.trainable_parameters()]
     step(a,opt)
     before_refresh=output(a)
+    # The live training optimizer is NOT recreated at the factor refresh.
+    # AdamW moment tensors and step counters must survive unchanged.
+    preserved={p: {key:(value.clone() if isinstance(value,torch.Tensor) else value)
+                   for key,value in opt.state[p].items()}
+               for p in a.adapter.trainable_parameters()}
     e2=a.seal_local(1)
+    for param,state in preserved.items():
+        assert set(opt.state[param])==set(state)
+        for key,value in state.items():
+            if isinstance(value,torch.Tensor):
+                torch.testing.assert_close(opt.state[param][key],value)
+            else:
+                assert opt.state[param][key]==value
     assert output(a).allclose(before_refresh,atol=1e-5,rtol=1e-5)
     assert not all(torch.equal(x,p) for x,p in zip(first_factors,a.adapter.trainable_parameters()))
     for group in a.adapter.groups:
@@ -66,11 +78,11 @@ def test_reinit_at_exact_signed_event_boundary_and_replay(tmp_path):
     for x,y in zip(output(a).flatten(),output(observer).flatten()):
         torch.testing.assert_close(x,y,rtol=1e-5,atol=1e-5)
     assert not observer.ingest(e2)
-    # A new optimizer starts with NO obsolete moments; subsequent event uses
-    # new anchored factors and does not resend previously learned deltas.
-    opt=opt_for(a)
-    assert not opt.state
+    # The optimizer retains the exact same parameter objects/moments as the
+    # signed factor reset moves the local factors to a fresh coordinate basis.
+    step_counts={p:float(opt.state[p]['step']) for p in a.adapter.trainable_parameters()}
     step(a,opt)
+    assert all(float(opt.state[p]['step'])==count+1 for p,count in step_counts.items())
     e3=a.seal_local(1)
     assert observer.ingest(e3)
     torch.testing.assert_close(output(a),output(observer),rtol=1e-5,atol=1e-5)

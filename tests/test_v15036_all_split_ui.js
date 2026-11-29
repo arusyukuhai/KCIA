@@ -1,0 +1,27 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const dir=path.join(__dirname,'../web');
+const html=fs.readFileSync(path.join(dir,'desktop_webview.html'),'utf8');
+for(const id of ['newPtSplit','split','mixSftHfSplitChoice','mixPpoHfSplitChoice'])
+ assert.match(html,new RegExp('<select id="'+id+'"[^>]*><option value="__all__">'));
+for(const id of ['newPtSplitManual','datasetSplitManual'])assert.ok(html.includes(`id="${id}"`));
+assert.ok(!html.includes('train (未確認)'));
+const source=fs.readFileSync(path.join(dir,'desktop_webview.js'),'utf8');
+const begin=source.indexOf('const ALL_HF_SPLITS=');const end=source.indexOf('const mixedSplitVariants=',begin);
+assert.ok(begin>0&&end>begin);
+const nodes=new Map();
+const ctx={create:()=>({value:'',textContent:''}),$:id=>{if(!nodes.has(id))nodes.set(id,{value:'',replaceChildren(...children){this.options=children;}});return nodes.get(id)},get:id=>nodes.get(id)?.value};
+vm.runInNewContext(source.slice(begin,end)+`\nthis.update=updateSplitChoices;this.selectedPtSplit=selectedPtSplit;`,ctx);
+ctx.update('newPtSplit',Array.from({length:10},(_,i)=>`train_${String(i+1).padStart(2,'0')}`),'__all__');
+assert.equal(nodes.get('newPtSplit').value,'__all__');
+assert.equal(nodes.get('newPtSplit').options.length,11);
+ctx.update('newPtSplit',['train_01','train_02'],'train_02');
+assert.equal(nodes.get('newPtSplit').value,'train_02');
+ctx.update('newPtSplit',[],'__all__');
+assert.equal(nodes.get('newPtSplit').options.length,1);
+assert.equal(nodes.get('newPtSplit').value,'__all__');
+nodes.set('newPtSplitManual',{value:'train_custom'});
+assert.equal(ctx.selectedPtSplit('newPtSplit','newPtSplitManual'),'train_custom');
+assert.ok(source.includes("split:selectedPtSplit('newPtSplit','newPtSplitManual')"));
+assert.ok(source.includes("split:selectedPtSplit('split','datasetSplitManual')"));
+console.log('PASS: all split default + picker + manual fallback');

@@ -25,6 +25,7 @@ class DesktopController:
         self.logfile = None
         self.log_handle = None
         self.stop_requested = False
+        self.live_eval = None
 
     @staticmethod
     def create_manifest(model: str, revision: str, task: str, sources: list,
@@ -44,7 +45,7 @@ class DesktopController:
     @staticmethod
     def build_command(*,room,model,revision,base,manifest,ws,task,kind,rank,journal,auto_state=False,room_public=False,optimizer='adamw',reinit_every=20,
                       initialization=None,initial_seed=None,lr=1e-4,local_steps=4,max_length=64,
-                      wide_lora_rank=4,peers=None,rounds=200,telemetry_file=None,journal_sync="full",push_fanout=2,
+                      wide_lora_rank=4,peers=None,rounds=0,telemetry_file=None,journal_sync="full",push_fanout=2,
                       shard_state_manifest=None,shard_store=None,max_state_gb=32,
                       max_journal_gb=4,streaming_base=False,stream_chunk_mib=8,
                       disk_cache_fraction=.6,pause_file=None,snapshot_request_file=None,
@@ -52,7 +53,11 @@ class DesktopController:
                       mixed_options=None,mixed_policy=None,critic_state_dir=None,
                       device='auto',min_publish_steps=0,snapshot_priority=None,turn_transport=None,relay_only=None,shard_mb=None,
                       auto_model_cadence=False,peer_pt_sources_file=None,
-                      bandit_wire_cost=.08):
+                      bandit_wire_cost=.08,
+                      partial_loha_fraction=1.0,staleness_half_life_events=0.0,diloco_inner_steps=0,
+                      resource_cpu_threads=4,resource_max_memory_gib=0.,
+                      resource_gpu_fraction=.8,resource_train_minutes=0.,
+                      max_global_delta_rms=1.0):
         from .room_manifest import load_manifest
         if device not in ('auto','cpu','cuda','mps'):
             raise ValueError('Unsupported local compute device')
@@ -137,9 +142,20 @@ class DesktopController:
             raise ValueError('relay_only must be boolean')
         if shard_mb is not None and (type(shard_mb) is not int or not 1 <= shard_mb <= 64):
             raise ValueError('shard_mb must be 1..64')
+        import math
+        if (isinstance(partial_loha_fraction,bool) or
+                not isinstance(partial_loha_fraction,(float,int)) or
+                not math.isfinite(partial_loha_fraction) or not 0 < partial_loha_fraction <= 1):
+            raise ValueError('partial LoHA fraction must be in (0,1]')
+        if (isinstance(staleness_half_life_events,bool) or
+                not isinstance(staleness_half_life_events,(float,int)) or
+                not math.isfinite(staleness_half_life_events) or not 0 <= staleness_half_life_events <= 100000):
+            raise ValueError('staleness half-life must be in [0,100000]')
+        if type(diloco_inner_steps) is not int or not 0 <= diloco_inner_steps <= 8192:
+            raise ValueError('diloco inner steps must be in [0,8192]')
         if type(max_length) is not int or not 8 <= max_length <= 8192:
             raise ValueError('max_length must be 8..8192')
-        if desc.get('adapter',{}).get('target_scope') == 'universal' and optimizer == 'lora-muon':
+        if desc.get('adapter',{}).get('target_scope') in ('universal','architecture') and optimizer == 'lora-muon':
             raise ValueError('universal multi-dimensional adapter requires AdamW, not matrix-only LoRA-Muon')
         if optimizer not in ('adamw','lora-muon') or (optimizer=='lora-muon' and kind!='lora'):
             raise ValueError('LoRA-Muon requires LoRA factorization')
@@ -167,10 +183,16 @@ class DesktopController:
                     desc.get('adapter',{}).get('target_scope','auto')),
                 '--init-style','balanced' if kind=='loha' else 'legacy',
                 '--lr',str(0.01 if optimizer=='lora-muon' else lr),
-                '--local-steps',str(local_steps),'--max-length',str(max_length),
+                '--local-steps',str(local_steps),
+                '--partial-loha-fraction',str(partial_loha_fraction),
+                '--staleness-half-life-events',str(staleness_half_life_events),
+                '--diloco-inner-steps',str(diloco_inner_steps),'--max-length',str(max_length),
                 '--device',device,
                 '--journal',str(journal),'--journal-sync',journal_sync,'--rounds',str(rounds),
                 '--working-save-every','10','--durable-every','0',
+                # v15043: a 512 MiB journal reserve still protects durable
+                # signed writes; full snapshots have independent size checks.
+                '--min-free-disk-mib','512',
                 '--max-state-gb',str(max_state_gb),'--max-journal-gb',str(max_journal_gb)] + (['--generation-auto-v88'] if 'generation' in desc else []) + (['--shard-state-manifest',str(shard_state_manifest),'--shard-store',str(shard_store),'--shard-mb','16'] if shard_state_manifest is not None else []) + (['--telemetry-file',str(telemetry_file)] if telemetry_file is not None else []) + (['--sharded-base-manifest',str(sharded_base_manifest),
                   '--sharded-base-store',str(sharded_base_store)] if sharded_base_manifest else
                  (['--state-base',str(base)] if not streaming_base else [
@@ -178,6 +200,8 @@ class DesktopController:
                   '--stream-chunk-mib',str(stream_chunk_mib),
                   '--disk-cache-fraction',str(disk_cache_fraction),
                   '--streaming-scratch-dir',str((Path(shard_store) if shard_store is not None else Path(journal).parent / (Path(journal).stem + '-streaming')) / '.temporary-streaming-pages')])) + (['--auto-state'] if auto_state else []) + (['--swarm-pause-file',str(pause_file)] if pause_file is not None else []) + (['--eval-snapshot-request-file',str(snapshot_request_file)] if snapshot_request_file is not None else []) + (['--room-public'] if room_public else []) + (['--hf-shuffle-buffer',str(int(os.environ['KCIA_HF_SHUFFLE_BUFFER']))] if os.environ.get('KCIA_HF_SHUFFLE_BUFFER','').isdigit() else [])
+        if os.environ.get('KCIA_DELTA_FIRST_LIVE')=='1' and 'generation' in desc:
+            command += ['--generation-v2-trainer','--generation-v2-delta-first']
         if min_publish_steps:
             command += ['--min-publish-steps',str(min_publish_steps)]
         if not isinstance(bandit_wire_cost,(int,float)) or isinstance(bandit_wire_cost,bool):
@@ -185,6 +209,16 @@ class DesktopController:
         import math
         if not math.isfinite(bandit_wire_cost) or not 0 <= bandit_wire_cost <= 10:
             raise ValueError('bandit_wire_cost must be in [0,10]')
+        from .participant_resources import ResourcePolicy
+        ResourcePolicy(resource_cpu_threads,resource_max_memory_gib,
+                       resource_gpu_fraction,0.)
+        if isinstance(max_global_delta_rms,bool) or not isinstance(max_global_delta_rms,(float,int)) or not math.isfinite(max_global_delta_rms) or not 0 < max_global_delta_rms <= 10:
+            raise ValueError('max_global_delta_rms must be in (0,10]')
+        command += ['--resource-cpu-threads',str(resource_cpu_threads),
+                    '--resource-max-memory-gib',str(resource_max_memory_gib),
+                    '--resource-gpu-fraction',str(resource_gpu_fraction),
+                    '--resource-train-minutes','0',
+                    '--max-global-delta-rms',str(max_global_delta_rms)]
         if auto_model_cadence:
             command += ['--auto-model-cadence','--cost-bandit',
                         '--bandit-wire-cost',str(float(bandit_wire_cost)),
@@ -204,6 +238,14 @@ class DesktopController:
                 command[command.index('--shard-mb')+1]=str(shard_mb)
             else:
                 command += ['--shard-mb',str(shard_mb)]
+        # v150.46 opt-in for desktop launches. External volumes only: a
+        # local archive of the live full checkpoint increases disk pressure.
+        delta_root=os.environ.get('KCIA_LIVE_DELTA_ARCHIVE_DIR','').strip()
+        if delta_root:
+            archive_path=Path(delta_root).expanduser()
+            if archive_path.is_symlink() or not archive_path.is_dir():
+                raise ValueError('KCIA_LIVE_DELTA_ARCHIVE_DIR must be an existing non-symlink directory')
+            command += ['--live-delta-archive-dir',str(archive_path)]
         if mixed_options and mixed_options.get('enabled'):
             from .mix_gui_v66 import command_options
             command.extend(command_options(mixed_options,state_dir=critic_state_dir))
@@ -222,6 +264,9 @@ class DesktopController:
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError('previous peer is still stopping; retry after it exits; '
                                    'do not kill the process and lose an unpublished LoHa block') from exc
+        if self.live_eval is not None:
+            self.live_eval.close()
+            self.live_eval = None
         if self.log_handle is not None:
             self.log_handle.close()
             self.log_handle = None
@@ -229,8 +274,9 @@ class DesktopController:
         self.logfile=Path(logfile).resolve()
         self.logfile.parent.mkdir(parents=True,exist_ok=True)
         self._cap_disposable_log()
-        fd=os.open(self.logfile,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        fd=os.open(self.logfile,os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,'O_NOFOLLOW',0),0o600)
         self.log_handle=os.fdopen(fd,'ab',buffering=0)
+        parent_sock = child_sock = None
         try:
             # Two simultaneous training windows must not starve the WebView.
             # Limits apply to the CHILD only; the UI keeps its own CPU budget.
@@ -240,6 +286,9 @@ class DesktopController:
             from .mps_launch_v108 import launch_environment
             env=launch_environment(command,env)
             threads=max(1,min(4,(os.cpu_count() or 4)//4))
+            if '--resource-cpu-threads' in command:
+                index=command.index('--resource-cpu-threads')
+                threads=max(1,min(64,int(command[index+1])))
             if os.environ.get('KCIA_WORKER_THREADS','').isdigit():
                 threads=max(1,min(64,int(os.environ['KCIA_WORKER_THREADS'])))
             for name in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS',
@@ -251,9 +300,20 @@ class DesktopController:
             env['KCIA_GUI_PARENT_PID'] = str(os.getpid())
             # Give the trainer its own process session on POSIX. Closing the
             # WebView/terminal must not SIGHUP a multi-GB checkpoint export.
+            launch_options = {}
+            env.pop('KCIA_LIVE_EVAL_FD', None)
+            if os.name == 'posix' and '--eval-snapshot-request-file' in command:
+                import socket
+                from .live_eval import LiveEvalClient
+                parent_sock, child_sock = socket.socketpair()
+                env['KCIA_LIVE_EVAL_FD'] = str(child_sock.fileno())
+                launch_options['pass_fds'] = (child_sock.fileno(),)
             self.proc=subprocess.Popen(command,cwd=ROOT,env=env,
                        stdout=self.log_handle,stderr=subprocess.STDOUT,
-                       start_new_session=(os.name == 'posix'))
+                       start_new_session=(os.name == 'posix'), **launch_options)
+            if parent_sock is not None:
+                self.live_eval = LiveEvalClient(parent_sock)
+                parent_sock = None
             # Deprioritize heavy worker compared to native Cocoa/WebKit UI.
             if hasattr(os,'setpriority') and hasattr(os,'PRIO_PROCESS'):
                 try: os.setpriority(os.PRIO_PROCESS,self.proc.pid,10)
@@ -261,12 +321,17 @@ class DesktopController:
         except BaseException:
             self.log_handle.close()
             raise
+        finally:
+            if parent_sock is not None: parent_sock.close()
+            if child_sock is not None: child_sock.close()
         return self.proc.pid
 
     def status(self):
         return self.proc is not None and self.proc.poll() is None
 
     def stop(self, wait=False):
+        if self.live_eval is not None:
+            self.live_eval.cancel()
         if self.status():
             # Do not emit repeated TERM signals while one cleanup is already
             # under way. This is idempotent under rapid GUI stop/restart clicks.
@@ -281,6 +346,10 @@ class DesktopController:
                     raise RuntimeError('training has not stopped after 30s; check logs; peer profile remains locked')
         if self.log_handle:
             self.log_handle.flush()
+            if not self.status():
+                self.log_handle.close()
+                self.log_handle = None
+                self._cap_disposable_log()
 
     def _cap_disposable_log(self):
         """Prevent unbounded GUI stderr/stdout logs while child keeps O_APPEND.
@@ -289,23 +358,16 @@ class DesktopController:
         are wholly separate. ftruncate keeps the live child's file descriptor
         valid, unlike renaming the file while the child is running.
         """
-        if self.logfile is None or self.logfile.is_symlink():
-            return
-        try:
-            if self.logfile.stat().st_size > 32 * 1024 * 1024:
-                with self.logfile.open('r+b') as fh:
-                    fh.truncate(0)
-        except OSError:
-            pass  # Logging is best effort; never disrupt the training worker.
+        from .diagnostic_files import cap_log
+        cap_log(self.logfile)
 
     def tail(self, max_bytes=10000):
+        from .diagnostic_files import log_tail
+        # Capture the diagnostic tail BEFORE truncation.
+        result = log_tail(self.logfile, max_bytes)
         self._cap_disposable_log()
-        if self.logfile is None or not self.logfile.exists():
-            return ''
-        with self.logfile.open('rb') as f:
-            f.seek(0,2)
-            f.seek(max(0,f.tell()-max_bytes))
-            return f.read(max_bytes).decode('utf8','replace')
+        return result
+
 
 
 class FederatedDesktop:

@@ -25,9 +25,9 @@ const translations = {
     searchHF:'Hugging Faceでデータセットを探す',searchToStart:'公開Hugging Face Hubを検索してください。',
     hubCatalog:'Hugging Face 公開カタログ',attachedDatasets:'モデルに追加するデータセット',datasetRepo:'リポジトリ',
     weight:'混合ウェイト',columnMap:'列マッピング（例 text=text）',addDataset:'＋ データセットを追加',
-    evalIntro:'学習済み重みから実際に推論します。',trainedEval:'学習済みモデル',evalScope:'使用する重み',captureSnapshot:'現在の重みを保存',baseOnly:'初期重み（手動選択）',currentModel:'モデル',
+    evalIntro:'学習済み重みから実際に推論します。',trainedEval:'学習中のモデル（優先）／保存済み',savedEval:'保存済みCheckpointのみ',evalScope:'使用する重み',captureSnapshot:'現在の重みを保存',baseOnly:'初期重み（手動選択）',currentModel:'モデル',
     prompt:'プロンプト',precision:'精度 / 量子化',maxTokens:'生成最大トークン',generate:'▶ 推論',cancel:'中止',
-    evalDisclaimer:'実効重みのチェックポイントを検証して読み込みます。量子化には一時ディスクが必要になる場合があります。',
+    evalDisclaimer:'学習中の同一モデルなら追加の重み保存は不要。保存済み重みや量子化を明示的に使用する場合はディスク領域が必要です。',
     output:'出力',networkIntro:'この端末から現在確認できるWebRTC接続だけを可視化します。',
     connections:'現在の接続',localView:'この端末が接続したWANピア（全体図ではありません）',
     networkTelemetry:'ネットワーク統計',connectedPeers:'接続中ピア',duplicates:'重複イベント',
@@ -79,9 +79,9 @@ const translations = {
     searchHF:'Search Hugging Face datasets',searchToStart:'Search the public Hugging Face Hub to begin.',
     hubCatalog:'Hugging Face catalog',attachedDatasets:'DATASETS ATTACHED TO DRAFT',datasetRepo:'Repository',
     weight:'Mix weight',columnMap:'Column mapping (e.g. text=text)',addDataset:'＋ Add dataset',
-    evalIntro:'Generate from the actual trained KCIA checkpoint.',trainedEval:'TRAINED CHECKPOINT',evalScope:'WEIGHTS SOURCE',captureSnapshot:'Save current weights',baseOnly:'Original HF base (explicit)',currentModel:'CURRENT MODEL',
+    evalIntro:'Generate from the live trained model or a saved checkpoint.',trainedEval:'LIVE MODEL / SAVED WEIGHTS',savedEval:'SAVED CHECKPOINT ONLY',evalScope:'WEIGHTS SOURCE',captureSnapshot:'Save current weights',baseOnly:'Original HF base (explicit)',currentModel:'CURRENT MODEL',
     prompt:'PROMPT',precision:'PRECISION / QUANTIZATION',maxTokens:'MAX NEW TOKENS',generate:'▶ Generate',cancel:'Cancel',
-    evalDisclaimer:'Verified effective-weight shards are loaded. Quantization may need substantial temporary disk space.',
+    evalDisclaimer:'Live inference needs no additional weight export. Saved checkpoints or quantized inference may require disk space.',
     output:'OUTPUT',networkIntro:'Visualize real WebRTC links observable from this local peer.',
     connections:'LIVE CONNECTIONS',localView:'WAN peers seen by this device (not global topology)',
     networkTelemetry:'NETWORK TELEMETRY',connectedPeers:'Connected peers',duplicates:'Duplicate events',
@@ -112,8 +112,8 @@ const translations = {
   }
 };
 let lang='ja';let currentTab='models';let sources=[];let codePath='';let models=[];
-let selected=null;let activatedRoom=null;let selectedByUser=false;let modelPage=0;let datasetsPage=0;let hubResults=[];let run={running:false};
-let capabilities={};let latestTelemetry=[];let chartTelemetry=[];let lastHistoryFetch=0;let historyPending=false;let historyVersion=0;let startup=false;let lastLog='';let autoPlan=null;let autoPlanRequest=0;
+let selected=null;let activatedRoom=null;let selectedByUser=false;let startupPreferredRoom=null;let bootPromise=null;let modelPage=0;let datasetsPage=0;let hubResults=[];let run={running:false};
+let capabilities={};let latestTelemetry=[];let chartTelemetry=[];let chartHistoryAxis="steps";let lastHistoryFetch=0;let historyPending=false;let historyVersion=0;let startup=false;let lastLog='';let autoPlan=null;let autoPlanRequest=0;
 // Keep bounded per-model metadata across room-list refreshes; multiple rooms
 // can pin the same HF revision. Without this, every redraw repeats expensive
 // Hub requests and ties up pywebview RPC worker threads.
@@ -199,17 +199,34 @@ $('connectNetwork').addEventListener('click',safe('Network',async()=>{
 function get(id){return String($(id).value||'').trim();}
 const routes=Object.freeze({defaults:'defaults',newRoom:'new_room',setNetwork:'configure_network',setTrainingPrefs:'configure_training',probeNetwork:'probe_network',save:'save_room',join:'join_room',register:'register_room',
   publicModels:'list_rooms',localModels:'local_models',select:'select_model',compat:'model_compatibility',
-  mixedSettings:'mixed_settings',peerPtSettings:'peer_pt_settings',pickMixFile:'pick_training_file',
-  mixPinDataset:'pin_mixed_dataset',mixProbeDataset:'probe_mixed_dataset',hubDiscover:'discover_hub_assets',rewardSearch:'search_reward_models',rewardInspect:'inspect_reward_model',device:'device_capabilities',datasets:'search_datasets',inspect:'inspect_dataset',plan:'recommend_training',code:'register_code',start:'start_training',
+  mixedSettings:'mixed_settings',peerPtSettings:'peer_pt_settings',peerData:'peer_dataset_settings',savePeerData:'save_peer_datasets',pickMixFile:'pick_training_file',
+  mixPinDataset:'pin_mixed_dataset',mixProbeDataset:'probe_mixed_dataset',hubDiscover:'discover_hub_assets',rewardSearch:'search_reward_models',rewardInspect:'inspect_reward_model',device:'device_capabilities',datasets:'search_datasets',inspect:'inspect_dataset',preflightDatasets:'preflight_datasets',preflightTrain:'preflight_training',plan:'recommend_training',code:'register_code',start:'start_training',switch:'switch_training',
   status:'training_status',history:'training_history',pause:'stop_training',resume:'resume_training',disconnect:'disconnect_training',
   resetPreview:'preview_full_reset',resetRequest:'request_full_reset',
   open:'open_storage',paths:'storage_paths',copy:'copy_logs',saveLog:'save_logs',eval:'evaluate',evalStatus:'eval_status',cancelEval:'cancel_eval',evalCheckpoints:'available_checkpoints',captureSnapshot:'request_eval_snapshot',snapshotStatus:'eval_snapshot_status'});
 let bridgeWait;
 function ready(){return !!window.pywebview?.api&&typeof window.pywebview.api.defaults==='function';}
 async function waitBridge(){if(ready())return window.pywebview.api;if(bridgeWait)return bridgeWait;bridgeWait=new Promise((resolve,reject)=>{const started=Date.now();let timer=null;function check(){if(ready()){clearTimeout(timer);resolve(window.pywebview.api);return;}if(Date.now()-started>9000){reject(new Error(t('noBrowser')));return;}timer=setTimeout(check,110);}check();}).finally(()=>{bridgeWait=null;});return bridgeWait;}
+// A JS timeout cannot cancel a native Python RPC. Keep the underlying
+// polling request registered until it actually settles, not until timeout.
+const pollingRoutes=new Set(['status','history','evalStatus','evalCheckpoints','snapshotStatus']);
+const pollingRPCs=new Map();
+function invokeRPC(bridge,name,action,payload){
+ if(!pollingRoutes.has(action))return Promise.resolve().then(()=>bridge[name](payload));
+ const key=JSON.stringify(payload),previous=pollingRPCs.get(action);
+ if(previous){
+   if(previous.key===key)return previous.promise;
+   return Promise.reject(Error('RPC busy: '+action));
+ }
+ const promise=Promise.resolve().then(()=>bridge[name](payload));
+ const entry={key,promise};pollingRPCs.set(action,entry);
+ const release=()=>{if(pollingRPCs.get(action)===entry)pollingRPCs.delete(action);};
+ promise.then(release,release);
+ return promise;
+}
 async function api(action,payload={}){const name=routes[action];if(!name)throw Error('Unknown RPC route');const bridge=await waitBridge();if(typeof bridge[name]!=='function')throw Error('Missing Python RPC: '+name);
-  const ms=(action==='publicModels')?7500:(action==='hubDiscover'||action==='datasets'||action==='inspect'||action==='plan'||action==='join'||action==='select'||action==='rewardSearch'||action==='rewardInspect'||action==='mixPinDataset')?16500:(action==='eval'||action==='captureSnapshot'||action==='mixProbeDataset')?45000:action==='status'?4500:10000;
-  let timer;try{return await Promise.race([Promise.resolve().then(()=>bridge[name](payload)),new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('RPC timeout: '+action)),ms))]);}finally{clearTimeout(timer);}}
+  const ms=(action==='preflightTrain'||action==='preflightDatasets')?30000:(action==='publicModels')?7500:(action==='hubDiscover'||action==='datasets'||action==='inspect'||action==='preflightTrain'||action==='preflightDatasets'||action==='plan'||action==='join'||action==='select'||action==='rewardSearch'||action==='rewardInspect'||action==='mixPinDataset')?16500:(action==='eval'||action==='captureSnapshot'||action==='mixProbeDataset')?45000:action==='switch'?75000:action==='status'?4500:action==='evalStatus'?20000:10000;
+  let timer;try{return await Promise.race([invokeRPC(bridge,name,action,payload),new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('RPC timeout: '+action)),ms))]);}finally{clearTimeout(timer);}}
 function safe(title,call){return async (...args)=>{try{return await call(...args);}catch(e){notify(title+': '+String(e.message||e),true);return null;}};}
 function create(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el;}
 // Status polling must not invalidate the whole DOM every 900ms if nothing
@@ -261,7 +278,7 @@ function drawModels(){const list=modelFiltered();const pages=Math.max(1,Math.cei
     const related=models.filter(x=>x.model===item.model&&x.revision===item.revision).length;
     const idText='ID '+String(item.room_id).slice(0,12)+' · '+(item.on_wan?t('remoteScope'):(item.wan_registered?t('registeredWan'):t('localScope')))+' · '+m(item.online)+' '+t('networkPeers')+(related>1?' · '+related+' distinct IDs':'');
     const idNode=create('small','',idText);idNode.title=String(item.room_id);card.append(idNode);
-    if(item.on_wan){
+    if(item.on_wan||item.wan_registered){
       const hasStats=Number.isFinite(Number(item.cumulative_participants)) &&
         item.cumulative_participants!=null && Number.isFinite(Number(item.training_seconds)) &&
         item.training_seconds!=null;
@@ -270,7 +287,7 @@ function drawModels(){const list=modelFiltered();const pages=Math.max(1,Math.cei
           '累計学習 '+formatTrainingHours(item.training_seconds)+' · ピア報告値'
         : '累計統計は未取得（シグナリングサーバーの更新が必要）'));
     }
-    const tags=create('div','tag-list');taglist(tags,item.datasets);card.append(tags);card.addEventListener('click',()=>{selected=item;selectedByUser=true;drawModels();drawSelection();void checkCompatibility(item);});root.append(card);
+    const tags=create('div','tag-list');taglist(tags,item.datasets);card.append(tags);card.addEventListener('click',()=>{selected=item;selectedByUser=true;historyVersion++;historyModel=item.room_id;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;drawModels();drawSelection();scheduleChartPaint(true);if(currentTab==='training')void refreshChartHistory(true).catch(()=>{});queueCompatibility(item);});root.append(card);
   }setPageControls('model',modelPage,pages,list.length);setText('modelsCounter',list.length);
   // Probe only the visible page, without blocking rendering or flooding the Hub.
   if(ready())for(const item of list.slice(modelPage*4,(modelPage+1)*4))queueCompatibility(item);}
@@ -281,13 +298,16 @@ function inviteUrl(ws,room){
   return u.toString();
 }
 function drawSelection(){const x=selected;
-  $('inviteLink').value=x?inviteUrl(get('ws'),x.room_id):'';setText('selectedModelTitle',x?x.model.split('/').pop(): '—');setText('selectedModelId',x?x.model:'—');setText('modelPeerCount',x?m(x.online):'—');setText('modelTask',x?.task||'causal-lm');setText('modelRevision',x?short(x.revision||'—',15):'—');setText('modelSize',x?.compatibility?.parameters?formatParams(x.compatibility.parameters):'—');taglist($('modelDatasets'),x?.datasets||[]);
+  $('inviteLink').value=x?inviteUrl(get('ws'),x.room_id):'';setText('selectedModelTitle',x?x.model.split('/').pop(): '—');setText('selectedModelId',x?x.model:'—');setText('modelPeerCount',x?m(x.online):'—');setText('modelCumulativePeers',x&&x.cumulative_participants!=null&&Number.isFinite(Number(x.cumulative_participants))?Math.trunc(roomMetric(x,'cumulative_participants')).toLocaleString()+' ピア':'未取得');setText('modelCumulativeTraining',x&&x.training_seconds!=null&&Number.isFinite(Number(x.training_seconds))?formatTrainingHours(x.training_seconds):'未取得');setText('modelTask',x?.task||'causal-lm');setText('modelRevision',x?short(x.revision||'—',15):'—');setText('modelSize',x?.compatibility?.parameters?formatParams(x.compatibility.parameters):'—');taglist($('modelDatasets'),x?.datasets||[]);
+  drawSelectionMetrics();
+  const cap=x?.compatibility;const badge=$('modelCompatibility');badge.textContent=compatName(cap);badge.className='pill '+statusClass(cap?.status);setText('compatibilityReason',cap?.reason||t('unknownModel'));$('selectModel').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';$('modelTrain').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';}
+function drawSelectionMetrics(){const x=selected;
   // Telemetry belongs to the active room, never to an arbitrary selected card.
   const sample=x?.room_id===run.model_id?latestTelemetry.at(-1):null;
   const lastLoss=sample?.loss,lastAccuracy=sample?.accuracy;
   setText('modelCurrentLoss',lastLoss!=null&&Number.isFinite(Number(lastLoss))?Number(lastLoss).toFixed(4):'—');
   setText('modelCurrentAccuracy',lastAccuracy!=null&&Number.isFinite(Number(lastAccuracy))?(100*Number(lastAccuracy)).toFixed(2)+'%':'—');
-  const cap=x?.compatibility;const badge=$('modelCompatibility');badge.textContent=compatName(cap);badge.className='pill '+statusClass(cap?.status);setText('compatibilityReason',cap?.reason||t('unknownModel'));$('selectModel').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';$('modelTrain').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';}
+}
 function formatParams(v){return v>=1e9?(v/1e9).toFixed(1)+'B':v>=1e6?(v/1e6).toFixed(0)+'M':String(v);}
 function queueCompatibility(item){
  if(!item||item.compatibility)return;
@@ -317,15 +337,27 @@ let cachedLocalRooms=[], cachedPublicRooms=[];
 function updateModelDirectory(){
  const map=new Map();
  for(const x of cachedPublicRooms)map.set(x.room_id,{...x,local:false,on_wan:true,wan_registered:true});
- for(const x of cachedLocalRooms){const prev=map.get(x.room_id);map.set(x.room_id,{...prev,...x,online:prev?.online||0,on_wan:!!prev?.on_wan,wan_registered:!!prev?.on_wan||!!x.wan_registered,local:true});}
+ for(const x of cachedLocalRooms){const prev=map.get(x.room_id);map.set(x.room_id,{...prev,...x,cumulative_participants:prev?.cumulative_participants??x.cumulative_participants,training_seconds:prev?.training_seconds??x.training_seconds,online:prev?.online||0,on_wan:!!prev?.on_wan,wan_registered:!!prev?.on_wan||!!x.wan_registered,local:true});}
  // Do not lose online information when an already-joined room exists locally.
  // Public WAN rooms are the primary directory; local-only rooms are debug.
- models=modelSorted(Array.from(map.values()).slice(0,250));
+ models=modelSorted(Array.from(map.values()));
+ if(models.length>250){
+   const pinned=models.find(x=>x.room_id===startupPreferredRoom&&x.local);
+   models=models.slice(0,250);
+   if(pinned&&!models.some(x=>x.room_id===pinned.room_id))models[249]=pinned;
+ }
  // Restore previous HF compatibility results before painting a refreshed page.
  for(const item of models){const hit=cachedCompatibility(compatibilityKey(item));if(hit)item.compatibility=hit;}
  if(selected)selected=models.find(x=>modelKey(x)===modelKey(selected))||null;
  // An old auto-restored local room must not override WAN-first discovery.
- if(!selectedByUser&&get('modelScope')==='public'){
+ // The previous training room wins over live popularity ranking until the
+ // user explicitly picks another model. WAN directory RPCs may return after
+ // local recovery and must never replace the restored training selection.
+ if(!selectedByUser&&startupPreferredRoom){
+   const remembered=models.find(x=>x.room_id===startupPreferredRoom&&x.local);
+   if(remembered)selected=remembered;
+ }
+ if(!selectedByUser&&!startupPreferredRoom&&get('modelScope')==='public'){
    selected=models.find(x=>x.on_wan)||models.find(x=>x.wan_registered)||null;
  }
  if(!selected&&models.length&&get('modelScope')!=='public')selected=models[0];
@@ -370,24 +402,39 @@ $('modelSort').addEventListener('change',()=>{
 $('modelPrev').addEventListener('click',()=>{modelPage=Math.max(0,modelPage-1);drawModels();});$('modelNext').addEventListener('click',()=>{modelPage++;drawModels();});
 function applyManifest(info,room){const v=info.manifest;if(!v?.model||!Array.isArray(v.datasets?.sources))throw Error('Invalid manifest');$('room').value=room;$('model').value=v.model.id;$('revision').value=v.model.revision;lastModelForRevision=v.model.id;$('task').value=v.model.architecture;if(v.adapter?.kind)$('kind').value=v.adapter.kind;$('adapterScope').value=v.adapter?.target_scope||'auto';$('creationMode').value=v.design?.mode==='code'?'code':v.design?.mode==='architecture'?'architecture':'weights';$('modelInitialization').value=v.design?'config':v.model.description==='kcia:random-tinystories-1m:v1'?'random':'pretrained';$('base').value='';syncCreationMode(false);$('seed').value=v.datasets.seed;$('codeUrl').value=v.code?.source||'';$('tokenizerModel').value=v.design?.tokenizer?.id||v.model.id;$('tokenizerRevision').value=v.design?.tokenizer?.revision||v.model.revision;sources=v.datasets.sources.map(s=>({...s,columns:{...s.columns}}));codePath='';$('codeEditor').value='';setText('codeStatus',v.code?.sha256?'SHA-256 '+v.code.sha256:'—');setText('fingerprint','SHA-256 '+info.sha256);drawSources();void refreshAutoPlan();}
 async function selectModel(){
-  if(!selected)throw Error(t('needSelect'));
-  // Allow selecting existing models even when this device can only relay.
-  // A later training attempt can independently report device incompatibility.
+  const entry=selected;
+  if(!entry)throw Error(t('needSelect'));
+  const room=entry.room_id;
+  // A WAN directory refresh can change object identity. Compare room IDs,
+  // and reject if the user switches to a different card during an async RPC.
   activatedRoom=null;
-  const result=await api('select',{room:selected.room_id,ws:get('ws')});
-  applyManifest(result,selected.room_id);
-  $('visibility').value=(selected.on_wan||selected.registered_public)?'public':'private';
-  await reloadMixed(selected.room_id);
-  await loadPeerPtSettings(selected.room_id);
+  const result=await api('select',{room,ws:get('ws')});
+  if(selected?.room_id!==room)throw Error('Model selection changed while loading; retry selection');
+  applyManifest(result,room);
+  $('visibility').value=(entry.on_wan||entry.registered_public||entry.wan_registered)?'public':'private';
+  peerDataState=null;peerSummary();
   if(result.local===false){
     // Selecting a PUBLIC model is an explicit JOIN of that existing room ID,
     // not authorization to mint a new room. Persist the server-pinned manifest.
-    const saved=await api('save',{...settingsPayload(),prevent_duplicate:false});
+    const saved=await api('save',{...settingsPayload(true),prevent_duplicate:false});
     if(saved.sha256!==result.sha256)throw Error('Imported model fingerprint changed; refusing to join');
     await refreshModels();
   }
-  activatedRoom=selected.room_id;
-  setText('evalModel',selected.model);notify(t('modelSelected'));
+  if(selected?.room_id!==room)throw Error('Model selection changed while loading; retry selection');
+  await reloadMixed(room);await loadPeerData(room);
+  if(selected?.room_id!==room)throw Error('Model selection changed while loading; retry selection');
+  activatedRoom=room;
+  // A selection changes the GRAPH target, not the still-running worker.
+  // Invalidate any old history request before it can paint over this room.
+  historyVersion++;historyModel=room;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;
+  scheduleChartPaint(true);
+  if(currentTab==='training')void refreshChartHistory(true).catch(()=>{});
+  setText('evalModel',entry.model);
+  if(!['causal-lm','seq2seq-lm'].includes(get('task')))$('evalMode').value='completion';
+  renderEvalChat();
+  notify(run.running&&run.model_id!==room
+    ? 'モデルを選択しました。Startを押すと前の学習を正常停止して切り替えます。'
+    : t('modelSelected'));
 }
 $('copyInvite').addEventListener('click',safe('Copy invite',async()=>{
   const link=$('inviteLink').value;
@@ -410,9 +457,9 @@ $('joinByInvite').addEventListener('click',safe('Join invitation',async()=>{
   $('ws').value=ws;$('networkMode').value=ws.startsWith('wss://')?'internet':'local';
   if(ws.startsWith('wss://'))previousRemoteWs=ws;
   updateWsNotice();applyManifest(loaded,room);
-  const saved=await api('save',{...settingsPayload(),prevent_duplicate:false});
+  const saved=await api('save',{...settingsPayload(true),prevent_duplicate:false});
   if(saved.sha256!==loaded.sha256)throw Error('Invitation descriptor fingerprint changed');
-  activatedRoom=room;await reloadMixed(room);await loadPeerPtSettings(room);await refreshModels().catch(()=>{});
+  activatedRoom=room;await reloadMixed(room);await loadPeerData(room);await refreshModels().catch(()=>{});
   selected=models.find(x=>x.room_id===room)||{room_id:room,model:loaded.manifest.model.id,revision:loaded.manifest.model.revision,datasets:loaded.manifest.datasets.sources.map(x=>x.repo),local:true,online:0};
   drawModels();drawSelection();notify('参加リンクからモデルを読み込みました');
 }));
@@ -431,7 +478,7 @@ $('model').addEventListener('change',()=>{
     $('trainStreamingBase').value='on';
   }
 });
-function settingsPayload(){return {room:get('room'),model:get('model'),revision:get('revision'),task:get('task'),ws:get('ws'),seed:Number(get('seed')),initialization:get('modelInitialization'),creation_mode:get('creationMode'),sources:sourcePayload(),code_path:codePath,code_url:get('codeUrl'),tokenizer_model:get('tokenizerModel'),tokenizer_revision:get('tokenizerRevision'),adapter_kind:get('kind'),adapter_scope:get('adapterScope'),reinit_every:Number(get('trainReinitEvery')),mixed_training:mixedPayload()};}
+function settingsPayload(imported=false){return {room:get('room'),model:get('model'),revision:get('revision'),task:get('task'),ws:get('ws'),seed:Number(get('seed')),initialization:get('modelInitialization'),creation_mode:get('creationMode'),sources:sourcePayload(),code_path:codePath,code_url:get('codeUrl'),tokenizer_model:get('tokenizerModel'),tokenizer_revision:get('tokenizerRevision'),adapter_kind:get('kind'),adapter_scope:get('adapterScope'),reinit_every:Number(get('trainReinitEvery')),mixed_training:imported?{enabled:false}:(peerDataState?.room===get('room')&&peerDataState.room_mixed?peerDataState.room_mixed:mixedPayload())};}
 async function registerSavedModel(room, ws, roomPublic){
  try{
    const reg=await api('register',{room,ws,room_public:roomPublic});
@@ -444,9 +491,16 @@ async function registerSavedModel(room, ws, roomPublic){
  }
 }
 async function saveModel(){
- if(activatedRoom===get('room')||!get('room'))await prepareNewDraft();
+ // Repeated Create clicks must not silently mint another room ID. A new
+ // experiment is an explicit NEW MODEL action, never a side effect of Save.
+ if(activatedRoom&&activatedRoom===get('room'))
+   throw Error('このモデルは保存済みです。再開はMODELSから行ってください。新規実験はNEW MODELを開いて明示的に作成してください。');
+ if(!get('room'))await prepareNewDraft();
  if(!get('model'))throw Error('Hugging Faceモデルを指定するか「モデルを検索」から選択してください');
- if(!sources.length)throw Error('データセットがありません。「データセットを探す」で追加してください');
+  if(!sources.length)throw Error('PTデータセットを1件以上追加してください（ルームマニフェストは現在1〜12件のPTソースが必須です）。');
+  for(const source of sources)validateDatasetSpec(source);
+  // Catch incomplete optional objectives before registering code or writing a manifest.
+  mixedPayload();
  const code=get('creationMode')==='code'?$('codeEditor').value:'';
  if(code.trim()){
    const bytes=new TextEncoder().encode(code);
@@ -456,15 +510,19 @@ async function saveModel(){
    codePath=result.path;setText('codeStatus','SHA-256 '+result.sha256);
  }
  const data=settingsPayload();data.prevent_duplicate=true;data.allow_duplicate=$('allowDuplicateModel').checked;
+ // Do not freeze an invalid split into a shared, immutable room descriptor.
+ const preflight=await api('preflightDatasets',{sources:data.sources});
+ if(preflight.warnings?.length)notify('データセットの注意: '+preflight.warnings.join(' / '));
  const saved=await api('save',data);
  $('room').value=saved.room;setText('fingerprint','SHA-256 '+saved.sha256);
  selected={room_id:saved.room,model:data.model,revision:data.revision,datasets:sources.map(s=>s.repo),task:data.task,local:true,online:0};
- activatedRoom=saved.room;$('allowDuplicateModel').checked=false;
+ activatedRoom=saved.room;await loadPeerData(saved.room);$('allowDuplicateModel').checked=false;
  setText('newModelStatus','モデル設定保存済み · WAN登録待ち · ID '+saved.room.slice(0,12));
  notify(t('modelSaved')+' · '+data.model);
  // A disconnected VPS must not prevent local creation or block the UI for ten seconds.
  void registerSavedModel(saved.room,data.ws,get('visibility')==='public').then(reg=>{
-   setText('newModelStatus',reg?'WAN登録完了 · ID '+saved.room.slice(0,12):'WAN登録失敗・再試行可 · ID '+saved.room.slice(0,12));
+   if(activatedRoom===saved.room)
+     setText('newModelStatus',reg?'WAN登録完了 · ID '+saved.room.slice(0,12):'WAN登録失敗・再試行可 · ID '+saved.room.slice(0,12));
  });
  try{await refreshModels();}catch(e){notify('保存は成功しましたが一覧更新に失敗: '+String(e.message||e),true);}
  void refreshAutoPlan().catch(()=>{});
@@ -472,13 +530,16 @@ async function saveModel(){
 }
 let draftPromise=null;
 async function prepareNewDraft(){
-  peerPtSources=[];$('peerPtMode').value='room';updatePeerPtStatus();
+  peerPtSources=[];$('peerPtMode').value='room';updatePeerPtStatus();peerDataState=null;peerSummary();
   if(draftPromise)return draftPromise;
   draftPromise=(async()=>{
     const room=(await api('newRoom')).room;
     if(!/^[A-Za-z0-9_-]{24,64}$/.test(room))throw Error('Invalid generated room');
     $('room').value=room;
     mixedPinnedPolicy=null;applyMixed({enabled:false});$('trainReinitEvery').value='20';$('trainReinitEvery').readOnly=false;setText('trainAutoRefresh','20 publishes');
+    // A new room uses the upgraded architecture policy, even after loading a legacy room.
+    // applyManifest() above still restores legacy room scope verbatim on JOIN.
+    $('adapterScope').value='architecture';
     activatedRoom=null;selectedByUser=false;codePath='';setText('fingerprint','—');setText('newModelStatus','');
   })();
   try{await draftPromise;}finally{draftPromise=null;}
@@ -505,36 +566,218 @@ $('registerRoom').addEventListener('click',safe('Publish model',async()=>{
 }));
 $('pickDatasets').addEventListener('click',()=>navigate('datasets'));
 $('codeUpload').addEventListener('change',safe('Code',async()=>{const file=$('codeUpload').files[0];if(!file)return;if(file.size>256*1024)throw Error('Code is over 256KiB');$('codeEditor').value=await file.text();codePath='';}));
-function appendDataset(entry){
-  const opts={repo:String(entry.repo||'').trim(),revision:String(entry.revision||'main').trim(),config:String(entry.config||'').trim()||null,split:String(entry.split||'train').trim(),columns:entry.columns||{text:'text'},weight:Number(entry.weight)};
-  if(!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(opts.repo))throw Error('Dataset must use namespace/repository on Hugging Face');
-  if(!Number.isFinite(opts.weight)||opts.weight<=0||opts.weight>100)throw Error('Mix weight must be 0..100');
-  if(sources.some(s=>s.repo===opts.repo&&s.config===opts.config&&s.split===opts.split&&s.revision===opts.revision)){notify(t('datasetDuplicate'));return false;}
-  if(sources.length>=12)throw Error(t('datasetLimit'));
-  sources.push(opts);drawSources();notify(t('datasetAdded')+' · '+opts.repo);return true;
+// The same schema as room_manifest.validate_hf_sources: validate *before*
+// mutating the shared draft. The Hub inspection checks config/split metadata,
+// not the dataset's physical columns or training compatibility.
+const hfRepoPattern=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/;
+const hfPartPattern=/^[A-Za-z0-9_./:+-]{1,120}$/;
+const hfColumnPattern=/^[A-Za-z_][A-Za-z0-9_.-]{0,79}$/;
+function parseDatasetColumns(raw){
+ const columns=Object.create(null);
+ for(const part of String(raw||'').split(',')){
+   const pieces=part.split('=');
+   if(pieces.length!==2)throw Error('列マッピングは text=text または input=prompt,target=response 形式で指定してください');
+   const key=pieces[0].trim(),value=pieces[1].trim();
+   if(!hfColumnPattern.test(key)||!hfColumnPattern.test(value)||Object.hasOwn(columns,key))throw Error('列マッピングのキーまたは列名が不正です');
+   columns[key]=value;
+ }
+ const keys=Object.keys(columns).sort().join(',');
+ if(!['text','input,target','label,text'].includes(keys))throw Error('列は text / input+target / text+label の組み合わせのみ対応しています');
+ return columns;
 }
-function drawSources(){if($('mixPtDataset'))syncMixed();setText('draftCount',sources.length+' / 12');const root=$('draftDatasetCards');root.replaceChildren();if(!sources.length){root.append(create('div','empty',t('noDataset')));}sources.forEach((src,i)=>{const r=create('div','draft-row');const names=create('div','truncate');names.append(create('strong','',src.repo));names.append(create('div','tiny muted',src.split+' · ×'+src.weight));const del=create('button','', '×');del.setAttribute('aria-label','Remove dataset');del.addEventListener('click',()=>{sources.splice(i,1);drawSources();});r.append(names,del);root.append(r);});taglist($('newDatasetTags'),sources.map(s=>s.repo));}
-$('addDataset').addEventListener('click',safe('Dataset',async()=>{const cols={};for(const v of get('columns').split(',')){const x=v.split('=');if(x.length!==2)throw Error('Expected text=text');cols[x[0].trim()]=x[1].trim();}appendDataset({repo:get('repo'),config:get('config')||null,revision:get('ds_revision'),split:get('split'),weight:Number(get('weight')),columns:cols});}));
+function validateDatasetSpec(entry){
+ const opts={repo:String(entry.repo||'').trim(),revision:String(entry.revision??'main').trim(),config:String(entry.config||'').trim()||null,
+   split:String(entry.split??'__all__').trim(),columns:{...(entry.columns||{})},weight:Number(entry.weight)};
+ if(!hfRepoPattern.test(opts.repo))throw Error('Dataset repository は organization/name 形式にしてください');
+ for(const value of [opts.revision,opts.split,...(opts.config?[opts.config]:[])])
+   if(!hfPartPattern.test(value)||value.includes('..'))throw Error('Revision・Config・Split の形式が不正です');
+ if(!Number.isFinite(opts.weight)||opts.weight<=0||opts.weight>100)throw Error('混合ウェイトは 0 より大きく 100 以下にしてください');
+ opts.columns=parseDatasetColumns(Object.entries(opts.columns).map(([k,v])=>k+'='+v).join(','));
+ return opts;
+}
+const datasetIdentity=s=>[s.repo,s.revision,s.config||'',s.split].join('\0');
+function appendDataset(entry,editing=-1){
+ const opts=validateDatasetSpec(entry);
+ if(sources.some((s,i)=>i!==editing&&datasetIdentity(s)===datasetIdentity(opts)))throw Error(t('datasetDuplicate'));
+ if(editing<0&&sources.length>=12)throw Error(t('datasetLimit'));
+ if(editing>=0){if(editing>=sources.length)throw Error('編集対象のデータセットが見つかりません');sources[editing]=opts;}
+ else sources.push(opts);
+ drawSources();notify((editing>=0?'データセットを更新しました':t('datasetAdded'))+' · '+opts.repo);return true;
+}
+function recommendedPtVariant(variants){
+ if(!variants?.length)return null;
+ const configs=[...new Set(variants.map(v=>v.config))];
+ if(configs.length!==1)return null;
+ return variants.find(v=>v.split==='train')||variants.find(v=>v.split==='train_01')||variants[0];
+}
+// A real <select>, populated from the Hub metadata for the selected config.
+// Draft values remain visible as unverified options until inspection succeeds.
+const ALL_HF_SPLITS='__all__';
+// Always offer the all-splits mode even when Hub metadata cannot be fetched.
+// The sentinel is resolved by the Python streaming loader, not sent as an HF split name.
+function updateSplitChoices(id, choices, preferred=ALL_HF_SPLITS){
+ const distinct=[...new Set((choices||[]).map(String).filter(Boolean))].filter(s=>s!==ALL_HF_SPLITS);
+ const desired=String(preferred||ALL_HF_SPLITS);
+ const list=[ALL_HF_SPLITS,...distinct];
+ if(!distinct.length&&desired!==ALL_HF_SPLITS&&!list.includes(desired))list.push(desired);
+ const current=list.includes(desired)?desired:ALL_HF_SPLITS;
+ $(id).replaceChildren(...list.map(v=>{
+  const option=create('option');option.value=v;
+  option.textContent=v===ALL_HF_SPLITS?'すべてのSplit（既定）':
+    (distinct.includes(v)?v:'保存済み: '+v+'（候補取得待ち）');
+  return option;
+ }));
+ $(id).value=current;
+ return current;
+}
+function selectedPtSplit(selectId,manualId){
+ return String(get(manualId)||'').trim()||get(selectId)||ALL_HF_SPLITS;
+}
+const mixedSplitVariants={Sft:null,Ppo:null};
+function updateMixedSplitOptions(tag){
+ const variants=mixedSplitVariants[tag];
+ const config=get('mix'+tag+'HfConfig');
+ const relevant=(variants||[]).filter(v=>!config||v.config===config);
+ const selected=updateSplitChoices('mix'+tag+'HfSplitChoice',relevant.map(v=>v.split),get('mix'+tag+'HfSplit'));
+ $('mix'+tag+'HfSplit').value=selected;
+}
+let newPtVariants=null;
+let datasetVariants=null;
+function updateNewPtSplitForConfig(){
+ if(!newPtVariants)return;
+ const config=get('newPtConfig');
+ const variants=newPtVariants.filter(v=>!config||v.config===config);
+ updateSplitChoices('newPtSplit',variants.map(v=>v.split),get('newPtSplit'));
+}
+function updateDatasetSplitForConfig(){
+ if(!datasetVariants)return;
+ const config=get('config');
+ const variants=datasetVariants.filter(v=>!config||v.config===config);
+ updateSplitChoices('split',variants.map(v=>v.split),get('split'));
+}
+let newPtEditing=-1;
+let refreshObjectiveSummary=()=>{};
+function fillNewPtEditor(src=null,index=-1){
+ newPtEditing=index;
+ $('newPtRepo').value=src?.repo||'';
+ $('newPtRevision').value=src?.revision||'main';
+ $('newPtConfig').value=src?.config||'';
+ newPtVariants=null;
+ updateSplitChoices('newPtSplit',[],src?.split||ALL_HF_SPLITS);
+ $('newPtSplitManual').value='';
+ $('newPtWeight').value=String(src?.weight??1);
+ $('newPtColumns').value=Object.entries(src?.columns||{text:'text'}).map(([k,v])=>k+'='+v).join(',');
+ $('newPtEditorTitle').textContent=index>=0?'PTデータセットを編集':'＋ PTデータセットを直接追加';
+ $('newPtApply').textContent=index>=0?'変更を保存':'追加する';
+ $('newPtEditorNote').textContent='列名はHubのデータセット構造と一致する必要があります。';
+ $('newPtEditor').open=true;
+}
+function newPtForm(){return {repo:get('newPtRepo'),revision:get('newPtRevision'),config:get('newPtConfig')||null,split:selectedPtSplit('newPtSplit','newPtSplitManual'),weight:Number(get('newPtWeight')),columns:parseDatasetColumns(get('newPtColumns'))};}
+function updateNewObjectiveQuick(){
+ if(!$('newSftOn'))return;
+ $('newSftOn').checked=get('mixSftEnabled')==='on';$('newPpoOn').checked=get('mixPpoEnabled')==='on';
+ for(const [tag,summaryId] of [['Sft','newSftSummary'],['Ppo','newPpoSummary']]){
+   const enabled=get('mix'+tag+'Enabled')==='on',hf=get('mix'+tag+'Source')==='hf';
+   const repo=hf?get('mix'+tag+'HfRepo'):get('mix'+tag+'Path');
+   $(summaryId).textContent=enabled?(repo||'ON · データ未設定'):'OFF';
+   $(summaryId).title=repo||'';
+ }
+ let validation='';
+ if(!get('model'))validation='モデルを選択してください';
+ else if(!sources.length)validation='PTデータセットを1件以上追加してください';
+ else if(get('mixSftEnabled')==='on'&&!(get('mixSftSource')==='hf'?get('mixSftHfRepo'):get('mixSftPath')))validation='SFTのデータセットを選んでください';
+ else if(get('mixPpoEnabled')==='on'&&!(get('mixPpoSource')==='hf'?get('mixPpoHfRepo'):get('mixPpoPath')))validation='PPOのデータセットを選んでください';
+ else validation='作成準備完了 · データセット '+sources.length+' 件';
+ setText('newDraftChecklist',validation);refreshObjectiveSummary();
+}
+function drawSources(){
+ if($('mixPtDataset'))syncMixed();
+ setText('draftCount',sources.length+' / 12');setText('newPtCount',sources.length+' / 12 · '+(sources.length?('ウェイト合計 '+sources.reduce((v,s)=>v+Number(s.weight),0).toFixed(2)):'データ未選択'));
+ const root=$('draftDatasetCards'),inline=$('newPtSources');root.replaceChildren();inline.replaceChildren();
+ if(!sources.length){root.append(create('div','empty',t('noDataset')));inline.append(create('p','tiny muted','PTデータセットがまだありません。Hubから選択、または以下で直接追加してください。'));}
+ sources.forEach((src,i)=>{
+   const r=create('div','draft-row');const names=create('div','truncate');names.append(create('strong','',src.repo));names.append(create('div','tiny muted',src.split+' · ×'+src.weight));
+   const del=create('button','', '×');del.setAttribute('aria-label','Remove dataset');del.addEventListener('click',()=>{sources.splice(i,1);if(newPtEditing===i)fillNewPtEditor();else if(newPtEditing>i)newPtEditing--;drawSources();});r.append(names,del);root.append(r);
+   const item=create('div','new-pt-item');const meta=create('div','new-pt-meta');meta.append(create('strong','truncate',src.repo));
+   meta.append(create('small','muted',([src.config||'default',src.split,'×'+src.weight,Object.entries(src.columns).map(([k,v])=>k+'='+v).join(',')].join(' · '))));
+   const actions=create('div','new-pt-actions');const edit=create('button','secondary','編集');edit.type='button';edit.setAttribute('aria-label','Edit dataset '+src.repo);edit.addEventListener('click',()=>{fillNewPtEditor(src,i);$('newPtRepo').focus?.();});
+   const remove=create('button','secondary','削除');remove.type='button';remove.setAttribute('aria-label','Remove dataset '+src.repo);remove.addEventListener('click',()=>{sources.splice(i,1);if(newPtEditing===i)fillNewPtEditor();else if(newPtEditing>i)newPtEditing--;drawSources();});
+   actions.append(edit,remove);item.append(meta,actions);inline.append(item);
+ });
+ taglist($('newDatasetTags'),sources.map(s=>s.repo));updateNewObjectiveQuick();
+}
+$('newPtApply').addEventListener('click',safe('PT dataset',async()=>{
+ try{appendDataset(newPtForm(),newPtEditing);fillNewPtEditor();$('newPtEditor').open=false;}
+ catch(e){$('newPtEditorNote').textContent=String(e.message||e);throw e;}
+}));
+$('newPtCancel').addEventListener('click',()=>{fillNewPtEditor();$('newPtEditor').open=false;});
+$('newPtBrowse').addEventListener('click',safe('PT Hub',()=>openHubPicker('pt',$('newPtBrowse'))));
+$('newPtPin').addEventListener('click',safe('Dataset pin',async()=>{
+ const repo=get('newPtRepo');if(!hfRepoPattern.test(repo))throw Error('正しいHub repositoryを指定してください');
+ setText('newPtEditorNote','現在のHubコミットを取得中…');
+ const info=await api('mixPinDataset',{repo});
+ if(!/^[a-f0-9]{40}$/i.test(info.revision||''))throw Error('Hubから固定コミットSHAを取得できませんでした');
+ $('newPtRevision').value=info.revision;
+ const variants=Array.isArray(info.variants)?info.variants:[];
+ const chosen=recommendedPtVariant(variants);
+ newPtVariants=variants;
+ if(chosen)$('newPtConfig').value=chosen.config||'';
+ updateNewPtSplitForConfig();
+ setText('newPtEditorNote','SHAを固定: '+info.revision.slice(0,12)+' · '+(variants.length?'全Splitを既定に設定しました。個別Splitも選べます。':'候補がない場合も全Splitを利用できます。'));
+}));
+$('newPtInspect').addEventListener('click',safe('Dataset inspect',async()=>{
+ const repo=get('newPtRepo'),revision=get('newPtRevision')||'main';
+ if(!hfRepoPattern.test(repo))throw Error('先に正しいHub repositoryを入力してください');
+ setText('newPtEditorNote','HubのConfig / Splitを確認中…');
+ const info=await api('inspect',{repo,revision});const variants=Array.isArray(info.variants)?info.variants:[];
+ const configs=[...new Set(variants.map(v=>v.config).filter(Boolean))];
+ const activeConfig=get('newPtConfig')||(configs.length===1?configs[0]:null);
+ const splits=[...new Set(variants.filter(v=>!activeConfig||v.config===activeConfig).map(v=>v.split).filter(Boolean))];
+ $('newPtConfigs').replaceChildren(...configs.map(c=>{const n=create('option');n.value=c;return n;}));
+ newPtVariants=variants;
+ $('newPtSplits').replaceChildren(...splits.map(c=>{const n=create('option');n.value=c;return n;}));
+ if(configs.length===1)$('newPtConfig').value=configs[0];
+ updateNewPtSplitForConfig();
+ setText('newPtEditorNote',!variants.length?'HubからConfig/Splitを取得できません。入力値を確認してください。':configs.length>1?'Config候補が複数あります。選択してから保存してください。':'Config/Splitを取得しました。Split候補: '+splits.join(', ')+'。列名は別途確認が必要です。');
+}));
+$('newPtConfig').addEventListener('input',updateNewPtSplitForConfig);
+$('newPtSplit').addEventListener('change',()=>{$('newPtSplitManual').value='';});
+$('split').addEventListener('change',()=>{$('datasetSplitManual').value='';});
+for(const id of ['newPtRepo','newPtRevision'])$(''+id).addEventListener('input',()=>{newPtVariants=null;updateSplitChoices('newPtSplit',[],ALL_HF_SPLITS);setText('newPtEditorNote','Repository/Revisionが変わりました。Config / Splitを調べてください。');});
+for(const [tag,key] of [['Sft','sft'],['Ppo','ppo']]){
+ $('new'+tag+'On').addEventListener('change',()=>{
+   $('mix'+tag+'Enabled').value=$('new'+tag+'On').checked?'on':'off';
+   if(tag==='Sft'&&!$('newSftOn').checked)$('mixPrefEnabled').value='off';
+   $('mixEnabled').value=(get('mixSftEnabled')==='on'||get('mixPpoEnabled')==='on'||get('mixPrefEnabled')==='on')?'on':'off';
+   syncMixed();updateNewObjectiveQuick();
+ });
+ $('new'+tag+'Browse').addEventListener('click',safe(tag+' Hub',()=>openHubPicker(key,$('new'+tag+'Browse'))));
+}
+$('model').addEventListener('input',updateNewObjectiveQuick);
+$('addDataset').addEventListener('click',safe('Dataset',async()=>{appendDataset({repo:get('repo'),config:get('config')||null,revision:get('ds_revision'),split:selectedPtSplit('split','datasetSplitManual'),weight:Number(get('weight')),columns:parseDatasetColumns(get('columns'))});}));
 function drawHub(){const pages=Math.max(1,Math.ceil(hubResults.length/5));datasetsPage=Math.min(datasetsPage,pages-1);const root=$('hfResults');root.replaceChildren();for(const x of hubResults.slice(datasetsPage*5,(datasetsPage+1)*5)){
   const item=create('div','hf-card');const meta=create('div','truncate');meta.append(create('strong','',x.id));meta.append(create('small','',Math.round(m(x.downloads)).toLocaleString()+' downloads'+(x.gated?' · gated':'')));
   const b=create('button','secondary',t('download'));b.type='button';b.addEventListener('click',safe('Dataset',async()=>{
     // Resolve actual Hub configs/splits instead of assuming that every repo has a train split.
-    $('repo').value=x.id;$('ds_revision').value=x.revision||'main';
+    $('repo').value=x.id;$('ds_revision').value=x.revision||'main';$('datasetSplitManual').value='';
     const info=await api('inspect',{repo:x.id,revision:x.revision||'main'}).catch(e=>({error:e.message,variants:[]}));
     const variants=Array.isArray(info.variants)?info.variants:[];
     const cfgs=[...new Set(variants.map(v=>v.config))].filter(Boolean);
     const splits=[...new Set(variants.map(v=>v.split))].filter(Boolean);
     $('datasetConfigs').replaceChildren(...cfgs.map(c=>{const z=create('option');z.value=c;return z;}));
+    datasetVariants=variants;
     $('datasetSplits').replaceChildren(...splits.map(c=>{const z=create('option');z.value=c;return z;}));
     $('config').value=cfgs.length===1?cfgs[0]:'';
-    $('split').value=splits.includes('train')?'train':(splits[0]||'train');
-    $('datasetInspectNote').textContent=info.error?('Hub inspection unavailable: '+info.error+'; check config/split before adding.'):(cfgs.length>1?'Multiple configurations available — choose a config and click Add dataset.':!variants.length?'No config/split metadata available — verify fields and click Add dataset.':'Hub config/split detected. Verify column mapping for your task.');
+    updateDatasetSplitForConfig();
+    $('datasetInspectNote').textContent=info.error?('Hub inspection unavailable: '+info.error+'; check config/split before adding.'):(cfgs.length>1?'Multiple configurations available — choose a config and click Add dataset.':!variants.length?'No config/split metadata available — verify fields and click Add dataset.':'HubのSplit候補を取得しました。既定は全Split（validation/testも含む）です。列を確認してください。');
     if(cfgs.length>1||!variants.length){$('config').focus();return;}
     appendDataset({repo:x.id,revision:x.revision||'main',config:cfgs[0]||null,split:$('split').value,columns:{text:'text'},weight:1});
   }));item.append(meta,b);root.append(item);
  }if(!hubResults.length)root.append(create('div','empty',t('searchToStart')));setText('datasetCount',hubResults.length+' datasets');setPageControls('dataset',datasetsPage,pages,hubResults.length);}
 let datasetsSearchSequence=0;
 async function searchDatasets(){const ticket=++datasetsSearchSequence;setText('datasetCount','Searching...');const result=await api('hubDiscover',{role:'pt',query:get('datasetQuery'),scope:'recommended'});if(ticket!==datasetsSearchSequence)return;hubResults=(result.candidates||[]).map(x=>({...x,revision:x.revision||'main'}));datasetsPage=0;drawHub();}
+$('config').addEventListener('input',updateDatasetSplitForConfig);
+for(const id of ['repo','ds_revision'])$(id).addEventListener('input',()=>{datasetVariants=null;updateSplitChoices('split',[],ALL_HF_SPLITS);setText('datasetInspectNote','Repository/Revisionが変わりました。HubでSplitを再確認してください。');});
 $('searchDatasets').addEventListener('click',safe('Datasets',searchDatasets));$('datasetQuery').addEventListener('keydown',e=>{if(e.key==='Enter')void safe('Datasets',searchDatasets)();});$('datasetPrev').addEventListener('click',()=>{datasetsPage=Math.max(0,datasetsPage-1);drawHub();});$('datasetNext').addEventListener('click',()=>{datasetsPage++;drawHub();});
 // v70: one accessible browser for purpose-specific Hub suggestions.
 // Default candidates are fetched immediately on open; they are NEVER treated as
@@ -577,6 +820,7 @@ async function openHubPicker(role,trigger){if(!hubPurposes[role])throw Error('In
 }
 async function chooseHubCandidate(role,item,selectedAt){
  const stillCurrent=()=>!$('hubPicker').hidden&&hubPickerRole===role&&hubPickerSequence===selectedAt;
+ if(hubPickerReturn?.peerDataChoose){const target=hubPickerReturn;const info=await api('mixPinDataset',{repo:item.id});if(stillCurrent()&&target.peerDataCurrent()){target.peerDataChoose(info);closeHubPicker();}return;}
  if(role==='model'){
   $('model').value=item.id;
   $('revision').value=item.revision||'main';
@@ -594,21 +838,36 @@ async function chooseHubCandidate(role,item,selectedAt){
   return;
  }
  if(role==='pt'){
-  const info=await api('mixPinDataset',{repo:item.id});if(!stillCurrent())return;const train=(info.variants||[]).filter(v=>v.split==='train');
-  const options=train.length?train:(info.variants||[]);$('repo').value=info.repo;$('ds_revision').value=info.revision;
-  if(options.length===1){$('config').value=options[0].config;$('split').value=options[0].split;}
-  else if(options.length){$('config').value='';$('split').value='train';}
-  $('datasetInspectNote').textContent='モデルに追加する前に、Config・Split・text列を確認してください。'+(options.length>1?' 複数のconfigがあります。':'');
+  const info=await api('mixPinDataset',{repo:item.id});if(!stillCurrent())return;const options=info.variants||[];
+  const chosen=recommendedPtVariant(options);
+  if(currentTab==='new'){
+    fillNewPtEditor({repo:info.repo,revision:info.revision,config:chosen?.config||'',split:ALL_HF_SPLITS,columns:{text:'text'},weight:1});
+    newPtVariants=options;
+    updateNewPtSplitForConfig();
+    $('newPtEditorNote').textContent=options.length?'既定は全Splitです。個別選択可能: '+options.map(x=>x.split).join(', ')+'。列名を確認してください。':(info.metadata_warning||'Hub候補がありません。全Splitを選択可能です。');
+    closeHubPicker();$('newPtRepo').focus?.();return;
+  }
+  $('repo').value=info.repo;$('ds_revision').value=info.revision;
+  datasetVariants=options;
+  $('config').value=chosen?.config||'';
+  $('datasetSplitManual').value='';updateSplitChoices('split',options.filter(v=>!get('config')||v.config===get('config')).map(v=>v.split),ALL_HF_SPLITS);
+  $('datasetInspectNote').textContent='既定は全Split（validation/testも含む）。個別指定も可能です。Config・列名を確認してください。'+(options.length>1?' 複数のconfigがあります。':'');
   closeHubPicker();$('repo').focus();return;
  }
  if(role==='sft'||role==='ppo'){
   const info=await api('mixPinDataset',{repo:item.id});if(!stillCurrent())return;const tag=role==='sft'?'Sft':'Ppo';
   $('mix'+tag+'Source').value='hf';$('mix'+tag+'HfRepo').value=info.repo;$('mix'+tag+'HfRevision').value=info.revision;
   const variants=info.variants||[],train=variants.filter(v=>v.split==='train');const chosen=train.length===1?train[0]:variants.length===1?variants[0]:null;
-  if(chosen){$('mix'+tag+'HfConfig').value=chosen.config;$('mix'+tag+'HfSplit').value=chosen.split;}
-  else{$('mix'+tag+'HfConfig').value='';$('mix'+tag+'HfSplit').value='train';}
-  $('mix'+tag+'Advanced').open=!chosen;setText('mix'+tag+'HfStatus','Commit固定: '+info.revision.slice(0,12)+' · '+(chosen?'config/splitを設定しました。列名を確認してください。':'複数のconfigがあります。config/splitを確認してください。'));
-  syncMixed();closeHubPicker();$('mix'+tag+'HfPrompt').focus();return;
+  mixedSplitVariants[tag]=variants;
+  if(chosen){$('mix'+tag+'HfConfig').value=chosen.config;$('mix'+tag+'HfSplit').value=ALL_HF_SPLITS;}
+  else{$('mix'+tag+'HfConfig').value='';$('mix'+tag+'HfSplit').value=ALL_HF_SPLITS;}
+  updateMixedSplitOptions(tag);
+  $('mix'+tag+'Advanced').open=!chosen;setText('mix'+tag+'HfStatus','Commit固定: '+info.revision.slice(0,12)+' · 全Splitを既定に設定しました。'+(info.metadata_warning||'列名を確認してください。'));
+  if(currentTab==='new'){
+    $('mix'+tag+'Enabled').value='on';$('mixEnabled').value='on';
+  }
+  syncMixed();updateNewObjectiveQuick();closeHubPicker();
+  if(currentTab==='new')$('new'+tag+'Browse').focus?.();else $('mix'+tag+'HfPrompt').focus();return;
  }
  const info=await api('rewardInspect',{repo:item.id});if(!stillCurrent())return;if(role==='reward'){
   $('mixPpoReward').value='hf_model';$('mixRewardModelId').value=info.id;$('mixRewardRevision').value=info.revision;
@@ -639,7 +898,7 @@ $('ptHubBrowse').addEventListener('click',safe('PT Hugging Face',()=>openHubPick
 
 // Local paths are per-peer and must never appear in a public room manifest.
 let mixedPinnedPolicy=null;
-const mixedIds={sft_hf_repo:'mixSftHfRepo',sft_hf_revision:'mixSftHfRevision',sft_hf_config:'mixSftHfConfig',sft_hf_split:'mixSftHfSplit',sft_hf_prompt_column:'mixSftHfPrompt',sft_hf_response_column:'mixSftHfOther',sft_hf_rejected_column:'mixSftHfRejected',ppo_hf_repo:'mixPpoHfRepo',ppo_hf_revision:'mixPpoHfRevision',ppo_hf_config:'mixPpoHfConfig',ppo_hf_split:'mixPpoHfSplit',ppo_hf_prompt_column:'mixPpoHfPrompt',ppo_hf_reference_column:'mixPpoHfOther',sft_jsonl:'mixSftPath',ppo_jsonl:'mixPpoPath',critic_init:'mixCriticInit',critic_hf_repo:'mixCriticHfRepo',critic_hf_revision:'mixCriticHfRevision',critic_hf_loader:'mixCriticHfLoader',critic_hf_device:'mixCriticHfDevice',critic_hf_max_length:'mixCriticHfMaxLength',critic_hf_head_init:'mixCriticHfHeadInit',
+const mixedIds={rl_algorithm:'mixRlAlgorithm',grpo_group_size:'mixGrpoGroup',sft_hf_repo:'mixSftHfRepo',sft_hf_revision:'mixSftHfRevision',sft_hf_config:'mixSftHfConfig',sft_hf_split:'mixSftHfSplit',sft_hf_prompt_column:'mixSftHfPrompt',sft_hf_response_column:'mixSftHfOther',sft_hf_rejected_column:'mixSftHfRejected',ppo_hf_repo:'mixPpoHfRepo',ppo_hf_revision:'mixPpoHfRevision',ppo_hf_config:'mixPpoHfConfig',ppo_hf_split:'mixPpoHfSplit',ppo_hf_prompt_column:'mixPpoHfPrompt',ppo_hf_reference_column:'mixPpoHfOther',sft_jsonl:'mixSftPath',ppo_jsonl:'mixPpoPath',critic_init:'mixCriticInit',critic_hf_repo:'mixCriticHfRepo',critic_hf_revision:'mixCriticHfRevision',critic_hf_loader:'mixCriticHfLoader',critic_hf_device:'mixCriticHfDevice',critic_hf_max_length:'mixCriticHfMaxLength',critic_hf_head_init:'mixCriticHfHeadInit',
   mixed_actor_grad_norm:'mixActorGradNorm',pt_weight:'mixPtWeight',sft_weight:'mixSftWeight',ppo_weight:'mixPpoWeight',
   ppo_clip:'mixPpoClip',ppo_kl_coef:'mixPpoKl',ppo_value_coef:'mixValueCoef',
   ppo_gamma:'mixGamma',ppo_gae_lambda:'mixGaeLambda',ppo_max_tokens:'mixPpoTokens',
@@ -649,14 +908,14 @@ const mixedIds={sft_hf_repo:'mixSftHfRepo',sft_hf_revision:'mixSftHfRevision',sf
   reward_model_index:'mixRewardIndex',reward_model_scale:'mixRewardScale',
   reward_model_max_length:'mixRewardMaxLength',critic_kind:'mixCriticKind',
   critic_hidden:'mixCriticHidden',critic_lr:'mixCriticLr'};
-const mixedNumeric=new Set(['mixed_actor_grad_norm','ppo_target_kl','ppo_kl_horizon','ppo_entropy_coef','ppo_critic_grad_norm','ppo_reference_aux_coef','sft_label_smoothing','sft_pref_coef','sft_pref_beta','sft_pref_margin','pt_weight','sft_weight','ppo_weight','ppo_clip','ppo_kl_coef',
+const mixedNumeric=new Set(['grpo_group_size','mixed_actor_grad_norm','ppo_target_kl','ppo_kl_horizon','ppo_entropy_coef','ppo_critic_grad_norm','ppo_reference_aux_coef','sft_label_smoothing','sft_pref_coef','sft_pref_beta','sft_pref_margin','pt_weight','sft_weight','ppo_weight','ppo_clip','ppo_kl_coef',
   'ppo_value_coef','ppo_gamma','ppo_gae_lambda','ppo_max_tokens','ppo_reuse',
   'critic_hidden','critic_lr','critic_hf_max_length','reward_model_index','reward_model_scale','reward_model_max_length']);
-const mixedInt=new Set(['ppo_kl_horizon','ppo_max_tokens','ppo_reuse','critic_hidden','critic_hf_max_length','reward_model_index','reward_model_max_length']);
-function syncMixed(){for(const x of ['Sft','Ppo']){const hf=get('mix'+x+'Source')==='hf';$('mix'+x+'Hub').hidden=!hf;$('mix'+x+'Local').hidden=hf;}const on=get('mixEnabled')==='on';$('mixFields').hidden=!on;const k=get('mixCriticKind');$('mixCriticHidden').disabled=k!=='mlp';$('mixCriticHub').hidden=k!=='hf';$('mixCriticLocalInit').hidden=k==='hf';
+const mixedInt=new Set(['grpo_group_size','ppo_kl_horizon','ppo_max_tokens','ppo_reuse','critic_hidden','critic_hf_max_length','reward_model_index','reward_model_max_length']);
+function syncMixed(){const grpo=get('mixRlAlgorithm')==='grpo';$('mixGrpoGroup').disabled=!grpo;$('mixCriticSegment').hidden=grpo;for(const id of ['mixPpoKl','mixPpoReuse','mixPpoAdaptiveKl','mixPpoReferenceAux','mixValueCoef','mixGamma','mixGaeLambda','mixPpoAdvNorm','mixPpoTargetKl','mixPpoKlHorizon','mixPpoEntropyCoef','mixPpoCriticGradNorm'])$(id).disabled=grpo;for(const x of ['Sft','Ppo']){const hf=get('mix'+x+'Source')==='hf';$('mix'+x+'Hub').hidden=!hf;$('mix'+x+'Local').hidden=hf;}const on=get('mixEnabled')==='on';$('mixFields').hidden=!on;const k=get('mixCriticKind');$('mixCriticHidden').disabled=k!=='mlp';$('mixCriticHub').hidden=k!=='hf';$('mixCriticLocalInit').hidden=k==='hf';
   $('mixRewardFields').hidden=get('mixPpoReward')!=='hf_model';setText('mixPtDataset',sources.map(x=>x.repo+' ['+x.split+']').join(', ')||'No PT dataset');
  const summary=[['PT',sources.length?sources.length+' dataset(s)':'not selected'],['SFT',get('mixSftSource')==='hf'?get('mixSftHfRepo')||'not selected':'local JSONL'],['PPO',get('mixPpoSource')==='hf'?get('mixPpoHfRepo')||'not selected':'local JSONL'],['Reward',get('mixPpoReward')==='hf_model'?get('mixRewardModelId')||'not selected':get('mixPpoReward')],['Critic',k==='hf'?get('mixCriticHfRepo')||'not selected':k.toUpperCase()]];
- setText('mixSetupSummary',summary.map(x=>x[0]+' : '+x[1]).join('  ·  '));}
+ setText('mixSetupSummary',summary.map(x=>x[0]+' : '+x[1]).join('  ·  '));updateNewObjectiveQuick();}
 function mixedPayload(){
  const pt=get('mixPtEnabled')==='on',sft=get('mixSftEnabled')==='on',ppo=get('mixPpoEnabled')==='on',pref=get('mixPrefEnabled')==='on';
  if(!pt&&!sft&&!ppo)throw Error('Enable PT, SFT or PPO');
@@ -671,10 +930,12 @@ function mixedPayload(){
  data.distributed_critic=get('mixDistributedCritic')!=='off';
  data.critic_rollout_gossip=get('mixDistributedCritic')==='rollout';
  data.reward_model_idle_offload=get('mixRewardIdleOffload')==='on';
+ if(data.rl_algorithm==='grpo'){data.critic_kind='mlp';data.critic_init='';data.distributed_critic=false;data.critic_rollout_gossip=false;data.critic_offpolicy='auto';data.ppo_adaptive_kl=false;data.ppo_reference_aux_coef=0;data.ppo_kl_coef=0;data.ppo_reuse=1;if(data.ppo_reward==='hf_model')throw Error('GRPO requires exact or token_match reward');}
  for(const [role,tag] of [['sft','Sft'],['ppo','Ppo']]){if(get('mix'+tag+'Source')==='hf')data[role+'_jsonl']='';else{for(const key of Object.keys(data))if(key.startsWith(role+'_hf_'))data[key]='';}}
  if(!pt)data.pt_weight=0;
- if(!sft){data.sft_weight=0;data.sft_jsonl='';for(const key of Object.keys(data))if(key.startsWith('sft_hf_'))data[key]=key.endsWith('_rejected_column')?'rejected':key.endsWith('_split')?'train':key.endsWith('_prompt_column')?'prompt':key.endsWith('_response_column')?'response':'';}
- if(!ppo){data.ppo_weight=0;data.ppo_jsonl='';for(const key of Object.keys(data))if(key.startsWith('ppo_hf_'))data[key]=key.endsWith('_split')?'train':key.endsWith('_prompt_column')?'prompt':key.endsWith('_reference_column')?'reference':'';}
+ if(!sft){data.sft_weight=0;data.sft_jsonl='';for(const key of Object.keys(data))if(key.startsWith('sft_hf_'))data[key]=key.endsWith('_rejected_column')?'rejected':key.endsWith('_split')?ALL_HF_SPLITS:key.endsWith('_prompt_column')?'prompt':key.endsWith('_response_column')?'response':'';}
+ if(!ppo&&!mixedPinnedPolicy)data.rl_algorithm='ppo';
+ if(!ppo){data.ppo_weight=0;data.ppo_jsonl='';for(const key of Object.keys(data))if(key.startsWith('ppo_hf_'))data[key]=key.endsWith('_split')?ALL_HF_SPLITS:key.endsWith('_prompt_column')?'prompt':key.endsWith('_reference_column')?'reference':'';}
  if(pref){if(!(data.sft_pref_coef>0))data.sft_pref_coef=1;
    if(get('mixSftSource')==='hf'&&!data.sft_hf_rejected_column)throw Error('Preference-SFT requires a pinned rejected column');}
  else data.sft_pref_coef=0;
@@ -693,14 +954,16 @@ function applyMixed(data){$('mixEnabled').value=data?.enabled?'on':'off';
  $('mixSftEnabled').value=data?.enabled&&(data.sft_hf_repo||data.sft_jsonl)&&Number(data.sft_weight)!==0?'on':'off';
  $('mixPpoEnabled').value=data?.enabled&&(data.ppo_hf_repo||data.ppo_jsonl)&&Number(data.ppo_weight)!==0?'on':'off';
  $('mixPrefEnabled').value=data?.enabled&&Number(data.sft_pref_coef)>0?'on':'off';for(const [field,id] of Object.entries(mixedIds)){
-  const value=data?.[field];const defaults={pt_weight:1,sft_weight:1,ppo_weight:.2,ppo_clip:.2,
+  const value=data?.[field];const defaults={rl_algorithm:'ppo',grpo_group_size:4,pt_weight:1,sft_weight:1,ppo_weight:.2,ppo_clip:.2,
     mixed_actor_grad_norm:0,ppo_kl_coef:.02,ppo_value_coef:.5,ppo_gamma:.99,ppo_gae_lambda:.95,ppo_adv_norm:'legacy',ppo_target_kl:0,ppo_kl_horizon:128,ppo_entropy_coef:0,ppo_critic_grad_norm:0,ppo_reference_aux_coef:0,sft_label_smoothing:0,sft_hf_rejected_column:'rejected',sft_pref_coef:0,sft_pref_beta:2,sft_pref_margin:0,
     ppo_max_tokens:8,ppo_reuse:2,ppo_reward:'token_match',critic_offpolicy:'auto',
     reward_model_id:'',reward_model_revision:'',reward_model_device:'cpu',reward_model_loader:'sequence_classification',
     reward_model_output:'logits',reward_model_format:'plain',reward_model_index:0,reward_model_scale:1,reward_model_max_length:512,critic_kind:'mlp',critic_hidden:32,critic_lr:.001,critic_hf_repo:'',critic_hf_revision:'',critic_hf_loader:'sequence_classification',critic_hf_device:'cpu',critic_hf_max_length:512,critic_hf_head_init:'new'};
-  const hfDefaults={sft_hf_split:'train',sft_hf_prompt_column:'prompt',sft_hf_response_column:'response',sft_hf_rejected_column:'rejected',ppo_hf_split:'train',ppo_hf_prompt_column:'prompt',ppo_hf_reference_column:'reference'};
+  const hfDefaults={sft_hf_split:ALL_HF_SPLITS,sft_hf_prompt_column:'prompt',sft_hf_response_column:'response',sft_hf_rejected_column:'rejected',ppo_hf_split:ALL_HF_SPLITS,ppo_hf_prompt_column:'prompt',ppo_hf_reference_column:'reference'};
   $(id).value=value??defaults[field]??hfDefaults[field]??'';
- }$('mixPpoAdaptiveKl').value=data?.ppo_adaptive_kl?'on':'off';$('mixDistributedCritic').value=data?.critic_rollout_gossip?'rollout':data?.distributed_critic?'on':'off';$('mixRewardIdleOffload').value=data?.reward_model_idle_offload?'on':'off';for(const [role,tag] of [['sft','Sft'],['ppo','Ppo']]){$('mix'+tag+'Source').value=data?.[role+'_hf_repo']?'hf':data?.[role+'_jsonl']?'local':'hf';}syncMixed();}
+ }
+ for(const tag of ['Sft','Ppo']){mixedSplitVariants[tag]=null;updateMixedSplitOptions(tag);}
+ $('mixPpoAdaptiveKl').value=data?.ppo_adaptive_kl?'on':'off';$('mixDistributedCritic').value=data?.critic_rollout_gossip?'rollout':data?.distributed_critic?'on':'off';$('mixRewardIdleOffload').value=data?.reward_model_idle_offload?'on':'off';for(const [role,tag] of [['sft','Sft'],['ppo','Ppo']]){$('mix'+tag+'Source').value=data?.[role+'_hf_repo']?'hf':data?.[role+'_jsonl']?'local':'hf';}syncMixed();}
 async function reloadMixed(room){
  roomDatasetValidated=null;
  const data=await api('mixedSettings',{room});mixedPinnedPolicy=data.pinned_policy||null;
@@ -720,6 +983,7 @@ async function reloadMixed(room){
                      'ppo_gae_lambda','ppo_max_tokens','ppo_reuse','ppo_reward']){
      if(p[key]!==undefined)data[key]=p[key];
    }
+   if(p.grpo_v15064){data.rl_algorithm='grpo';data.grpo_group_size=p.grpo_v15064.group_size;}
    if(p.ppo_stability_v99)Object.assign(data,p.ppo_stability_v99);
    if(p.sft_ref_free_preference_v99)Object.assign(data,p.sft_ref_free_preference_v99);
    if(p.mixed_actor_grad_norm_v99!==undefined)data.mixed_actor_grad_norm=p.mixed_actor_grad_norm_v99;
@@ -733,17 +997,19 @@ async function reloadMixed(room){
    if(p.critic){data.critic_kind=p.critic.kind;data.critic_hidden=p.critic.hidden;data.critic_lr=p.critic.lr; if(p.critic.hf){data.critic_hf_repo=p.critic.hf.repo;data.critic_hf_revision=p.critic.hf.revision;data.critic_hf_loader=p.critic.hf.loader;data.critic_hf_max_length=p.critic.hf.max_length;data.critic_hf_head_init=p.critic.hf.head_init?'new':'pretrained';data.critic_hf_device='cpu';}}
  }
  applyMixed(data);
- if(data.room_training){
-   setText('mixSetupSummary','ルームの固定データセットを確認中 · 利用不可ならPTのみ');
-   void autoResolveRoomObjectives(room).catch(e=>notify('Dataset preflight: '+String(e.message||e),true));
- }
+ // Shared datasets are edited in the private TRAINING dialog. No silent fallback.
+ if(data.room_training)setText('mixSetupSummary','ルームの固定ポリシー · 個別データセットはTRAININGで変更できます');
 }
 for(const [role,tag] of [['sft','Sft'],['ppo','Ppo']]){
+ $('mix'+tag+'HfSplitChoice').addEventListener('change',()=>{$('mix'+tag+'HfSplit').value=get('mix'+tag+'HfSplitChoice');});
+ $('mix'+tag+'HfSplit').addEventListener('input',()=>{const chosen=get('mix'+tag+'HfSplit');const choice=$('mix'+tag+'HfSplitChoice');if([...choice.options].some(o=>o.value===chosen))choice.value=chosen;});
+ $('mix'+tag+'HfConfig').addEventListener('input',updateMixedSplitOptions.bind(null,tag));
+ for(const field of ['HfRepo','HfRevision'])$('mix'+tag+field).addEventListener('input',()=>{mixedSplitVariants[tag]=null;updateMixedSplitOptions(tag);});
  $('mix'+tag+'Source').addEventListener('change',syncMixed);
  $('mix'+tag+'HfSearch').addEventListener('click',safe(role.toUpperCase()+' Hub',()=>openHubPicker(role,$('mix'+tag+'HfSearch'))));
  $('mix'+tag+'HfProbe').addEventListener('click',safe('Validate '+role.toUpperCase()+' schema',async()=>{
    const params={role,repo:get('mix'+tag+'HfRepo'),revision:get('mix'+tag+'HfRevision'),
-     config:get('mix'+tag+'HfConfig'),split:get('mix'+tag+'HfSplit')||'train',
+     config:get('mix'+tag+'HfConfig'),split:get('mix'+tag+'HfSplit')||ALL_HF_SPLITS,
      prompt_column:get('mix'+tag+'HfPrompt'),reward:get('mixPpoReward')};
    params[role==='sft'?'response_column':'reference_column']=get('mix'+tag+'HfOther');
    setText('mix'+tag+'HfStatus','Validating first streamed row…');
@@ -766,11 +1032,15 @@ for(const [role,tag] of [['sft','Sft'],['ppo','Ppo']]){
    const repo=get('mix'+tag+'HfRepo');const revision=get('mix'+tag+'HfRevision');
    const info=await api('mixPinDataset',{repo});
    $('mix'+tag+'HfRevision').value=info.revision;const variants=info.variants||[];
-   if(variants.length===1){$('mix'+tag+'HfConfig').value=variants[0].config;$('mix'+tag+'HfSplit').value=variants[0].split;}
-   setText('mix'+tag+'HfStatus',variants.length?('Available: '+variants.slice(0,12).map(x=>x.config+'/'+x.split).join(', ')):'Config/split unavailable from metadata. Check the dataset card and fill in manually.');
+   mixedSplitVariants[tag]=variants;
+   if([...new Set(variants.map(v=>v.config))].length===1)$('mix'+tag+'HfConfig').value=variants[0].config;
+ $('mix'+tag+'HfSplit').value=ALL_HF_SPLITS;
+   updateMixedSplitOptions(tag);
+   setText('mix'+tag+'HfStatus',variants.length?('既定は全Split。候補: '+variants.slice(0,12).map(x=>x.config+'/'+x.split).join(', ')):(info.metadata_warning||'候補がないため、全Splitまたは手入力で指定してください。'));
  }));
 }
 $('mixEnabled').addEventListener('change',syncMixed);
+$('mixRlAlgorithm').addEventListener('change',()=>{if(get('mixRlAlgorithm')==='grpo'){$('mixPpoKl').value='0';$('mixPpoReuse').value='1';$('mixPpoAdaptiveKl').value='off';$('mixPpoReferenceAux').value='0';if(get('mixPpoReward')==='hf_model')$('mixPpoReward').value='token_match';}syncMixed();});
 $('mixCriticKind').addEventListener('change',syncMixed);
 $('mixDistributedCritic').addEventListener('change',syncMixed);
 $('mixCriticSearch').addEventListener('click',safe('HF Critic Hub',()=>openHubPicker('critic',$('mixCriticSearch'))));
@@ -837,16 +1107,31 @@ async function loadPeerPtSettings(room){
 function trainingPrefsPayload(){return {publish_mode:get('trainPublishMode'),
  local_steps:Number(get('trainLocalSteps')),snapshot_priority:get('trainSnapshotPriority'),
  bandit_wire_cost:Number(get('trainBanditWireCost')),
- turn_transport:get('trainTurnTransport'),relay_only:get('trainRelayOnly')==='on'};}
+ partial_loha_fraction:Number(get('trainPartialLohaFraction')),
+ staleness_half_life_events:Number(get('trainStalenessHalfLife')),
+ diloco_inner_steps:Number(get('trainDilocoInnerSteps')),
+ turn_transport:get('trainTurnTransport'),relay_only:get('trainRelayOnly')==='on',
+ resource_cpu_threads:Number(get('trainResourceCpuThreads')),
+ resource_max_memory_gib:Number(get('trainResourceRamGib')),
+ resource_gpu_fraction:Number(get('trainResourceGpuFraction')),
+ resource_train_minutes:0,
+ max_global_delta_rms:Number(get('trainMaxGlobalDeltaRms'))};}
 async function persistTrainingPrefs(){
  const payload=trainingPrefsPayload();
  // The backend also checks this exact schema. Invalid partial input is not saved.
  if(!Number.isInteger(payload.local_steps)||payload.local_steps<4||payload.local_steps>1024||payload.local_steps%4)return;
  if(!Number.isFinite(payload.bandit_wire_cost)||payload.bandit_wire_cost<0||payload.bandit_wire_cost>10)return;
+ if(!Number.isFinite(payload.partial_loha_fraction)||payload.partial_loha_fraction<=0||payload.partial_loha_fraction>1)return;
+ if(!Number.isFinite(payload.staleness_half_life_events)||payload.staleness_half_life_events<0||payload.staleness_half_life_events>100000)return;
+ if(!Number.isInteger(payload.diloco_inner_steps)||payload.diloco_inner_steps<0||payload.diloco_inner_steps>8192)return;
  await api('setTrainingPrefs',payload);
 }
 for(const id of ['trainPublishMode','trainLocalSteps','trainSnapshotPriority',
-                 'trainTurnTransport','trainRelayOnly','trainBanditWireCost']){
+                 'trainTurnTransport','trainRelayOnly','trainBanditWireCost',
+                 'trainPartialLohaFraction','trainStalenessHalfLife','trainDilocoInnerSteps',
+                 'trainResourceCpuThreads','trainResourceRamGib',
+                 'trainResourceGpuFraction',
+                 'trainMaxGlobalDeltaRms']){
  $(id).addEventListener('change',()=>{void persistTrainingPrefs().catch(e=>notify('Training preferences: '+String(e.message||e),true));});
 }
 function trainingOptions(plan){
@@ -856,7 +1141,13 @@ function trainingOptions(plan){
  const wireCost=Number(get('trainBanditWireCost'));
  if(!Number.isFinite(wireCost)||wireCost<0||wireCost>10)throw Error('WAN bandit communication cost must be in [0,10]');
  if(get('peerPtMode')==='custom'&&!peerPtSources.length)throw Error('Select independent PT datasets using DATASETS → Apply to this peer');
- return {auto_model_cadence:get('trainPublishMode')==='wan',bandit_wire_cost:Number(get('trainBanditWireCost')),peer_pt_sources:get('peerPtMode')==='custom'?peerPtSources:[],room:get('room'),base:get('base'),ws:get('ws'),kind:plan.kind,rank:plan.rank,reinit_every:Number(get('trainReinitEvery')),room_public:get('visibility')==='public',optimizer:get('trainOptimizer'),initialization:(get('creationMode')==='weights'?get('modelInitialization'):'config'),lr:Number(get('trainLr')),local_steps:steps,min_publish_steps:manual?steps:0,snapshot_priority:get('trainSnapshotPriority'),turn_transport:get('trainTurnTransport'),relay_only:get('trainRelayOnly')==='on',shard_mb:1,max_length:plan.max_length,streaming_base:get('trainStreamingBase')==='on',disk_cache_fraction:Number(get('trainDiskCacheFraction')),wide_lora_rank:plan.wide_lora_rank,rounds:0,push_fanout:Number(get('trainPushFanout')),journal_sync:get('trainJournalSync'),max_journal_gb:Number(get('trainJournalMaxGb')),compute_device:get('trainComputeDevice'),mixed_training:mixedPayload()};
+ return {auto_model_cadence:get('trainPublishMode')==='wan',bandit_wire_cost:Number(get('trainBanditWireCost')),partial_loha_fraction:Number(get('trainPartialLohaFraction')),staleness_half_life_events:Number(get('trainStalenessHalfLife')),diloco_inner_steps:Number(get('trainDilocoInnerSteps')),peer_pt_sources:get('peerPtMode')==='custom'?peerPtSources:[],room:get('room'),base:get('base'),ws:get('ws'),kind:plan.kind,rank:plan.rank,reinit_every:Number(get('trainReinitEvery')),room_public:get('visibility')==='public',optimizer:get('trainOptimizer'),initialization:(get('creationMode')==='weights'?get('modelInitialization'):'config'),lr:Number(get('trainLr')),local_steps:steps,min_publish_steps:manual?steps:0,snapshot_priority:get('trainSnapshotPriority'),turn_transport:get('trainTurnTransport'),relay_only:get('trainRelayOnly')==='on',shard_mb:1,max_length:plan.max_length,streaming_base:get('trainStreamingBase')==='on',disk_cache_fraction:Number(get('trainDiskCacheFraction')),wide_lora_rank:plan.wide_lora_rank,rounds:0,push_fanout:Number(get('trainPushFanout')),journal_sync:get('trainJournalSync'),max_journal_gb:Number(get('trainJournalMaxGb')),compute_device:get('trainComputeDevice'),
+ resource_cpu_threads:Number(get('trainResourceCpuThreads')),
+ resource_max_memory_gib:Number(get('trainResourceRamGib')),
+ resource_gpu_fraction:Number(get('trainResourceGpuFraction')),
+ resource_train_minutes:0,
+ max_global_delta_rms:Number(get('trainMaxGlobalDeltaRms')),
+ use_peer_datasets:true,mixed_training:privateMixedPayload()};
 }
 async function refreshAutoPlan(requireFresh=false){
   const sequence=++autoPlanRequest;
@@ -873,11 +1164,11 @@ async function refreshAutoPlan(requireFresh=false){
   autoPlan=plan;
   updatePublishControls();
   setText('trainAutoRank',String(plan.local_physical_rank_estimate||plan.rank)+' est. physical / '+plan.rank+' max'+(plan.can_train?'':' · relay only'));
-  setText('trainAutoContext',plan.max_length+' tokens');
+  setText('trainAutoContext',plan.max_length+' tokens (maximum)');
   setText('trainAutoRefresh',Number(get('trainReinitEvery'))===0?'OFF':get('trainReinitEvery')+' publishes');
   if(!run.running)setText('trainAutoPublish',selectedPublishSteps(plan)+' / publish');
   if(!run.running)setText('trainAutoPeers','Automatic (live)');
-  setText('trainAutoNote',t('autoNote')+' '+(plan.estimated_parameters?('推定 '+(plan.estimated_parameters/1e9).toFixed(2)+'B parameters · '):'')+(plan.reason||''));
+  setText('trainAutoNote',t('autoNote')+' '+(plan.memory_warning?'【注意】rank 8がメモリ推定を超えています。通信間隔の延長はVRAM削減にはなりません。文脈長・オフロード・空きメモリを確認してください。 ':'')+(plan.estimated_parameters?('推定 '+(plan.estimated_parameters/1e9).toFixed(2)+'B parameters · '):'')+(plan.reason||''));
   return plan;
 }
 $('kind').addEventListener('change',()=>{void safe('Auto tuning',refreshAutoPlan)();});
@@ -889,7 +1180,7 @@ let roomDatasetValidated=null;
 async function autoResolveRoomObjectives(room){
  if(roomDatasetValidated===room)return;
  if(roomDatasetCheck && roomDatasetCheckRoom===room)return await roomDatasetCheck;
- if(!mixedPinnedPolicy)return;
+ if(!mixedPinnedPolicy||peerDataState?.room_mixed)return;
  roomDatasetCheckRoom=room;
  roomDatasetCheck=(async()=>{
    const roles=[['sft','Sft'],['ppo','Ppo']];
@@ -897,7 +1188,7 @@ async function autoResolveRoomObjectives(room){
    if(!pending.length){roomDatasetValidated=room;return;}
    const checks=await Promise.all(pending.map(async ([role,tag])=>{
       const params={role,repo:get('mix'+tag+'HfRepo'),revision:get('mix'+tag+'HfRevision'),
-        config:get('mix'+tag+'HfConfig'),split:get('mix'+tag+'HfSplit')||'train',
+        config:get('mix'+tag+'HfConfig'),split:get('mix'+tag+'HfSplit')||ALL_HF_SPLITS,
         prompt_column:get('mix'+tag+'HfPrompt'),reward:get('mixPpoReward')};
       params[role==='sft'?'response_column':'reference_column']=get('mix'+tag+'HfOther');
       let timeout;
@@ -923,13 +1214,28 @@ async function startOrResume(){
   if(trainingLaunchPending)return;
   trainingLaunchPending=true;
   try{
+  // A quick Start click during launch must wait for the saved-room selection
+  // to finish. Never reinterpret an uninitialized new-room draft as a model.
+  await boot();
   // The signed objectives are fixed by the room manifest. Verify only offered
   // datasets; unavailable ones fall back to PT without changing its signature.
 
-  if(run.running){if(run.relay_only){await api('resume');notify(t('trainResumed'));}else notify(t('alreadyTraining'));await poll();return;}
-  const payload=settingsPayload();
-  if(!activatedRoom && selectedByUser && selected?.local){await selectModel();Object.assign(payload,settingsPayload());}
-  if(!activatedRoom||activatedRoom!==payload.room)throw Error(lang==='ja'?'MODELSで既存モデルを選択するか、NEW MODELで明示的に作成してください。学習開始だけでは新規作成しません。':'Select a saved model in MODELS, or explicitly create one in NEW MODEL. Starting training never creates a model.');
+  // Selecting a different card is never a request to keep training the
+  // previous model. Explicit Start applies that card, even if another room
+  // was activated earlier in this WebView.
+  if(selectedByUser&&selected?.local&&selected.room_id!==activatedRoom)await selectModel();
+  // A Start click for the SAME running room is idempotent. A Start click for
+  // another room requests an explicit, graceful handoff below instead.
+  if(run.running&&run.model_id===activatedRoom){
+    if(run.relay_only){await api('resume');notify(t('trainResumed')+' · データセット変更は切断後の新規起動で反映');}
+    else notify(t('alreadyTraining'));
+    await poll();return;
+  }
+  // Check the room *before* validating training-objective inputs. Otherwise
+  // a fresh GUI reports misleading PT/SFT errors instead of "no saved model".
+  if(!activatedRoom)throw Error(lang==='ja'?'再開できる保存済みモデルがありません。MODELSで学習するモデルを選択するか、NEW MODELで作成してください。':'No saved training model to resume. Select an existing model in MODELS or create one in NEW MODEL.');
+  const payload=settingsPayload(true);
+  if(activatedRoom!==payload.room)throw Error(lang==='ja'?'学習ルームの選択が変わりました。MODELSで対象モデルを再選択してください。':'Training room changed. Re-select the intended saved model in MODELS.');
   if(selected&&selected.room_id===payload.room&&['unavailable','unsupported'].includes(selected.compatibility?.status))throw Error(t('cannotTrain')+': '+selected.compatibility.reason);
   const listing=await api('localModels');
   if(!(listing.models||[]).some(x=>x.room_id===payload.room))throw Error('Model is not saved locally. Select or create the model first.');
@@ -940,7 +1246,21 @@ async function startOrResume(){
   const plan=await refreshAutoPlan(true);
   if(get('room')!==payload.room||get('model')!==payload.model||get('revision')!==payload.revision)
     throw Error('Room changed during training preparation; retry Start');
-  const out=await api('start',trainingOptions(plan));notify(t('trainStarted')+' · PID '+out.pid);await poll();
+  const options=trainingOptions(plan);
+  // Validate Hub split metadata and disk space BEFORE downloading the large
+  // Qwen model or allocating a GPU trainer. Keep the signed manifest immutable.
+  const preflight=await api('preflightTrain',{room:payload.room,peer_pt_sources:options.peer_pt_sources||[]});
+  if(preflight.warnings?.length)notify('開始前の注意: '+preflight.warnings.join(' / '));
+  // Backend serializes stop(wait=True) + new launch under the same RLock.
+  // Never force-kill an old trainer or start two room journals in parallel.
+  const changing=run.running&&run.model_id!==payload.room;
+  const out=changing
+    ?await api('switch',{...options,expected_active_room:run.model_id})
+    :await api('start',options);
+  notify(t('trainStarted')+' · PID '+out.pid);
+  historyVersion++;historyModel=payload.room;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;
+  await poll();
+  if(currentTab==='training')void refreshChartHistory(true).catch(()=>{});
   }finally{trainingLaunchPending=false;}
 }
 async function pause(){const r=await api('pause');if(r.running)notify(t('trainPaused'));else notify(t('idle'));await poll();}
@@ -951,42 +1271,162 @@ for(const [id,kind] of [['openCheckpoints','checkpoints'],['openModels','models'
 $('copyLogs').addEventListener('click',safe('Logs',async()=>{const r=await api('copy');notify(r.chars+' characters copied');}));
 $('saveLogs').addEventListener('click',safe('Logs',async()=>{const r=await api('saveLog');notify(r.path);}));
 $('captureSnapshot').addEventListener('click',safe('Snapshot',async()=>{const r=await api('captureSnapshot',{room:get('room')});setText('evalCheckpoint','SAVE REQUEST QUEUED…');notify(r.message||'Snapshot requested');await updateCheckpoints();}));
-let queuedEval=null;
+const evalChat={room:null,history:[],pending:null,error:''};
+let queuedEval=null,queuedEvalIdleTicks=0,evalRevision=0,evalSubmitting=false;
+function ensureChatRoom(){
+ const room=get('room');
+ if(evalChat.room!==room){evalRevision++;evalChat.room=room;evalChat.history=[];evalChat.pending=null;evalChat.error='';}
+}
+function isChatMode(){return get('evalMode')==='chat';}
+function renderEvalChat(){
+ ensureChatRoom();
+ const chat=isChatMode();
+ $('evalChatTranscript').hidden=!chat;
+ $('evalMode').closest('.eval-config').classList.toggle('chat-mode',chat);
+ $('evalChatSystemPanel').hidden=!chat;
+ $('clearEvalChat').hidden=!chat;
+ $('evalPromptLabel').textContent=chat?'メッセージ':'プロンプト';
+ $('runEval').textContent=chat?'▶ 送信':t('generate');
+ $('evalPrompt').placeholder=chat?'メッセージを入力（送信でモデルが応答します）':'Once upon a time...';
+ $('evalChatSystem').disabled=!!evalChat.history.length;
+ $('clearEvalChat').disabled=!!evalChat.pending;
+ $('runEval').disabled=!!evalChat.pending||evalSubmitting;
+ $('cancelEval').disabled=evalSubmitting;
+ const log=$('evalChatTranscript');if(!chat)return;
+ log.replaceChildren();
+ const pending=evalChat.pending;
+ const turns=[...evalChat.history];
+ if(pending){turns.push({role:'user',content:pending.user,pending:true});turns.push({role:'assistant',content:pending.status||'応答を準備中…',pending:true});}
+ if(!turns.length)log.append(create('div','eval-chat-hint','モデルを選んでメッセージを送信してください。チャット非対応のモデルでは文章補完としてテストします。'));
+ for(const msg of turns){
+   const item=create('div','eval-chat-turn '+msg.role+(msg.pending?' pending':''));
+   item.append(create('span','eval-chat-role',msg.role==='user'?'YOU':'KCIA'));
+   item.append(document.createTextNode(msg.content));
+   log.append(item);
+ }
+ if(evalChat.error)log.append(create('div','eval-chat-error',evalChat.error));
+ log.scrollTop=log.scrollHeight;
+}
+function prepareChatMessages(content){
+ const system=$('evalChatSystem').value.trim();
+ let history=evalChat.history.slice();
+ const user={role:'user',content};
+ // Only complete user/assistant pairs are retained. Remove older turns until
+ // both character and message-count safety limits fit the backend contract.
+ let messages=()=>[...(system?[{role:'system',content:system}]:[]),...history,user];
+ while(history.length && (messages().length>24||messages().reduce((n,m)=>n+m.content.length,0)>8000))history=history.slice(2);
+ const result=messages();
+ if(result.length>24||result.reduce((n,m)=>n+m.content.length,0)>8000)
+   throw Error('会話が長すぎます。メッセージを短くするか会話を消去してください。');
+ return result;
+}
+$('evalMode').addEventListener('change',()=>{renderEvalChat();});
+renderEvalChat();
+$('evalPrompt').addEventListener('keydown',event=>{
+ if(isChatMode()&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
+   event.preventDefault();$('runEval').click();
+ }
+});
+$('clearEvalChat').addEventListener('click',()=>{
+ if(evalChat.pending)return;
+ evalChat.history=[];evalChat.error='';$('evalChatSystem').disabled=false;renderEvalChat();
+ setText('evalStatus','IDLE');
+});
 $('runEval').addEventListener('click',safe('EVAL',async()=>{
  if(!get('room'))throw Error(t('needSelect'));
- const options={room:get('room'),scope:get('evalScope'),prompt:$('evalPrompt').value,precision:get('evalPrecision'),max_tokens:Number(get('evalMaxTokens'))};
- let r;try{r=await api('eval',options);}catch(e){setText('evalStatus','ERROR');setText('evalResult','EVAL: '+String(e?.message||e));throw e;}
- if(r.pending_snapshot){queuedEval=options;setText('evalStatus','SAVING');setText('evalResult','Preparing a verified learned checkpoint before inference…');setText('evalMeta','KCIA trained weights');return;}
- queuedEval=null;setText('evalStatus','RUNNING');setText('evalResult',t('evalRunning'));setText('evalMeta',r.scope);await pollEval();}));
-$('cancelEval').addEventListener('click',safe('Cancel',async()=>{queuedEval=null;await api('cancelEval');setText('evalStatus','CANCELLED');await pollEval();}));
+ ensureChatRoom();
+ if(evalChat.pending||evalSubmitting)throw Error('推論処理が完了するまでお待ちください。');
+ evalChat.error='';
+ const chat=isChatMode();
+ const prompt=$('evalPrompt').value;
+ const options={room:get('room'),scope:get('evalScope'),prompt:chat?'':prompt,precision:get('evalPrecision'),max_tokens:Number(get('evalMaxTokens'))};
+ if(chat){
+   if(!prompt.trim())throw Error('メッセージを入力してください。');
+   if(prompt.length>4000)throw Error('チャットメッセージは4000文字以内です。');
+   options.messages=prepareChatMessages(prompt.trim());
+   evalChat.pending={room:options.room,user:prompt.trim()};
+   renderEvalChat();
+ }
+ const revision=++evalRevision;evalSubmitting=true;renderEvalChat();
+ let r;try{r=await api('eval',options);}catch(e){
+   if(revision!==evalRevision) return;
+   evalChat.pending=null;evalChat.error=String(e?.message||e);renderEvalChat();setText('evalStatus','ERROR');setText('evalResult','EVAL: '+String(e?.message||e));throw e;
+ }finally{evalSubmitting=false;renderEvalChat();}
+ if(revision!==evalRevision)return;
+ if(chat)$('evalPrompt').value='';
+ if(r.pending_snapshot){queuedEval=options;queuedEvalIdleTicks=0;setText('evalStatus','SAVING');setText('evalResult','学習済み重みのスナップショットを保存しています…');setText('evalMeta','KCIA trained weights');return;}
+ queuedEval=null;setText('evalStatus','RUNNING');setText('evalResult',t('evalRunning'));setText('evalMeta',r.scope);if(r.live)setText('evalResult','学習中のモデルで推論しています（重み保存なし）…');await pollEval();
+}));
+$('cancelEval').addEventListener('click',safe('Cancel',async()=>{evalRevision++;queuedEval=null;evalChat.pending=null;evalChat.error='';renderEvalChat();const response=await api('cancelEval');setText('evalStatus',response.busy?'WAITING':'CANCELLING');await pollEval();}));
 async function pollEval(){
+ ensureChatRoom();
+ if(evalSubmitting)return;
+ const revision=evalRevision;
  if(queuedEval){
+   if(get('room')!==queuedEval.room){
+     queuedEval=null;evalChat.pending=null;evalChat.error='保存中にモデルが切り替わりました。対象モデルに戻って再実行してください。';
+     renderEvalChat();setText('evalStatus','CANCELLED');return;
+   }
    const status=await api('snapshotStatus',{room:queuedEval.room});
+   if(revision!==evalRevision||evalSubmitting)return;
+   if(status.state==='idle'){
+     if(++queuedEvalIdleTicks<3){setText('evalStatus','SAVING');return;}
+     queuedEval=null;evalChat.pending=null;evalChat.error='保存要求の状態を確認できません。学習が停止・切替されていないか確認してください。';
+     renderEvalChat();setText('evalStatus','SAVE ERROR');setText('evalResult',evalChat.error);return;
+   }
+   queuedEvalIdleTicks=0;
    if(status.state==='error'){
-     setText('evalStatus','SAVE ERROR');setText('evalResult',status.error||'Snapshot export failed. See TRAINING logs.');queuedEval=null;return;
+     setText('evalStatus','SAVE ERROR');setText('evalResult',status.error||'Snapshot export failed. See TRAINING logs.');queuedEval=null;
+     evalChat.error=String(status.error||'スナップショット保存に失敗しました。');evalChat.pending=null;renderEvalChat();return;
    }
    if(status.state==='complete'){
      const payload=queuedEval;queuedEval=null;
-     const next=await api('eval',payload);
-     if(next.pending_snapshot){queuedEval=payload;return;}
+     try{
+       const next=await api('eval',payload);
+       if(revision!==evalRevision||evalSubmitting)return;
+       if(next.pending_snapshot){queuedEval=payload;return;}
+     }catch(e){if(revision!==evalRevision||evalSubmitting)return;evalChat.error=String(e?.message||e);evalChat.pending=null;renderEvalChat();throw e;}
      setText('evalStatus','RUNNING');setText('evalResult',t('evalRunning'));
    }else{setText('evalStatus','SAVING');return;}
  }
- const state=await api('evalStatus');if(state.running){setText('evalStatus','RUNNING');return;}if(!state.done)return;
- setText('evalStatus',state.exit_code===0&&!state.result?.error?'DONE':'ERROR');
+ const state=await api('evalStatus');if(revision!==evalRevision||evalSubmitting||state.busy)return;if(state.room && state.room!==get('room'))return;if(state.running){
+   if(state.live){
+     const phase=state.phase||'queued';const elapsed=state.elapsed_seconds||0;
+     setText('evalStatus',phase==='queued'?'WAITING':phase==='cancelling'?'CANCELLING':'RUNNING');
+     const message=phase==='queued'?'学習処理の安全な区切りを待っています':phase==='cancelling'?'推論を安全に中断しています':phase==='generating'?'生成中 · '+(state.generated_tokens||0)+' tokens':'推論準備中（モデル処理・ロック待ち）';
+     setText('evalResult',message+' · '+elapsed+'s（重み保存なし）');
+     if(evalChat.pending){evalChat.pending.status=message+' · '+elapsed+'s';renderEvalChat();}
+   }else{setText('evalStatus',state.retry==='cpu'?'RETRY CPU':'RUNNING');if(state.retry==='cpu')setText('evalResult','GPUメモリ不足のためCPUで安全に再試行しています…');}
+   return;
+ }if(!state.done)return;
+ setText('evalStatus',state.exit_code===0&&!state.result?.error?(state.result?.partial?'PARTIAL':'DONE'):'ERROR');
  setText('evalResult',state.result?.text??(state.result?.error ? (state.result.error + (state.result.hint ? '\n\n'+state.result.hint : '')) : null)??state.logs??'—');
- setText('evalMeta',state.result?.error?String(state.logs||'').slice(-1800):(state.result?.scope??'')+(state.result?.precision?' · '+state.result.precision.toUpperCase():''));
+ setText('evalMeta',state.result?.error?String(state.logs||'').slice(-1800):(state.result?.scope??'')+(state.result?.precision?' · '+state.result.precision.toUpperCase():'')+(state.result?.device?' · '+state.result.device.toUpperCase():'')+(state.result?.chat_format==='plain-completion'?' · 文章補完形式':'')+(state.result?.checkpoint_fallback?' · 最新保存が破損しているため以前の検証済みチェックポイントを使用':'')+(state.cpu_retry?' · GPU OOM後にCPUで再試行':'')+(state.live&&state.result?.effective_max_tokens!=null?' · MAX TOKENS '+state.result.effective_max_tokens:'')+(state.live&&state.result?.kv_cache===true?' · KV CACHE ON':'')+(state.live&&state.result?.kv_cache_retried?' · KV CACHE FALLBACK':'')+(state.result?.partial?' · 時間上限までの生成結果':'') );
+ if(evalChat.pending){
+   if(state.exit_code!==0||state.result?.error)evalChat.error=(state.result?.error||state.logs||'推論に失敗しました。')+(state.result?.hint?'\n'+state.result.hint:'');
+   if(state.exit_code===0&&!state.result?.error&&evalChat.room===evalChat.pending.room){
+     evalChat.history.push({role:'user',content:evalChat.pending.user},
+       {role:'assistant',content:(String(state.result?.text??'').trim()||'（空の応答）').slice(0,4000)});
+     if(evalChat.history.length>22)evalChat.history=evalChat.history.slice(-22);
+   }
+   evalChat.pending=null;renderEvalChat();
+ }
 }
 async function updateCheckpoints(){if(!get('room'))return;
  const room=get('room');const [info,progress]=await Promise.all([
    api('evalCheckpoints',{room}),api('snapshotStatus',{room}).catch(()=>({state:'idle'}))]);
+ if(room!==get('room'))return; // response belongs to the old selection
  const cp=info.checkpoints?.[0];
  const checkpoint=cp?('SAVED CHECKPOINT #'+cp.seq+' · '+(cp.bytes/1073741824).toFixed(2)+' GiB · '+cp.tensors+' tensors'):'NO SAVED LEARNED WEIGHTS';
- const status=progress.state==='error'?'SAVE FAILED: '+(progress.error||'See TRAINING logs'):
-              progress.state==='saving'?'SAVING WEIGHTS… '+checkpoint:
-              progress.state==='queued'?'SAVE REQUEST QUEUED… '+checkpoint:checkpoint;
+ const invalid=info.invalid?.[0];
+ const broken=invalid?(' · 使用不可: '+invalid.file+' ('+invalid.reason+')'):'';
+ const status=progress.state==='error'?'SAVE FAILED: '+(progress.error||'See TRAINING logs')+(cp?' · 以前の正常な保存あり':''):
+              progress.state==='saving'?'SAVING WEIGHTS… '+checkpoint+(progress.warning?' · '+progress.warning:''):
+              progress.state==='queued'?'SAVE REQUEST QUEUED… '+checkpoint:
+              checkpoint+(progress.warning?' · '+progress.warning:'')+broken;
  setText('evalCheckpoint',status);
- if(progress.state==='error')setText('evalStatus','SAVE ERROR');
+ // A failed manual export must not overwrite live inference status.
+ if(progress.state==='error'&&!cp && queuedEval)setText('evalStatus','SAVE ERROR');
 }
 // Actual telemetry samples, not generated chart data or inferred validation metrics.
 const NS='http://www.w3.org/2000/svg';
@@ -1019,14 +1459,23 @@ function chartAxisNumber(value,field){
   return ['accuracy','pt_accuracy','sft_accuracy','sft_preference_accuracy','ppo_reference_match'].includes(field)?(value*100).toFixed(1)+'%':
       (Math.abs(value)>=100?value.toFixed(1):value.toFixed(Math.abs(value)<1?3:2));
 }
+function graphRoom(){return (selectedByUser&&selected?.local?selected.room_id:null)||activatedRoom||run.model_id||null;}
+function currentRoomTelemetry(){
+ // Old worker may still train while a different model has been selected.
+ // Its live samples must never be merged into the new model's history.
+ return !run.model_id||graphRoom()===run.model_id?latestTelemetry:[];
+}
 function chartPoints(field){
- const available=chartTelemetry.length?chartTelemetry:latestTelemetry;
+ const live=currentRoomTelemetry();
+ const available=chartTelemetry.length?chartTelemetry:live;
  const period=Number(get('chartWindow'));
- const fresh=latestTelemetry.at(-1);
- const high=Number(fresh?.elapsed_s);
+ const fresh=live.at(-1);
+ const high=Number(chartHistoryAxis==='elapsed'&&chartTelemetry.length?chartTelemetry.at(-1)?.elapsed_s:fresh?.elapsed_s);
  // Enforce the selected time range even while appending the live tail.
  const cutoff=period&&Number.isFinite(high)?high-period:-Infinity;
- const combined=available.concat(latestTelemetry.slice(-8));
+ // Distinct local peer profiles have independent step counters. The server
+ // combines them on a wall-time axis; never splice raw-profile steps into it.
+ const combined=available.concat(chartHistoryAxis==='elapsed'&&chartTelemetry.length?[]:live.slice(-8));
  const unique=new Map();
  for(const s of combined){
   const x=Number(s?.steps),y=Number(s?.[field]),elapsed=Number(s?.elapsed_s);
@@ -1037,7 +1486,25 @@ function chartPoints(field){
  const points=Array.from(unique.values()).sort((a,b)=>a.x-b.x);
  // Rendering >1,600 SVG path segments for each objective can freeze WebKit.
  // Evenly downsample only the DRAWN points, retaining original telemetry on disk.
- if(points.length>360){const sampled=[];for(let i=0;i<360;i++)sampled.push(points[Math.round(i*(points.length-1)/359)]);return sampled;}
+ if(points.length>360){
+   // Preserve local extrema instead of losing OOM/loss spikes to a simple
+   // uniform redraw downsample. Keep both chronological endpoints.
+   const sampled=[points[0]],bins=179;
+   for(let b=0;b<bins;b++){
+     const lo=1+Math.floor(b*(points.length-2)/bins);
+     const hi=1+Math.floor((b+1)*(points.length-2)/bins);
+     if(lo>=hi)continue;
+     let low=lo,high=lo;
+     for(let i=lo+1;i<hi;i++){
+       if(points[i].y<points[low].y)low=i;
+       if(points[i].y>points[high].y)high=i;
+     }
+     sampled.push(points[Math.min(low,high)]);
+     if(low!==high)sampled.push(points[Math.max(low,high)]);
+   }
+   sampled.push(points[points.length-1]);
+   return sampled;
+ }
  return points;
 }
 function plot(id,field,precomputedPoints=null){
@@ -1086,7 +1553,7 @@ function plot(id,field,precomputedPoints=null){
    for(const element of [inspectLine,inspectDot,inspectText])element.setAttribute('visibility','visible');
    inspectLine.setAttribute('x1',px);inspectLine.setAttribute('x2',px);
    inspectDot.setAttribute('cx',px);inspectDot.setAttribute('cy',py);
-   inspectText.textContent='STEP '+Math.round(selected.x).toLocaleString()+'  •  '+chartAxisNumber(selected.y,field);
+   inspectText.textContent=(chartHistoryAxis==='elapsed'?'TIME ':'STEP ')+Math.round(selected.x).toLocaleString()+(chartHistoryAxis==='elapsed'?'s':'')+'  •  '+chartAxisNumber(selected.y,field);
  }
  overlay.addEventListener('pointermove',inspect);
  overlay.addEventListener('pointerdown',inspect);
@@ -1124,8 +1591,8 @@ function chartSignature(){
  // status and latest training metrics have not changed. Explicit refreshes
  // (scroll, focus, history load) force a repaint regardless.
  const metrics=row=>row?[row.steps,row.elapsed_s,...objectivePlots.map(([,field])=>row[field])]:null;
- return JSON.stringify([historyVersion,get('chartWindow'),get('chartFocus'),
-  metrics(latestTelemetry.at(-1)),chartTelemetry.length,metrics(chartTelemetry.at(-1))]);
+ return JSON.stringify([graphRoom(),historyVersion,chartHistoryAxis,get('chartWindow'),get('chartFocus'),
+  metrics(currentRoomTelemetry().at(-1)),chartTelemetry.length,metrics(chartTelemetry.at(-1))]);
 }
 function scheduleChartPaint(force=false){
  if(currentTab!=='training'||document.hidden)return;
@@ -1151,29 +1618,33 @@ $('chartsPanel').addEventListener('scroll',()=>{
   if(scrollPaintTimer!==null)return;
   scrollPaintTimer=setTimeout(()=>{scrollPaintTimer=null;scheduleChartPaint(true);},120);
 },{passive:true});
+let historyRefreshQueued=false;
 async function refreshChartHistory(force=false){
-  if(historyPending||(!force&&Date.now()-lastHistoryFetch<12000))return;
-  if(!run.model_id){chartTelemetry=[];return;}
-  historyPending=true;const version=historyVersion;const modelId=run.model_id;
+  if(historyPending){if(force)historyRefreshQueued=true;return;}
+  if(!force&&Date.now()-lastHistoryFetch<12000)return;
+  const modelId=graphRoom();
+  if(!modelId){chartTelemetry=[];return;}
+  historyPending=true;lastHistoryFetch=Date.now();const version=historyVersion;
   try{
     const seconds=Number(get('chartWindow'));
-    const result=await api('history',{window_seconds:seconds,max_points:seconds===0||seconds>=86400?1600:800});
-    if(version===historyVersion&&modelId===run.model_id){
+    const result=await api('history',{room:modelId,window_seconds:seconds,max_points:seconds===0||seconds>=86400?1600:800});
+    if(version===historyVersion&&modelId===graphRoom()&&result.model_id===modelId){
       chartTelemetry=Array.isArray(result.telemetry)?result.telemetry:[];
+      chartHistoryAxis=result.history_axis==='elapsed'?'elapsed':'steps';
       lastHistoryFetch=Date.now();
       scheduleChartPaint(true);
     }
-  }finally{historyPending=false;}
+  }finally{historyPending=false;if(historyRefreshQueued){historyRefreshQueued=false;void refreshChartHistory(true).catch(()=>{});}}
 }
 $('chartFocus').addEventListener('change',()=>{
  const choice=get('chartFocus');
  for(const group of ['loss','accuracy','pt','sft','ppo'])$('chartsPanel').classList.toggle('focus-'+group,choice===group);
  scheduleChartPaint(true);
 });
-$('chartWindow').addEventListener('change',()=>{historyVersion++;lastHistoryFetch=0;chartTelemetry=[];void safe('History',()=>refreshChartHistory(true))();drawRun();});
-function drawRun(){const latest=latestTelemetry.at(-1);const active=run.running;const relay=active&&run.relay_only;const label=relay?t('relay'):active?(run.stopping?t('stopping'):t('training')):t('idle');
- setText('runStatus',label+(active&&run.pid?' · PID '+run.pid:''));const loss=latest?.loss;const acc=latest?.accuracy;setText('monitorLoss',loss!=null?Number(loss).toFixed(3):'—');setText('monitorAccuracy',acc!=null?(100*Number(acc)).toFixed(1)+'%':'—');setText('monitorSpeed',latest?.steps_per_s!=null?Number(latest.steps_per_s).toFixed(2):'—');setText('monitorSteps',latest?.steps??0);if(latest?.publish_steps!=null)setText('trainAutoPublish',latest.publish_steps+' / publish');if(latest?.membership_count!=null)setText('trainAutoPeers',String(latest.membership_count)+' online');else if(latest?.channels!=null)setText('trainAutoPeers',String((latest.channels||0)+1)+'+ observed');setText('monitorUpdates',(latest?.emitted??0)+' / '+(latest?.inbound_applied??0)+' updates');setText('monitorQueue',latest?.inbox??'0');setText('monitorChannels',latest?.channels??'0');setText('lossLatest',loss!=null?Number(loss).toFixed(4):'—');setText('accuracyLatest',acc!=null?(Number(acc)*100).toFixed(2)+'%':'—');
- setText('dockModel',active?(selected?.model||get('model')||'KCIA'):'NO ACTIVE TRAINING');setText('dockState',label+(latest?.steps!=null?' · '+latest.steps+' steps':''));setText('dockLoss',loss!=null?'LOSS '+Number(loss).toFixed(4):'LOSS —');$('dockProgress').className='progress-fill'+(relay?' relay':active?' running':'');$('dockToggle').textContent=active&&!relay?t('pause'):t('start');
+$('chartWindow').addEventListener('change',()=>{historyVersion++;lastHistoryFetch=0;/* retain the last good graph until its next history fetch succeeds */void safe('History',()=>refreshChartHistory(true))();drawRun();});
+function drawRun(){const latest=(currentRoomTelemetry().at(-1)||chartTelemetry.at(-1));const active=run.running;const relay=active&&run.relay_only;const health=run.training_health||null;const label=active&&graphRoom()!==run.model_id?'前のモデル · '+(health?.label||t('training'))+' · Startで切替':health?.label||(relay?t('relay'):active?(run.stopping?t('stopping'):t('training')):t('idle'));
+ setText('runStatus',label+(health?.reason?' · '+health.reason:'')+(active&&run.pid?' · PID '+run.pid:''));const loss=latest?.loss;const acc=latest?.accuracy;setText('monitorLoss',loss!=null?Number(loss).toFixed(3):'—');setText('monitorAccuracy',acc!=null?(100*Number(acc)).toFixed(1)+'%':'—');setText('monitorSpeed',latest?.steps_per_s!=null?Number(latest.steps_per_s).toFixed(2):'—');setText('monitorSteps',latest?.steps??0);if(latest?.publish_steps!=null)setText('trainAutoPublish',latest.publish_steps+' / publish');if(latest?.membership_count!=null)setText('trainAutoPeers',String(latest.membership_count)+' online');else if(latest?.channels!=null)setText('trainAutoPeers',String((latest.channels||0)+1)+'+ observed');if(active&&graphRoom()===run.model_id&&latest?.context_effective_tokens!=null){const initial=latest.context_configured_tokens??latest.context_effective_tokens, current=latest.context_effective_tokens, observed=latest.context_batch_tokens;setText('trainAutoContext','上限 '+initial+' → 実行 '+current+(observed!=null?' · batch '+observed:'')+' tokens');}setText('monitorUpdates',(latest?.emitted??0)+' / '+(latest?.inbound_applied??0)+' updates');setText('monitorQueue',latest?.inbox??'0');setText('monitorChannels',latest?.channels??'0');setText('lossLatest',loss!=null?Number(loss).toFixed(4):'—');setText('accuracyLatest',acc!=null?(Number(acc)*100).toFixed(2)+'%':'—');
+ setText('dockModel',active?(models.find(x=>x.room_id===run.model_id)?.model||run.model_id||'KCIA'):'NO ACTIVE TRAINING');setText('dockState',label+(latest?.steps!=null?' · '+latest.steps+' steps':''));setText('dockLoss',loss!=null?'LOSS '+Number(loss).toFixed(4):'LOSS —');$('dockProgress').className='progress-fill'+(relay?' relay':active?' running':'');$('dockToggle').textContent=active&&!relay?t('pause'):t('start');
  setText('networkBadge',active?label.toUpperCase():'OFFLINE');setText('networkChannels',latest?.channels??0);setText('networkPush',latest?.push_mib!=null?latest.push_mib+' MiB':'—');setText('networkRepair',latest?.repair_mib!=null?latest.repair_mib+' MiB':'—');setText('networkDuplicates',latest?.inbound_duplicates??'—');setText('networkApplied',latest?.inbound_applied??'—');setText('networkInbox',latest?.inbox??'—');setText('networkLocalName',latest?.peer_id?short(latest.peer_id,25):'—');
  if(latest?.bandit_trials!==undefined){
    const n=Number(latest.bandit_trials)||0,g=latest.bandit_gain_per_1000;
@@ -1182,7 +1653,7 @@ function drawRun(){const latest=latestTelemetry.at(-1);const active=run.running;
      (g==null?'—':Number(g).toFixed(3))+' · estimated signed MiB/step='+
      (cost==null?'—':Number(cost).toFixed(2))+' · local-only proxy');
  }
- if(currentTab==='training')scheduleChartPaint();if(currentTab==='models')drawSelection();}
+ if(currentTab==='training')scheduleChartPaint();if(currentTab==='models')drawSelectionMetrics();}
 let lastNetworkSignature='';
 function drawGraph(){const svg=$('networkGraph');const last=latestTelemetry.at(-1);const peers=(run.running&&Array.isArray(last?.connected_peers))?last.connected_peers.slice(0,24):[];const actualPeerCount=run.running&&Array.isArray(last?.connected_peers)?last.connected_peers.length:0;const cx=380,cy=210;
  const signature=JSON.stringify([run.running,peers,actualPeerCount,lang]);
@@ -1193,9 +1664,9 @@ function drawGraph(){const svg=$('networkGraph');const last=latestTelemetry.at(-
  if(actualPeerCount>peers.length)svg.append(svgEl('text',{x:cx,y:280,'text-anchor':'middle',fill:'#8cbea0','font-size':11},'+'+(actualPeerCount-peers.length)+' more directly connected peers'));
  if(!peers.length)svg.append(svgEl('text',{x:cx,y:325,'text-anchor':'middle',fill:'#739784','font-size':14},t('noNetwork')));}
 let pollPending=false,evalPending=false,historyModel=null;
-async function poll(){if(pollPending)return;pollPending=true;try{const result=await api('status');run=result;latestTelemetry=result.telemetry||[];if(result.model_id!==historyModel){historyModel=result.model_id;historyVersion++;chartTelemetry=[];lastHistoryFetch=0;}if(currentTab==='training'&&result.model_id)void refreshChartHistory().catch(()=>{});if(result.checkpoint_ready)setText('storageStatus',result.checkpoint_file);if(!$('bridgeState').classList.contains('online')){$('bridgeState').textContent='● KCIA WAN · GUI READY';$('bridgeState').classList.add('online');}drawRun();if(currentTab==='network')drawGraph();const value=result.logs||'—';if(value!==lastLog){const log=$('logs');log.textContent=value.split('\n').slice(-9).join('\n');lastLog=value;}
+async function poll(){if(pollPending)return;pollPending=true;try{const result=await api('status');run=result;latestTelemetry=result.telemetry||[];if(graphRoom()!==historyModel){historyModel=graphRoom();historyVersion++;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;}if(currentTab==='training'&&graphRoom())void refreshChartHistory().catch(()=>{});if(result.checkpoint_ready)setText('storageStatus',result.checkpoint_file);if(!$('bridgeState').classList.contains('online')){$('bridgeState').textContent='● KCIA WAN · GUI READY';$('bridgeState').classList.add('online');}drawRun();if(currentTab==='network')drawGraph();const value=result.logs||'—';if(value!==lastLog){const log=$('logs');log.textContent=value.split('\n').slice(-9).join('\n');lastLog=value;}
  }catch(e){setText('bridgeState','Bridge offline · '+e.message);$('bridgeState').classList.remove('online');}finally{pollPending=false;}}
-async function loopEval(){if(evalPending)return;evalPending=true;try{await pollEval();}catch(e){setText('evalStatus','ERROR');setText('evalResult','Inference status error: '+String(e?.message||e));}finally{evalPending=false;}}
+async function loopEval(){if(evalPending)return;evalPending=true;try{await pollEval();}catch(e){const msg=String(e?.message||e);if(msg.includes('RPC timeout')){setText('evalStatus','RECONNECTING');setText('evalResult','状態取得を再試行しています（推論は自動再送しません）…');}else{setText('evalStatus','ERROR');setText('evalResult','Inference status error: '+msg);}}finally{evalPending=false;}}
 // Objective configuration is a ROOM-CREATION concern; place its existing
 // validated controls directly below model identity instead of TRAINING.
 const newModelPane=$('panel-new');
@@ -1215,11 +1686,12 @@ if(newModelPane&&$('mixedPanel')){
   const dialog=$('objectiveDialog');
   let priorObjectiveFocus=null;
   function updateObjectiveSummary(){
-    const mode=[['PT','mixPtEnabled'],['SFT','mixSftEnabled'],['PPO','mixPpoEnabled'],['Preference-SFT','mixPrefEnabled']].filter(x=>get(x[1])==='on').map(x=>x[0]).join(' + ');
+    const mode=[['PT','mixPtEnabled'],['SFT','mixSftEnabled'],[get('mixRlAlgorithm').toUpperCase(),'mixPpoEnabled'],['Preference-SFT','mixPrefEnabled']].filter(x=>get(x[1])==='on').map(x=>x[0]).join(' + ');
     const sft=get('mixSftHfRepo')||'未設定';
     const ppo=get('mixPpoHfRepo')||'未設定';
     setText('objectiveSummary',mode+(get('mixSftEnabled')==='off'&&get('mixPpoEnabled')==='off'?'':(' · SFT: '+sft+' · PPO: '+ppo)));
   }
+  refreshObjectiveSummary=updateObjectiveSummary;
   function openObjectiveDialog(){
     priorObjectiveFocus=document.activeElement;
     dialog.hidden=false;
@@ -1231,7 +1703,7 @@ if(newModelPane&&$('mixedPanel')){
     // Hub selection is a nested dialog; close that first.
     if(!$('hubPicker').hidden){closeHubPicker();}
     dialog.hidden=true;
-    updateObjectiveSummary();
+    updateObjectiveSummary();updateNewObjectiveQuick();
     if(priorObjectiveFocus && priorObjectiveFocus.isConnected && priorObjectiveFocus.focus)priorObjectiveFocus.focus();
   }
   $('chooseObjectives').addEventListener('click',openObjectiveDialog);
@@ -1251,6 +1723,8 @@ if(newModelPane&&$('mixedPanel')){
     }
   });
   $('mixEnabled').addEventListener('change',updateObjectiveSummary);
+  $('objectiveDialogBody').addEventListener('input',updateNewObjectiveQuick);
+  $('objectiveDialogBody').addEventListener('change',updateNewObjectiveQuick);
   updateObjectiveSummary();
   const refresh=$('trainReinitEvery')?.closest('label');
   if(refresh){const section=create('div','new-optimization-panel');
@@ -1258,6 +1732,80 @@ if(newModelPane&&$('mixedPanel')){
     const description=create('p','tiny muted','ReLoRA refresh after N signed publications. Default 20 for new rooms; existing rooms stay pinned.');
     section.append(heading,description,refresh);newModelPane.append(section);}
 }
+// v150.65: private dataset editor, independent of NEW MODEL and signed defaults.
+let peerDataState=null,peerDataBusy=false;
+function peerSummary(){
+ const d=peerDataState;
+ $('peerDataOpen').disabled=!d||d.room!==get('room');
+ if(!d){setText('peerDataSummary','保存済みルームを選択してください');return;}
+ const items=['PT: '+(d.pt_sources.length?'独自 '+d.pt_sources.map(x=>x.repo).join(', '):'ルーム既定')];
+ for(const role of ['sft','ppo'])if(d.room_mixed?.[role+'_hf_repo']){
+  const e=d.choices[role]||{mode:'room'},name=role==='ppo'?(d.room_mixed.rl_algorithm||'ppo').toUpperCase():'SFT';
+  items.push(name+': '+(e.mode==='off'?'OFF':e.mode==='room'?'ルーム既定':e.fields?.[role+'_hf_repo']||'ローカルJSONL'));
+ }
+ if(d.legacy_mixed)items.push('旧形式のRL/SFT設定は従来の設定を維持');
+ setText('peerDataSummary',items.join(' · '));
+}
+async function loadPeerData(room){const d=await api('peerData',{room});if(get('room')!==room)return;peerDataState=d;peerPtSources=d.pt_sources||[];$('peerPtMode').value=peerPtSources.length?'custom':'room';peerSummary();}
+function privateMixedPayload(){if(peerDataState?.room===get('room')&&peerDataState.room_mixed){if(!peerDataState.effective_mixed)throw Error('個別データセットの設定が無効です。TRAINING → 個別データセットで修正してください');return peerDataState.effective_mixed;}return mixedPayload();}
+function pdInput(root,label,value='',type='text',wide=false){const l=create('label',wide?'wide':'');l.append(create('span','',label));const i=create('input');i.type=type;i.value=value??'';l.append(i);root.append(l);return i;}
+function pdSelect(root,label,opts,value){const l=create('label');l.append(create('span','',label));const s=create('select');for(const [key,name] of opts){const o=create('option','',name);o.value=key;s.append(o);}s.value=value;l.append(s);root.append(l);return s;}
+function pdButton(root,label,fn){const b=create('button','secondary',label);b.type='button';b.addEventListener('click',safe(label,fn));root.append(b);return b;}
+function pdActions(root){const n=create('div','peer-data-actions');root.append(n);return n;}
+function pdRole(root,title,desc){const n=create('section','peer-data-role');n.append(create('h3','',title),create('div','muted peer-data-default',desc));root.append(n);return n;}
+let peerDataFieldSerial=0;
+function pdHubFields(root,role,initial,columns){
+ const grid=create('div','peer-data-fields');root.append(grid);
+ const repo=pdInput(grid,'Hugging Face repository',initial.repo||'','text',true),revision=pdInput(grid,'固定コミット SHA',initial.revision||'','text',true),config=pdInput(grid,'Config',initial.config||''),split=pdInput(grid,'Split',initial.split||'train');
+ const acts=pdActions(root),note=create('div','tiny muted','コミット固定・列マッピングを確認してください。');root.append(note);
+ const serial=++peerDataFieldSerial,configList=create('datalist'),splitList=create('datalist');configList.id='peerDataConfig'+serial;splitList.id='peerDataSplit'+serial;config.setAttribute('list',configList.id);split.setAttribute('list',splitList.id);root.append(configList,splitList);let knownVariants=[];
+ const suggest=(list,values)=>list.replaceChildren(...[...new Set(values)].filter(Boolean).map(v=>{const o=create('option');o.value=v;return o;}));
+ const suggestSplits=()=>suggest(splitList,[...knownVariants.filter(v=>!config.value||v.config===config.value).map(v=>v.split),ALL_HF_SPLITS]);config.addEventListener('input',suggestSplits);
+ const colInputs={};for(const [k,v] of Object.entries(columns))colInputs[k]=pdInput(grid,k,v);
+ repo.addEventListener('input',()=>{revision.value='';config.value='';knownVariants=[];suggest(configList,[]);suggestSplits();});
+ const room=get('room');const current=()=>!$('peerDataDialog').hidden&&get('room')===room&&root.isConnected;
+ const fill=info=>{repo.value=info.repo;revision.value=info.revision;const variants=info.variants||[],configs=[...new Set(variants.map(v=>v.config))];knownVariants=variants;suggest(configList,configs);config.value=configs.length===1?configs[0]:'';split.value=variants.some(v=>v.split==='train')?'train':variants.length===1?variants[0].split:ALL_HF_SPLITS;suggestSplits();note.textContent=variants.length?'候補: '+variants.slice(0,12).map(v=>v.config+'/'+v.split).join(', '):'コミット固定済み。Config・Splitは必要に応じて指定してください。';};
+ const search=pdButton(acts,'Hubから探す',async()=>{await openHubPicker(role,search);});search.peerDataChoose=fill;search.peerDataCurrent=current;
+ pdButton(acts,'SHA固定・Split確認',async()=>{const id=repo.value.trim();const info=await api('mixPinDataset',{repo:id});if(current()&&repo.value.trim()===id)fill(info);});
+ return {read:()=>({repo:repo.value.trim(),revision:revision.value.trim(),config:config.value.trim(),split:split.value.trim(),columns:Object.fromEntries(Object.entries(colInputs).map(([k,v])=>[k,v.value.trim()]))}),note,colInputs,acts,current};
+}
+let peerDataRead=null;
+function renderPeerDataEditor(reset=false){
+ const d=peerDataState,root=$('peerDataEditors');root.replaceChildren();if(!d)return;
+ const pt=pdRole(root,'PT · 事前学習','ルーム既定: '+d.room_pt.map(x=>x.repo+' / '+x.split).join(', '));
+ const ptMode=pdSelect(pt,'使用するデータ',[['room','ルーム既定'],['custom','自分のHubデータセット']],!reset&&d.pt_sources.length?'custom':'room');
+ const ptBox=create('div','peer-data-fields wide');pt.append(ptBox);const ptReaders=[];
+ const task=get('task'),defaultColumns=task==='seq2seq-lm'?{input:'input',target:'target'}:task==='sequence-classification'?{text:'text',label:'label'}:{text:'text'};
+ function addPt(source={}){if(ptReaders.length>=12)throw Error('PTデータセットは最大12件');const row=create('div','peer-data-pt-row wide');ptBox.insertBefore(row,add);const h=pdHubFields(row,'pt',source,source.columns||defaultColumns);const weight=pdInput(row,'混合比重',source.weight||1,'number');const reader=()=>{const x=h.read();return {...x,config:x.config||null,weight:Number(weight.value)};};ptReaders.push(reader);pdButton(row,'このデータセットを削除',()=>{row.remove();ptReaders.splice(ptReaders.indexOf(reader),1);});}
+ const add=pdButton(ptBox,'＋ PTデータセット',()=>addPt());add.classList.add('wide');for(const s of reset?[]:d.pt_sources)addPt(s);if(!ptReaders.length)addPt();ptBox.hidden=ptMode.value==='room';ptMode.addEventListener('change',()=>{ptBox.hidden=ptMode.value==='room';});
+ const readers={};
+ for(const role of ['sft','ppo']){
+  const shared=d.room_mixed,name=role==='sft'?'SFT · 教師あり学習':((shared?.rl_algorithm||'ppo').toUpperCase()+' · 強化学習');
+  if(!shared?.[role+'_hf_repo']){pdRole(root,name,d.legacy_mixed?'旧ルーム: 既存の学習ポリシーを維持します。':'このルームでは無効です。');continue;}
+  const prefix=role+'_hf_',other=role==='sft'?'response':'reference',e=reset?{mode:'room'}:d.choices[role]||{mode:'room'},f=e.mode==='custom'?e.fields:shared;
+  const card=pdRole(root,name,'ルーム既定: '+shared[prefix+'repo']+' / '+shared[prefix+'split']+(role==='ppo'?' · Reward: '+shared.ppo_reward:''));
+  const mustUse=role==='sft'?Number(shared.sft_pref_coef)>0:!!shared.distributed_critic||Number(shared.ppo_reference_aux_coef)>0;
+  const mode=pdSelect(card,'使用するデータ',[['room','ルーム既定'],['custom','自分のデータセット'],...(!mustUse?[['off','このピアでは学習しない']]:[])],mustUse&&e.mode==='off'?'room':e.mode);if(mustUse)card.append(create('small','muted','署名済みポリシーにより、この学習データは必須です。'));
+  const custom=create('div','peer-data-role');card.append(custom);const source=pdSelect(custom,'データ形式',[['hf','Hugging Face Hub'],['local','ローカル JSONL']],f?.[role+'_jsonl']?'local':'hf');
+  const hub=create('div');custom.append(hub);const initial={repo:f?.[prefix+'repo']||'',revision:f?.[prefix+'revision']||'',config:f?.[prefix+'config']||'',split:f?.[prefix+'split']||'train'};
+  const cols={prompt:f?.[prefix+'prompt_column']||'prompt',[other]:f?.[prefix+other+'_column']||other};if(role==='sft')cols.rejected=f?.[prefix+'rejected_column']||'rejected';
+  const h=pdHubFields(hub,role,initial,cols);
+  pdButton(h.acts,'列を検証',async()=>{const x=h.read(),sig=JSON.stringify(x);h.note.textContent='最初の行を検証中…';const result=await api('mixProbeDataset',{role,repo:x.repo,revision:x.revision,config:x.config,split:x.split,prompt_column:x.columns.prompt,[other+'_column']:x.columns[other],rejected_column:x.columns.rejected,require_rejected:role==='sft'&&Number(shared.sft_pref_coef)>0,reward:shared.ppo_reward});if(h.current()&&JSON.stringify(h.read())===sig){if(result.mode==='columns'){h.colInputs.prompt.value=result.prompt_column;h.colInputs[other].value=result[other+'_column'];}h.note.textContent='確認済み: '+result.columns.join(', ');}});
+  const local=create('div');custom.append(local);const file=pdInput(local,'JSONL ファイル',f?.[role+'_jsonl']||'','text',true);pdButton(local,'ファイルを選択',async()=>{const v=await api('pickMixFile',{kind:role});if(! $('peerDataDialog').hidden&&file.isConnected&&v.path)file.value=v.path;});
+  local.append(create('small','muted',role==='sft'?'必要なキー: prompt / response'+(Number(shared.sft_pref_coef)>0?' / rejected':''):'必要なキー: prompt'+(shared.ppo_reward==='hf_model'?'':' / reference')));
+  const sync=()=>{custom.hidden=mode.value!=='custom';hub.hidden=source.value!=='hf';local.hidden=source.value!=='local';};mode.addEventListener('change',sync);source.addEventListener('change',sync);sync();
+  readers[role]=()=>{if(mode.value!=='custom')return {mode:mode.value};if(source.value==='local')return {mode:'custom',fields:{[role+'_jsonl']:file.value.trim()}};const x=h.read(),fields={[prefix+'repo']:x.repo,[prefix+'revision']:x.revision,[prefix+'config']:x.config,[prefix+'split']:x.split};for(const [key,val] of Object.entries(x.columns))fields[prefix+key+'_column']=val;return {mode:'custom',fields};};
+ }
+ peerDataRead=()=>({room:d.room,pt_sources:ptMode.value==='custom'?ptReaders.map(r=>r()):[],choices:Object.fromEntries(Object.entries(readers).map(([role,r])=>[role,r()]))});
+ setText('peerDataNotice',run.running&&run.model_id===d.room?'学習中: 保存後は切断してから開始してください（単なる一時停止・再開では変更されません）。':'保存後、次回の学習起動時に適用されます。');
+}
+function closePeerData(){if(peerDataBusy)return;if(!$('hubPicker').hidden&&hubPickerReturn?.peerDataChoose)closeHubPicker();$('peerDataDialog').hidden=true;$('peerDataOpen').focus();}
+$('peerDataOpen').addEventListener('click',()=>{if(!peerDataState||peerDataState.room!==get('room'))return;$('peerDataDialog').hidden=false;renderPeerDataEditor();$('peerDataClose').focus();});
+for(const id of ['peerDataClose','peerDataBackdrop'])$(id).addEventListener('click',closePeerData);
+$('peerDataReset').addEventListener('click',()=>{if(!peerDataBusy)renderPeerDataEditor(true);});
+$('peerDataSave').addEventListener('click',safe('Save peer datasets',async()=>{if(peerDataBusy||!peerDataRead)return;const payload=peerDataRead();if(payload.room!==get('room'))throw Error('ルームが変わりました');if($('peerDataEditors').querySelector('select')?.value==='custom'&&!payload.pt_sources.length)throw Error('PTデータセットを追加してください');peerDataBusy=true;$('peerDataSave').disabled=true;try{const d=await api('savePeerData',payload);if(get('room')!==payload.room)return;peerDataState=d;peerPtSources=d.pt_sources;$('peerPtMode').value=peerPtSources.length?'custom':'room';peerSummary();setText('peerDataNotice','保存しました。次回の学習起動から適用されます。');notify('個別データセットを保存しました');}catch(e){setText('peerDataNotice',String(e.message||e));throw e;}finally{peerDataBusy=false;$('peerDataSave').disabled=false;}}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('peerDataDialog').hidden&&$('hubPicker').hidden)closePeerData();});
+
 let deviceProbeStarted=false;
 function ensureDeviceCapabilities(){
  if(deviceProbeStarted)return;
@@ -1277,11 +1825,13 @@ function ensureDeviceCapabilities(){
 }
 let bootTimersInstalled=false;
 async function boot(){
- if(startup)return;
+ if(startup)return bootPromise;
  startup=true;
  setText('bridgeState','CONNECTING · KCIA WAN');
+ bootPromise=(async()=>{
  try{
    const settings=await api('defaults');
+   startupPreferredRoom=settings.last_training_room||settings.last_room||null;
    for(const id of ['room','model','revision','task','ws','seed','kind'])$(id).value=settings[id];
    $('modelInitialization').value=settings.initialization;
    lastModelForRevision=settings.model;
@@ -1296,6 +1846,15 @@ async function boot(){
    $('trainTurnTransport').value=settings.turn_transport||'auto';
    $('trainRelayOnly').value=settings.relay_only?'on':'off';
    $('trainBanditWireCost').value=String(settings.bandit_wire_cost??0.08);
+   $('trainPartialLohaFraction').value=String(settings.partial_loha_fraction??1);
+   $('trainStalenessHalfLife').value=String(settings.staleness_half_life_events??0);
+   $('trainDilocoInnerSteps').value=String(settings.diloco_inner_steps??0);
+   for(const [key,id,defaultValue] of [
+     ['resource_cpu_threads','trainResourceCpuThreads',4],
+     ['resource_max_memory_gib','trainResourceRamGib',0],
+     ['resource_gpu_fraction','trainResourceGpuFraction',.8],
+     ['resource_train_minutes','trainResourceTrainMinutes',0],
+     ['max_global_delta_rms','trainMaxGlobalDeltaRms',1.]])$(id).value=String(settings[key]??defaultValue);
    updatePublishControls();
    $('trainStreamingBase').value=settings.streaming_base?'on':'off';
    sources=settings.sources||[];
@@ -1304,20 +1863,27 @@ async function boot(){
    $('bridgeState').classList.add('online');
    // These are deliberately detached; every UI event handler is already live.
    void poll();
-   void refreshModels().then(async()=>{
-     if(!settings.last_room)return;
-     const entry=models.find(x=>x.room_id===settings.last_room&&x.local&&
-       (get('networkMode')==='local'||x.on_wan||x.wan_registered));
-     if(!entry)return;
+   await refreshModels();
+   const preferred=startupPreferredRoom;
+   const entry=preferred?models.find(x=>x.room_id===preferred&&x.local):null;
+   if(entry&&!selectedByUser){
+     // Restore the last *trained* local room, not the highest-ranked public
+     // room. A saved private room may require the ALL directory filter.
+     selected=entry;
+     selectedByUser=true;
+     if(get('modelScope')==='public'&&!entry.on_wan&&!entry.wan_registered)
+       $('modelScope').value='all';
+     drawModels();drawSelection();
      try{
-       const restored=await api('select',{room:entry.room_id,ws:get('ws')});
-       applyManifest(restored,entry.room_id);
-       await reloadMixed(entry.room_id);await loadPeerPtSettings(entry.room_id);
-       activatedRoom=entry.room_id;
-       selected=models.find(x=>x.room_id===entry.room_id)||entry;
-       drawModels();drawSelection();
-     }catch(e){notify('Resume selection: '+String(e.message||e),true);}
-   }).catch(e=>notify('Local model directory: '+String(e.message||e),true));
+       await selectModel();
+       notify(lang==='ja'?'前回の学習モデルを復元しました':'Previous training model restored');
+     }catch(e){
+       // Keep the selected card so a subsequent Start can retry loading.
+       // Do not invent a new room or use unrelated public models.
+       notify('Resume selection: '+String(e.message||e),true);
+     }
+   }
+   startupPreferredRoom=null;
    // Device detection imports PyTorch. Do not invoke it during first paint;
    // only request when user actually opens model creation or training.
    if(!bootTimersInstalled){
@@ -1335,7 +1901,12 @@ async function boot(){
    $('bridgeState').textContent='RECONNECT · '+String(e.message||e);
    $('bridgeState').classList.remove('online');
    startup=false;
+ }finally{
+   startupPreferredRoom=null;
  }
+ })();
+ try{return await bootPromise;}
+ finally{if(!startup)bootPromise=null;}
 }
 // Native window operations must be fire-and-forget. In particular, awaiting
 // destroy() through the RPC that belongs to the destroyed WebView can deadlock.

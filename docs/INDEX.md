@@ -1,6 +1,12 @@
-- [v137 品質監査とボトルネック修正](../README_V137_AUDIT_JA.md)
+- [v137 品質監査とボトルネック修正](releases/README_V137_AUDIT_JA.md)
 - [v136以前の統合リリース履歴](releases/RELEASE_HISTORY_PRE_V137.md)
 # KCIA ドキュメント索引
+
+- [v149 GPT-2射影と遠隔LoHA最適化](../README_V149_PROJECTION_CACHE_JA.md)
+
+- [現行クイックスタート](guides/QUICKSTART_JA.md)
+- [v147 WAN転送ホットパス最適化](guides/WAN_TRANSFER_HOTPATH_JA.md)
+- [参加者保護仕様](guides/PARTICIPANT_SAFETY_JA.md)
 
 - [v114 GUI作成修正・HFモデルピッカー・ロゴ](releases/README_V114_GUI_CREATION_MODEL_PICKER_JA.md)
 - [v113 Cloudflare公開ネットワーク](releases/README_V113_PUBLIC_CLOUDFLARE_GUI_JA.md)

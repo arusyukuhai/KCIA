@@ -18,12 +18,14 @@ QUANTIZED=('int8','fp4','nf4','torchao-int4')
 PRECISIONS=('auto','fp32','fp16','bf16',*QUANTIZED)
 
 
-def resolve_precision(torch, precision):
+def resolve_precision(torch, precision, device_preference='auto'):
     """Select a precision actually supported by this device, not a CUDA default."""
     if precision not in PRECISIONS:
         raise ValueError('unsupported inference precision: '+str(precision))
     if precision != 'auto':
         return precision
+    if device_preference == 'cpu':
+        return 'fp32'
     if torch.cuda.is_available():
         return 'bf16' if torch.cuda.is_bf16_supported() else 'fp16'
     mps=getattr(torch.backends,'mps',None)
@@ -33,7 +35,11 @@ def resolve_precision(torch, precision):
     return 'fp32'
 
 
-def _compute_device(torch):
+def _compute_device(torch, device_preference='auto'):
+    if device_preference not in ('auto','cpu'):
+        raise ValueError('unsupported evaluation device preference')
+    if device_preference == 'cpu':
+        return 'cpu'
     if torch.cuda.is_available():
         return 'cuda'
     mps=getattr(torch.backends,'mps',None)
@@ -73,6 +79,8 @@ def friendly_error(exc):
     """Supplement the original exception with an actionable, non-misleading hint."""
     message=str(exc)
     lower=message.lower()
+    if 'out of memory' in lower and ('mps' in lower or 'cuda' in lower):
+        return 'GPUメモリ不足です。学習中のEVALはCPUで実行するか、学習を停止してから再試行してください。'
     if isinstance(exc,ModuleNotFoundError):
         return '必要な推論ライブラリがありません。transformers / accelerate / safetensors、量子化の場合は対応する追加ライブラリを導入してください。'
     if 'checkpoint' in lower or 'shard' in lower or 'snapshot' in lower:
@@ -103,9 +111,9 @@ def _transformers_dtype_key():
     return 'dtype'
 
 
-def model_options(torch, precision):
-    cuda=torch.cuda.is_available()
-    device=_compute_device(torch)
+def model_options(torch, precision, device_preference='auto'):
+    device=_compute_device(torch,device_preference)
+    cuda=(device=='cuda')
     opts={'device_map':'auto' if device!='cpu' else 'cpu','trust_remote_code':False,
           'use_safetensors':True}
     if precision in ('fp4','nf4','int8'):
@@ -234,7 +242,7 @@ def _streaming_snapshot_model(options, torch, manifest, config, precision, state
     from shutil import disk_usage
 
     _expected_weights_match(torch,model_cls,config,state)
-    config_args=model_options(torch,precision)  # Reject unsupported quantizers before exporting huge weights.
+    config_args=model_options(torch,precision,options.get('device_preference','auto'))  # Respect CPU fallback.
     temp_root=Path(options['temp_dir']).resolve(strict=True)
     # Full-size staging can be unavoidable with HF quantizers; surface this
     # before export rather than caching a giant half-checkpoint.
@@ -266,8 +274,24 @@ def run(options):
     import torch
     from .hf_load_v85 import load_hf_tokenizer
     from .room_manifest import validate_manifest
-    precision=resolve_precision(torch, options.get('precision','auto'))
+    device_preference=options.get('device_preference','auto')
+    if device_preference not in ('auto','cpu'):
+        raise ValueError('unsupported evaluation device preference')
+    precision=resolve_precision(torch, options.get('precision','auto'),device_preference)
+    print(f'KCIA EVAL DEVICE: {_compute_device(torch,device_preference)} precision={precision}',flush=True)
     manifest=validate_manifest(options['manifest'])
+    checkpoint_fallback=False
+    if options.get('scope','trained') == 'trained':
+        # Validate BEFORE allocating the model and before loading a tokenizer.
+        # A manifest can look usable in the GUI while a same-size cached
+        # object has been damaged. Never use it or silently load HF base.
+        from .eval_checkpoint_recovery_v15023 import select_verified_checkpoint
+        selected, rejected=select_verified_checkpoint(options,manifest['model'])
+        checkpoint_fallback=(str(Path(options['checkpoint']).resolve()) != selected['checkpoint'])
+        options={**options,**selected}
+        if rejected:
+            print('KCIA EVAL: skipped unusable checkpoint(s): '+
+                  '; '.join(rejected[:3]),flush=True)
     task=manifest['model']['architecture']
     model_cls=_model_class(manifest)
     source=options.get('scope','trained')
@@ -290,8 +314,11 @@ def run(options):
             if ((state['model_id'],state['revision']) !=
                 (manifest['model']['id'],options['checkpoint_revision'])):
                 raise ValueError('trained snapshot model identity mismatch')
-            if state['revision']!=manifest['model']['revision']:
-                raise ValueError('learned snapshot revision differs from selected model')
+            from .eval_identity_v15024 import allowed_eval_revisions, require_checkpoint_identity
+            root=options.get('checkpoint_room_root')
+            permitted=allowed_eval_revisions(root,manifest['model'],
+                         profile=Path(options['checkpoint']).parent.name,verify_base=True)
+            require_checkpoint_identity(state,manifest['model'],allowed_revisions=permitted)
             config=(create_config(manifest) if 'design' in manifest else
                     load_hf_config(name,revision=revision,trust_remote_code=False))
             config.use_cache=True
@@ -300,9 +327,9 @@ def run(options):
                 model=None
                 try:
                     model,_=load_snapshot_model(options,torch,manifest)
-                    opts=model_options(torch,precision)
+                    opts=model_options(torch,precision,device_preference)
                     model=model.to(dtype=opts.get('dtype',opts.get('torch_dtype')))
-                    target=_compute_device(torch)
+                    target=_compute_device(torch,device_preference)
                     if target!='cpu':
                         model=model.to(target)
                 except (torch.OutOfMemoryError, MemoryError):
@@ -330,7 +357,7 @@ def run(options):
             from .hf_config_v83 import load_hf_config
             config=load_hf_config(name,revision=revision,trust_remote_code=False)
             model=model_cls.from_pretrained(name,revision=revision,config=config,
-                                  **model_options(torch,precision))
+                                  **model_options(torch,precision,device_preference))
             try:yield model
             finally:del model
 
@@ -341,7 +368,20 @@ def run(options):
         usable_context,effective_tokens=_context_window(model,tok,new_token_budget)
         if new_token_budget and effective_tokens!=new_token_budget:
             print(f'KCIA: capped generation from {new_token_budget} to {effective_tokens} tokens for this context',flush=True)
-        inputs=tok(options['prompt'],return_tensors='pt',truncation=True,max_length=usable_context)
+        chat_native=None
+        generation_prompt=options['prompt']
+        if 'messages' in options:
+            from .eval_chat import render_chat_prompt, eos_ids, stop_sequences, matched_suffix, trim_completion
+            generation_prompt,chat_native=render_chat_prompt(tok,options['messages'])
+        # Keep the newest chat turn when the accumulated conversation is
+        # longer than the context window; standard right truncation would
+        # accidentally remove the user's latest question.
+        previous_side=getattr(tok,'truncation_side','right')
+        if chat_native is not None:tok.truncation_side='left'
+        try:
+            inputs=tok(generation_prompt,return_tensors='pt',truncation=True,max_length=usable_context,**({'add_special_tokens':False} if chat_native else {}))
+        finally:
+            if chat_native is not None:tok.truncation_side=previous_side
         if inputs['input_ids'].shape[-1]==0:
             starter=tok.bos_token_id if getattr(tok,'bos_token_id',None) is not None else tok.eos_token_id
             if starter is None:
@@ -363,13 +403,35 @@ def run(options):
             if task in ('causal-lm','seq2seq-lm'):
                 if pad_id is None:
                     raise ValueError('Tokenizer/model has neither pad_token_id nor eos_token_id; cannot generate safely')
+                # Training disables the KV cache to support checkpointing;
+                # evaluation must explicitly re-enable it if the architecture
+                # advertises support, avoiding full-prefix recomputation on
+                # every generated token. Never pass to custom models without
+                # a declared config.use_cache attribute.
+                cache_args=({'use_cache':True} if
+                            hasattr(model.config,'use_cache') else {})
+                chat_args={}
+                if chat_native is not None:
+                    boundaries=eos_ids(tok,model,chat=bool(chat_native))
+                    sequences=stop_sequences(tok,chat_native)
+                    initial=inputs['input_ids'].shape[-1] if task=='causal-lm' else 1
+                    if boundaries:chat_args['eos_token_id']=boundaries
+                    if sequences:
+                        from transformers import StoppingCriteria, StoppingCriteriaList
+                        max_suffix=max(map(len,sequences))
+                        class ChatStop(StoppingCriteria):
+                            def __call__(self,input_ids,scores,**kwargs):
+                                return bool(matched_suffix(input_ids[0,max(initial,input_ids.shape[-1]-max_suffix):].tolist(),sequences))
+                        chat_args['stopping_criteria']=StoppingCriteriaList([ChatStop()])
                 generated=model.generate(**inputs,max_new_tokens=effective_tokens,
-                                         do_sample=False,pad_token_id=pad_id)
+                                         do_sample=False,pad_token_id=pad_id,
+                                         **cache_args,**chat_args)
                 # Encoder-decoder generate() does not prefix the input prompt.
                 new_ids=(generated[0][inputs['input_ids'].shape[-1]:]
                          if task=='causal-lm' else generated[0])
-                text=tok.decode(new_ids,skip_special_tokens=True)
                 generated_tokens=int(new_ids.numel())
+                if chat_native is not None:new_ids=trim_completion(new_ids,sequences,boundaries)
+                text=tok.decode(new_ids,skip_special_tokens=True)
             elif task=='sequence-classification':
                 logits=model(**inputs).logits
                 probabilities=logits[0].float().softmax(-1)
@@ -393,12 +455,15 @@ def run(options):
                 text=tok.decode(replaced,skip_special_tokens=True)
                 generated_tokens=int(mask_positions.numel())
         return {'text':text,'model':name,'task':task,
-                'precision':precision,'tokens':generated_tokens,
+                'precision':precision,'device':_compute_device(torch,device_preference),
+                'tokens':generated_tokens,
                 'requested_max_tokens':options['max_tokens'],
                 'effective_max_tokens':effective_tokens,
                 'scope':('KCIA learned effective checkpoint' if state else 'Hugging Face base (explicit)'),
                 'checkpoint_seq':state['seq'] if state else None,
-                'checkpoint_tensors':len(state['tensors']) if state else None}
+                'checkpoint_tensors':len(state['tensors']) if state else None,
+                'checkpoint_fallback':checkpoint_fallback,
+                'chat_format':('native' if chat_native else 'plain-completion') if chat_native is not None else None}
 
 def main():
     input_path=Path(sys.argv[1]);output=Path(sys.argv[2])
@@ -414,9 +479,12 @@ def main():
         input_path.unlink(missing_ok=True)
     tmp=output.with_suffix('.tmp')
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,'w',encoding='utf8') as fh:
-        json.dump(result,fh,ensure_ascii=False)
-        fh.flush();os.fsync(fh.fileno())
-    os.replace(tmp,output)
+    try:
+        with os.fdopen(fd,'w',encoding='utf8') as fh:
+            json.dump(result,fh,ensure_ascii=False)
+            fh.flush();os.fsync(fh.fileno())
+        os.replace(tmp,output)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 if __name__=='__main__':main()

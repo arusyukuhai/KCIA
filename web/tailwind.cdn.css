@@ -863,6 +863,21 @@ label select {
     font-size: 12px;
     line-height: 1.7;
 }
+.eval-mode-selector { display:flex; flex-direction:column; gap:5px; font-size:13px; }
+.eval-mode-selector select { min-height:38px; font-size:14px; }
+.eval-chat-system textarea { width:100%; min-height:65px; resize:vertical; }
+.eval-chat-transcript { flex:1; min-height:160px; overflow-y:auto; padding:14px; border:1px solid var(--line); background:#0b1710; border-radius:9px; display:flex; flex-direction:column; gap:12px; }
+.eval-chat-transcript[hidden], .eval-chat-system[hidden] { display:none; }
+.eval-chat-hint { font-size:13px; line-height:1.6; color:#8dab99; }
+.eval-chat-turn { padding:11px 14px; border-radius:11px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere; font-size:15px; line-height:1.7; }
+.eval-chat-turn.user { align-self:flex-end; background:#174b32; border:1px solid #26724d; }
+.eval-chat-turn.assistant { align-self:flex-start; background:#172b20; border:1px solid #355140; }
+.eval-chat-turn.pending { opacity:.7; }
+.eval-chat-error { color:#ffccc8; background:#391e1e; border:1px solid #914747; padding:12px; border-radius:9px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+.eval-config.chat-mode .block-label { flex:0 0 auto; }
+.eval-config.chat-mode .block-label textarea { height:112px; min-height:112px; resize:vertical; }
+.eval-chat-role { display:block; font-weight:800; font-size:11px; letter-spacing:.08em; margin-bottom:4px; color:#b6eac8; }
+#evalChatTranscript:not([hidden]) + #evalResult { display:none; }
 .network-layout {
     display: grid;
     grid-template-columns: minmax(0, 1.6fr) minmax(250px, 0.72fr);
@@ -2110,3 +2125,94 @@ html,body,button,input,select,textarea,pre,code,svg text {font-family:var(--jp)!
 .font-status.font-error,.font-status.font-missing,.font-status.font-unsupported,.font-status.font-partial { color:#ffc59b; border-color:#81513a; }
 .font-status.font-loading { color:#b9cbbf; }
 @media (max-width:1130px) { .font-status {min-width:54px; padding-inline:4px;} .top-actions {gap:8px;} }
+
+/* v150.30 — direct dataset management in NEW MODEL, without new RPCs. */
+.new-dataset-workbench{display:flex;flex-direction:column;gap:8px;padding:12px 0 6px;border-top:1px solid #28533a;min-width:0;}
+.new-dataset-workbench .dataset-label-row{align-items:flex-start;}
+.new-dataset-workbench .dataset-label-row .buttonrow{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;}
+.new-dataset-workbench .dataset-label-row button{padding:5px 8px;font-size:10px;min-height:30px;}
+.new-pt-sources{display:flex;flex-direction:column;gap:5px;min-height:24px;}
+.new-pt-sources p{padding:7px 9px;background:#0d1b13;border:1px dashed #315342;border-radius:7px;}
+.new-pt-item{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#0c1d14;border:1px solid #274432;border-radius:8px;padding:7px 9px;min-width:0;}
+.new-pt-meta{display:flex;flex-direction:column;gap:3px;min-width:0;overflow:hidden;}
+.new-pt-meta strong{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.new-pt-meta small{font-size:10px;overflow-wrap:anywhere;line-height:1.3;}
+.new-pt-actions{display:flex;gap:4px;flex:none;}
+.new-pt-actions button{padding:4px 7px;min-height:28px;font-size:10px;}
+.new-pt-editor{border:1px solid #315a42;border-radius:9px;background:#0d2117;min-width:0;}
+.new-pt-editor > summary{cursor:pointer;list-style-position:inside;padding:10px;color:#9ee5bc;font-size:11px;font-weight:700;}
+.new-pt-editor[open] > summary{border-bottom:1px solid #315a42;}
+.new-pt-fields{display:flex;flex-direction:column;gap:9px;padding:11px;}
+.new-pt-fields .fieldgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.new-pt-fields input{min-height:32px;padding:6px 8px;}
+.new-pt-fields .buttonrow{display:flex;gap:6px;flex-wrap:wrap;}
+.new-pt-fields .buttonrow button{min-height:31px;font-size:10px;padding:6px 9px;}
+.new-objective-quick-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px;}
+.new-objective-quick{display:flex;flex-direction:column;gap:5px;}
+.new-objective-line{display:flex;align-items:center;gap:8px;padding:6px 9px;border:1px solid #274432;border-radius:8px;min-width:0;}
+.new-objective-toggle{display:flex;flex-direction:row;align-items:center;gap:5px;min-width:65px;cursor:pointer;}
+.new-objective-toggle input{min-height:0;width:15px;height:15px;margin:0;}
+.new-objective-line > .truncate{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;}
+.new-objective-line > button{flex:none;min-height:28px;padding:4px 7px;font-size:10px;}
+.new-dataset-workbench #chooseObjectives{min-height:33px;padding:7px 9px;text-align:center;margin:1px 0 0;}
+.new-dataset-workbench #objectiveSummary{margin:0;}
+.new-dataset-workbench #newDraftChecklist{color:#83d6aa;margin:0;}
+@media(max-width:1150px){.new-pt-item{align-items:flex-start}.new-pt-actions{flex-direction:column}}
+
+/* v150.35: PT split is a real choice, not a datalist free-text guess. */
+.new-pt-fields select { min-height: 32px; padding: 6px 29px 6px 8px; }
+.dataset-fields select { width: 100%; min-height: 37px; }
+
+
+/* v150.40 — visible dropdown affordance after the app's background shorthand.
+   The reset's arrow was cleared by the later `background: #0c1510` rule.
+   Keep a single, predictable chevron in WKWebView and Windows WebView2. */
+body select:not([multiple]):not([size]),
+body select[size="1"] {
+    -webkit-appearance: none;
+    appearance: none;
+    background-color: #102119;
+    background-image:
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='m4 7 5 5 5-5' fill='none' stroke='%2394f2c0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"),
+        linear-gradient(#203c2b, #203c2b);
+    background-repeat: no-repeat, no-repeat;
+    background-position: right 9px center, right center;
+    background-size: 18px 18px, 36px 100%;
+    border: 1px solid #4b7b60;
+    border-radius: 8px;
+    color: #e9f9ef;
+    padding-right: 43px;
+    min-height: 34px;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: border-color .15s ease, background-color .15s ease;
+}
+body select:not([multiple]):not([size]):hover:not(:disabled),
+body select[size="1"]:hover:not(:disabled) {
+    background-color: #183629;
+    border-color: #6eaf88;
+}
+body select:not([multiple]):not([size]):focus,
+body select[size="1"]:focus {
+    border-color: #43d49b;
+    outline: 2px solid #10b98166;
+    outline-offset: 1px;
+}
+body select:not([multiple]):not([size]):disabled,
+body select[size="1"]:disabled { opacity: .52; cursor: not-allowed; }
+/* Popup menus use platform-native chrome; provide high-contrast colors in
+   WebViews that honor option styling. Do not style listboxes as comboboxes. */
+body select option, body select optgroup {
+    background-color: #102119;
+    color: #e9f9ef;
+}
+
+/* v150.64: chat transcript above a persistent composer */
+.eval-layout {grid-template-columns:minmax(220px, .65fr) minmax(0, 1.65fr);}
+.eval-output {min-width:0; min-height:0;}
+.eval-composer {display:flex;flex-direction:column;gap:8px;flex:0 0 auto;}
+.eval-composer textarea {width:100%;height:100px;min-height:70px;resize:vertical;}
+.eval-composer .buttonrow {justify-content:flex-end;}
+.eval-chat-transcript {min-height:240px;max-height:55vh;}
+.eval-chat-turn.assistant {max-width:96%;width:fit-content;}
+@media(max-width:850px){.eval-layout{grid-template-columns:1fr;}.eval-chat-transcript{max-height:50vh;}}

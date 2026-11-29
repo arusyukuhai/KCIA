@@ -49,6 +49,16 @@ def invoke_model(model, batch: Mapping, *, input_map=None):
     """
     if not isinstance(batch, Mapping):
         raise ModelContractError('batch must be a mapping of model input tensors')
+    # Detect empty token sequences before dispatching to Transformers: its
+    # reshape/attention errors otherwise obscure the actual bad batch. Also
+    # validates locally supplied .safetensors batches and custom mappings.
+    for name in ('input_ids', 'inputs_embeds', 'tokens', 'idx'):
+        value=batch.get(name)
+        if (isinstance(value, torch.Tensor) and value.ndim>=2 and
+                (value.shape[0] == 0 or value.shape[1] == 0)):
+            raise ModelContractError(f'{name} has empty batch/sequence dimensions '
+                                     f'{tuple(value.shape)}; inspect the dataset/tokenizer '
+                                     'before running the training step')
     mapping = parse_input_map(input_map)
     inputs = {}
     for name, value in batch.items():

@@ -106,7 +106,7 @@ class MixedObjectiveTrainer:
         self._sft_window_count=0
         self._context_cap_logged=None
         self.critic_steps=0
-        if self.ppo:
+        if self.ppo and getattr(args,'rl_algorithm','ppo')!='grpo':
             kind=getattr(args,'critic_kind','mlp')
             hidden=int(getattr(args,'critic_hidden',32))
             if kind=='hf':
@@ -190,7 +190,9 @@ class MixedObjectiveTrainer:
         ids=torch.tensor([prompt+chunk],device=device,dtype=torch.long)
         labels=ids.clone();labels[:,:len(prompt)]=-100
         batch={'input_ids':ids,'attention_mask':torch.ones_like(ids),'labels':labels}
-        outputs=invoke_model(model,batch,input_map=getattr(self.args,'input_map',None))
+        from .anna import capture
+        with capture(model,self.args,batch) as anna:
+            outputs=invoke_model(model,batch,input_map=getattr(self.args,'input_map',None))
         smooth=float(getattr(self.args,'sft_label_smoothing',0.))
         if smooth:
             _,logits=_loss_or_logits(outputs)
@@ -251,6 +253,7 @@ class MixedObjectiveTrainer:
                 # Not a held-out win rate.
                 self.last_sft_preference_accuracy=float((chosen_lp.detach()>rejected_lp.detach()).float().mean())
             loss=loss+preference_coef*preference_loss
+        loss=anna.add_to(loss)
         if not bool(torch.isfinite(loss.detach()).all()):
             raise MixedLearningError('nonfinite SFT/preference objective')
         self.counts['sft']+=1
@@ -280,7 +283,7 @@ class MixedObjectiveTrainer:
             checkpoint=capture(model)
         else:
             checkpoint=None
-        was_training=model.training
+        training_modes=[(module,module.training) for module in model.modules()]
         model.eval()
         try:
             with torch.no_grad():
@@ -298,7 +301,8 @@ class MixedObjectiveTrainer:
                     from .mps_acceleration_v108 import sample_next
                     sample,sampling_backend=sample_next(lp,backend=device)
                     token=int(sample.item());chosen.append(token)
-                    old_lp.append(lp[0,token])
+                    # A scalar view retains the entire vocabulary allocation.
+                    old_lp.append(lp[0,token].detach().clone())
                     if getattr(self.args,'critic_kind','mlp')!='hf':
                         features.append(_features(final_logits,offset=generated_length-1)[0,0])
                     ids_buffer[0,generated_length]=token
@@ -331,8 +335,7 @@ class MixedObjectiveTrainer:
                     reward=self.reward_scorer.score(row['prompt'],completion)
                 else:
                     exact=int(chosen==reference)
-                    token_matches=sum(a==b for a,b in zip(chosen,reference))
-                    partial=token_matches/max(len(chosen),len(reference))
+                    partial=reference_token_match(chosen,reference)
                     reward=float(exact if getattr(self.args,'ppo_reward','token_match')=='exact' else partial)
                 T=len(chosen)
                 # MPS: compute the tiny serial GAE recurrence on CPU in one
@@ -347,10 +350,10 @@ class MixedObjectiveTrainer:
                         'old_lp':torch.stack(old_lp).detach(), 'old_values':old_values.detach(),
                         'adv':adv.detach(),'returns':returns.detach(), 'reward':reward,
                         'critic_prefixes':prefixes, 'sampling_backend':sampling_backend, 'reference_tokens':reference,
-                        'reference_match':reference_token_match(chosen,reference),
+                        'reference_match':None if is_hf else partial,
                         'behavior_checkpoint_v82':checkpoint, 'behavior_checkpoint_v81':checkpoint}
         finally:
-            model.train(was_training)
+            for module, training in training_modes: module.training=training
 
     def _reference_auxiliary(self,model,rollout,device):
         """Teacher-forced correction for sparse, verifier-grounded rewards.
@@ -377,6 +380,7 @@ class MixedObjectiveTrainer:
         return guidance
 
     def ppo_loss(self,model,device):
+        device=torch.device(device)
         if self.cached is None or self.reuses>=self.args.ppo_reuse:
             self.cached=self._new_rollout(model,device)
             self.reuses=0
@@ -385,10 +389,12 @@ class MixedObjectiveTrainer:
         if ids.device!=device:
             self.cached=None
             raise MixedLearningError('PPO device changed; rollouts must be recollected')
-        was_training=model.training
+        training_modes=[(module,module.training) for module in model.modules()]
         model.eval()  # avoid dropout mismatch between rollout and update
+        from .anna import capture
         try:
-            logits=_logits(model,ids,self.args,start=start-1,length=N)
+            with capture(model,self.args,{'input_ids':ids}) as anna:
+                logits=_logits(model,ids,self.args,start=start-1,length=N)
             lp=F.log_softmax(logits,dim=-1)
             chosen=lp.gather(-1,rollout['tokens'].view(1,N,1)).squeeze(0).squeeze(-1)
             # The actor can change through P2P between optimizer steps. Never
@@ -409,11 +415,17 @@ class MixedObjectiveTrainer:
                 if self.reuses<=0:
                     self.cached=None
                     raise MixedLearningError('fresh PPO rollout has inconsistent probabilities')
+                # Release the obsolete differentiable forward BEFORE sampling
+                # another trajectory, rather than pinning its graph/logits.
+                del logits, lp, chosen, raw_log_ratio, approx_kl, rollout, ids
+                anna.losses.clear()
+                self.cached=None
                 self.cached=self._new_rollout(model,device)
                 self.reuses=0
                 rollout=self.cached
                 ids=rollout['ids'];start=rollout['start'];N=rollout['tokens'].numel()
-                logits=_logits(model,ids,self.args,start=start-1,length=N)
+                with capture(model,self.args,{'input_ids':ids}) as anna:
+                    logits=_logits(model,ids,self.args,start=start-1,length=N)
                 lp=F.log_softmax(logits,dim=-1)
                 chosen=lp.gather(-1,rollout['tokens'].view(1,N,1)).squeeze(0).squeeze(-1)
                 raw_log_ratio=chosen-rollout['old_lp']
@@ -426,10 +438,15 @@ class MixedObjectiveTrainer:
             advantage=rollout['adv']
             clipped=ratio.clamp(1-self.args.ppo_clip,1+self.args.ppo_clip)
             pg_loss=-torch.minimum(ratio*advantage,clipped*advantage).mean()
-            entropy=-(lp.exp()*lp).sum(-1).mean()
             entropy_coef=float(getattr(self.args,'ppo_entropy_coef',0.))
+            # With zero entropy weight, keep the diagnostic but do not build
+            # a vocabulary-sized autograd graph for an inactive objective.
+            entropy_lp=lp if entropy_coef else lp.detach()
+            entropy_rows=-(entropy_lp.exp()*entropy_lp).sum(-1)
+            entropy=entropy_rows.mean()
             kl_used=self.kl_coef
             actor_loss=pg_loss+kl_used*approx_kl-entropy_coef*entropy
+            actor_loss=anna.add_to(actor_loss)
             reference_coef=float(getattr(self.args,'ppo_reference_aux_coef',0.))
             reference_nll=None
             if reference_coef:
@@ -440,7 +457,7 @@ class MixedObjectiveTrainer:
             if getattr(self.args,'critic_kind','mlp')=='hf':
                 values=self.critic.values(rollout['critic_prefixes'],actor_device=device)
             else:
-                features=_features(logits,offset=start-1)[0]
+                features=_features(logits,offset=start-1,logp=lp,entropy=entropy_rows)[0]
                 values=self.critic(features)
             with torch.no_grad():
                 clip_frac=((ratio < 1-self.args.ppo_clip) |
@@ -512,7 +529,7 @@ class MixedObjectiveTrainer:
             metrics['actor_loss']=float(actor_loss.detach())
             return actor_loss,critic_loss,metrics
         finally:
-            model.train(was_training)
+            for module,training in training_modes: module.training=training
 
     def export_rollout_v80(self):
         """Capture only source-sampled actions (once per PPO rollout).
@@ -545,17 +562,19 @@ class MixedObjectiveTrainer:
         # Network may try a different generation or vocab: safe input must
         # satisfy the current Actor's actual embedding indices.
         ids=torch.tensor([prompt+tokens],device=device,dtype=torch.long)
-        was_training=model.training
+        training_modes=[(module,module.training) for module in model.modules()]
         model.eval()
         try:
             with torch.no_grad():
                 logits=_logits(model,ids,self.args,start=len(prompt)-1,length=n)
-                target=F.log_softmax(logits,dim=-1).gather(
+                lp=F.log_softmax(logits,dim=-1)
+                target=lp.gather(
                     -1,torch.tensor(tokens,device=device).reshape(1,n,1)).reshape(n)
                 if not bool(torch.isfinite(target).all()):
                     raise MixedLearningError('nonfinite recipient Actor probability')
                 if getattr(self.args,'critic_kind','mlp')!='hf':
-                    features=_features(logits,offset=len(prompt)-1)[0]
+                    features=_features(logits,offset=len(prompt)-1,logp=lp)[0]
+                del logits, lp
             if getattr(self.args,'critic_kind','mlp')=='hf':
                 prefixes=[self.tok.decode(prompt+tokens[:i],skip_special_tokens=False) for i in range(n)]
                 values=self.critic.values(prefixes,actor_device=device).flatten()
@@ -576,16 +595,19 @@ class MixedObjectiveTrainer:
             bound=float(getattr(self.args,'ppo_critic_grad_norm',0.))
             if bound:
                 torch.nn.utils.clip_grad_norm_(list(params),bound,error_if_nonfinite=True)
-            self.critic_optim.step()
+            from .mutation_guard import checked_optimizer_step
+            checked_optimizer_step(self.critic_optim)
             self.critic_steps+=1
             self.cached=None;self.reuses=0
             return {'loss':float(loss.detach()),**diagnostics}
         finally:
-            model.train(was_training)
+            for module,training in training_modes: module.training=training
 
     def save_critic(self):
         if (self.critic is not None and getattr(self,'_critic_dir',None) and
                 not getattr(self,'_v75_paired',False)):
+            from .mutation_guard import require_optimizer_healthy
+            require_optimizer_healthy(self.critic_optim)
             if getattr(self.args,'critic_kind','mlp')=='hf':
                 from .hf_critic_state_v69 import save
                 save(self._critic_dir,self.critic,self.critic_optim,
@@ -597,23 +619,27 @@ class MixedObjectiveTrainer:
                      hidden=int(getattr(self.args,'critic_hidden',32)),
                      identity=self._critic_identity,steps=self.critic_steps)
 
-    def close(self):
+    def close(self, *, save=True):
         if self._closed:
             return
         self._closed=True
         try:
-            if self.critic is not None:
+            if save and self.critic is not None:
                 self.save_critic()
         finally:
-            # Even a full disk/permission error must not strand open files
-            # or background HF network readers during shutdown.
-            try:
-                if self.reward_scorer is not None:
-                    close=getattr(self.reward_scorer,'close',None)
-                    if callable(close):close()
-            finally:
-                for x in (self.sft,self.ppo):
-                    if x:x.close()
+            # Closed trainers may remain in args for telemetry. Do not retain
+            # heavyweight model/optimizer/rollout state merely for counters.
+            from contextlib import ExitStack
+            resources = (self.reward_scorer, self.sft, self.ppo)
+            self.reward_scorer = self.sft = self.ppo = None
+            self.cached = self._sft_pending = None
+            self.critic = self.critic_optim = None
+            self.tok = None
+            with ExitStack() as stack:
+                for resource in reversed(resources):
+                    close = getattr(resource, 'close', None)
+                    if callable(close):
+                        stack.callback(close)
 
 
 def build(args, *, tokenizer=None):

@@ -4,10 +4,11 @@ import pytest
 from patchlib import mps_policy_v92 as policy
 
 
-def test_safe_auto_cpu_on_macos(monkeypatch):
+def test_gpu_auto_on_macos(monkeypatch):
     monkeypatch.setattr(policy.sys,'platform','darwin')
     monkeypatch.delenv('KCIA_EXPERIMENTAL_MPS',raising=False)
-    assert policy.safe_auto_device(mps=True)=='cpu'
+    monkeypatch.delenv('KCIA_DISABLE_MPS',raising=False)
+    assert policy.safe_auto_device(mps=True)=='mps'
     assert policy.safe_auto_device(cuda=True,mps=True)=='cuda'
 
 
@@ -18,12 +19,13 @@ def test_opt_in_mps(monkeypatch):
     policy.check_device('mps')
 
 
-def test_explicit_mps_rejected_even_when_actor_is_cpu(monkeypatch):
+def test_explicit_mps_rejected_when_opted_out_even_when_actor_is_cpu(monkeypatch):
     monkeypatch.setattr(policy.sys,'platform','darwin')
     monkeypatch.delenv('KCIA_EXPERIMENTAL_MPS',raising=False)
-    with pytest.raises(RuntimeError,match='KCIA_EXPERIMENTAL_MPS'):
+    monkeypatch.setenv('KCIA_DISABLE_MPS','1')
+    with pytest.raises(RuntimeError,match='KCIA_DISABLE_MPS'):
         policy.guard_training_devices(SimpleNamespace(device='cpu',reward_model_device='mps'))
-    with pytest.raises(RuntimeError,match='KCIA_EXPERIMENTAL_MPS'):
+    with pytest.raises(RuntimeError,match='KCIA_DISABLE_MPS'):
         policy.guard_training_devices(SimpleNamespace(device='cpu',critic_hf_device='mps'))
 
 
@@ -34,17 +36,19 @@ def test_non_macos_unchanged(monkeypatch):
     policy.check_device('mps')
 
 
-def test_training_auto_device_resolves_to_safe_cpu(monkeypatch):
+def test_training_auto_device_resolves_to_mps(monkeypatch):
     from patchlib import mps_runtime_v91
     from patchlib import cli
     monkeypatch.setattr(policy.sys,'platform','darwin')
     monkeypatch.delenv('KCIA_EXPERIMENTAL_MPS',raising=False)
     monkeypatch.setattr(cli.torch.cuda,'is_available',lambda:False)
     monkeypatch.setattr(cli.torch.backends.mps,'is_available',lambda:True)
+    monkeypatch.delenv('KCIA_DISABLE_MPS',raising=False)
+    assert str(cli.resolve_device('auto'))=='mps'
+    assert str(mps_runtime_v91.execution_device(SimpleNamespace(device='auto'))) == 'mps'
+    assert str(cli.resolve_device('mps'))=='mps'
+    monkeypatch.setenv('KCIA_DISABLE_MPS','1')
     assert str(cli.resolve_device('auto'))=='cpu'
-    assert str(mps_runtime_v91.execution_device(SimpleNamespace(device='auto'))) == 'cpu'
-    with pytest.raises(RuntimeError,match='disabled'):
-        cli.resolve_device('mps')
 
 
 def test_mps_opt_in_gets_dedicated_worker_for_auto(monkeypatch):

@@ -26,4 +26,26 @@ def recommend_steps(*, parameters: int, observed_patch_bytes: int = 0,
             steps=max(steps,32*2**math.ceil(math.log2(wire_ratio)))
     steps=min(maximum,int(steps))
     # Keep the same 4-minibatch increments used by the GUI.
-    return max(baseline,((steps+3)//4)*4)
+    return min(maximum,max(baseline,((steps+3)//4)*4))
+
+
+class RecoverableCadenceFloor:
+    """Raise immediately; lower only after three consecutive lower recommendations.
+
+    The smallest safe reduction across the observation window wins, so one
+    unusually small patch cannot undo a high-water mark.
+    """
+    def __init__(self, initial: int):
+        self.value = initial
+        self._lower = []
+
+    def observe(self, recommended: int) -> int:
+        if recommended >= self.value:
+            self.value = recommended
+            self._lower.clear()
+        else:
+            self._lower.append(recommended)
+            if len(self._lower) == 3:
+                self.value = max(self._lower)
+                self._lower.clear()
+        return self.value

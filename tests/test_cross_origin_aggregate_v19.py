@@ -183,8 +183,9 @@ def test_relay_cannot_mutate_signed_contribution(tmp_path):
             receiver=AsyncInboundPipeline(es[3],callback)
             receiver.start()
             assert receiver.submit('malicious-relay',packet)
-            with pytest.raises(PatchError):
-                await receiver.drain()
+            await receiver.drain()
+            receiver.check()
+            assert receiver.quarantine.rejected == 1
             await receiver.stop()
         asyncio.run(run())
         assert es[3].journal.count()==0
@@ -215,7 +216,7 @@ def test_adaptive_peer_count(peers,expected):
 
 def test_outbound_aggregates_original_signed_frames(monkeypatch):
     imports=[]
-    async def transmit(ch,wire,*,max_bytes=None,signer=None):
+    async def transmit(ch,wire,*,max_bytes=None,signer=None,**kwargs):
         imports.append(wire)
     monkeypatch.setattr('patchlib.elasticnet.transmit',transmit)
     node=ElasticNode('ws://127.0.0.1:8080/ws','a'*32,

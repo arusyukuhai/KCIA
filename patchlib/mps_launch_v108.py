@@ -19,10 +19,11 @@ def needs_mps(command):
 
 def launch_environment(command,env=None):
     env=dict(os.environ if env is None else env)
-    if needs_mps(command):
-        # Never enable GPU just because the system has one: the user explicitly
-        # chose an MPS component in the local (non-signed) GUI controls.
-        env['KCIA_EXPERIMENTAL_MPS']='1'
+    if needs_mps(command) or (os.sys.platform == 'darwin' and any(x == 'auto' for x in selected_devices(command).values())):
+        # Automatic GPU selection uses MPS on capable macOS devices.
+        # Preserve explicit opt-out and explicit fallback preference.
+        if needs_mps(command):
+            env.setdefault('KCIA_EXPERIMENTAL_MPS', '1')
         # Must be set *before* the child imports torch. Unsupported kernels
         # may run on CPU while native MPS matmuls/backward stay GPU-backed.
         # PyTorch cannot use this fallback for float64; v100 CPU FP64 path

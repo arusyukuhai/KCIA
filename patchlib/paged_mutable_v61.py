@@ -14,6 +14,7 @@ import math
 from collections import OrderedDict
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -215,6 +216,23 @@ class PagedMutableWeights:
         self.limit_bytes=int(limit_gib*1024**3)
         self._reserved=0
         self.poisoned=False
+        self._export_context=threading.local()
+
+    @contextmanager
+    def export_context(self):
+        """Permit *only* locked, virtual-source-aware shard serialization.
+
+        The raw Parameters are stale by design. Ordinary state_dict() must
+        continue failing outside this narrowly scoped export context.
+        """
+        self._healthy()
+        previous=getattr(self._export_context,'active',False)
+        self._export_context.active=True
+        try:yield
+        finally:self._export_context.active=previous
+
+    def export_allowed(self):
+        return getattr(self._export_context,'active',False)
 
     def _mark_poison(self):
         self.poisoned=True
@@ -271,7 +289,7 @@ class PagedMutableWeights:
         self._healthy()
         store=self.stores.get(group.canonical)
         if store is not None:return PageDestination(store,lo,hi)
-        return original[lo:hi]
+        return original[lo:hi] if group.shape else original
 
     def materialize_all(self,adapter):
         self._healthy()
@@ -307,7 +325,7 @@ def attach_paged_mutable(model,adapter,*,scratch_dir=None,page_kib=64,limit_gib=
     manager=PagedMutableWeights(model,adapter,scratch_dir=scratch_dir,page_kib=page_kib,limit_gib=limit_gib)
     object.__setattr__(model,'_kcia_lazy_mutable_weights',manager)
     def forbid_stale_full_state(module,prefix,keep_vars):
-        if manager.stores:
+        if manager.stores and not manager.export_allowed():
             raise LazyWeightError('paged COW base is virtual: materialize all before torch state_dict')
     # A direct torch.save(model.state_dict()) would otherwise export stale
     # immutable originals despite current, signed virtual page updates.

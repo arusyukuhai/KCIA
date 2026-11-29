@@ -71,65 +71,124 @@ def _tokens(tokenizer, text):
 
 
 def _logits(model, ids, args, *, start=None, length=None):
+    seq=ids.shape[1]
+    if start is not None and (not isinstance(start,int) or start<0 or
+            not isinstance(length,int) or length<1 or start+length>seq):
+        raise MixedLearningError('invalid PPO logits selection')
     batch={'input_ids':ids,'attention_mask':torch.ones_like(ids)}
+    # Explicit HF suffix-logit ABI: keep the suffix beginning at the first
+    # supervised position, including any trailing positions the API requires.
+    # Preserve the full input/context and use the original path for custom maps.
+    keep=seq
+    if start is not None and not getattr(args,'input_map',None):
+        from .live_eval_cache import last_logit_options
+        options=last_logit_options(model,'causal-lm')
+        if options:
+            keep=seq-start
+            batch.update({name:keep for name in options})
+        try:
+            params=inspect.signature(model.forward).parameters
+        except (TypeError,ValueError):
+            params={}
+        if 'use_cache' in params:
+            batch['use_cache']=False
     outputs=invoke_model(model,batch,input_map=getattr(args,'input_map',None))
     _,logits=_loss_or_logits(outputs)
-    if not isinstance(logits,torch.Tensor) or logits.ndim!=3 or logits.shape[:2]!=ids.shape:
-        raise MixedLearningError('PPO requires causal logits [1, tokens, vocab]')
-    # Slice BEFORE FP32 promotion and finiteness scan. For long contexts,
-    # promoting [batch,context,vocab] can temporarily use gigabytes even
-    # though PPO needs only the generated token window.
+    if (not isinstance(logits,torch.Tensor) or logits.ndim!=3 or
+            logits.shape[0]!=ids.shape[0] or logits.shape[1] not in (seq,keep)):
+        raise MixedLearningError('PPO requires causal logits [batch, tokens, vocab]')
     if start is not None:
-        if not isinstance(start,int) or start<0 or not isinstance(length,int) or length<1 or start+length>ids.shape[1]:
-            raise MixedLearningError('invalid PPO logits selection')
-        logits=logits[:,start:start+length,:]
+        offset=start-(seq-logits.shape[1])
+        logits=logits[:,offset:offset+length,:]
     if not torch.isfinite(logits).all():
         raise MixedLearningError('nonfinite PPO logits')
     return logits.float()
 
 
-def _cached_step_logits(model, ids, args, cache_state):
-    """Optional causal KV-cache fast path; never changes the PPO update graph.
+def _rollout_logits(model, ids, args):
+    """Request one vocabulary row when the model explicitly supports it."""
+    if not getattr(args, 'input_map', ''):
+        from .live_eval_cache import last_logit_options
+        options = last_logit_options(model, 'causal-lm')
+        try:
+            params = inspect.signature(model.forward).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if options or 'use_cache' in params:
+            if 'use_cache' in params:
+                options['use_cache'] = False
+            _, logits = _loss_or_logits(model(input_ids=ids, attention_mask=torch.ones_like(ids), **options))
+            if not isinstance(logits, torch.Tensor) or logits.ndim != 3 or logits.shape[0] != 1 or logits.shape[1] not in (1, ids.shape[1]):
+                raise MixedLearningError('invalid last-token rollout logits')
+            last = logits[:, -1:, :]
+            if not bool(torch.isfinite(last).all()):
+                raise MixedLearningError('nonfinite rollout logits')
+            return last.float()
+    return _logits(model, ids, args, start=ids.shape[1]-1, length=1)
 
-    A generic PyTorch LM may not implement caching. Cache activation requires
-    an explicit forward contract, a real returned cache and no custom input
-    remapping. All logits used for actor gradients are still recomputed without
-    cache during ppo_loss. We never share caches across policy updates.
+
+def _cached_step_logits(model, ids, args, cache_state):
+    """Request-local cache; recover allocation/ABI errors by recomputing prefix.
+
+    No sampled token or old log probability is discarded on cache fallback.
+    Never hide unrelated errors or change the differentiable actor forward.
     """
+    from .live_eval_cache import (last_logit_options, estimate_cache_bytes,
+        available_memory_bytes, recoverable_cache_error, release_allocator_cache)
     if cache_state['active'] is False:
-        return _logits(model, ids, args, start=ids.shape[1]-1, length=1)
+        return _rollout_logits(model, ids, args)
     if cache_state['active'] is None:
-        if getattr(args,'ppo_kv_cache','auto')=='off' or getattr(args,'input_map',''):
-            cache_state['active']=False
-            return _logits(model, ids, args, start=ids.shape[1]-1, length=1)
         try:
             params=inspect.signature(model.forward).parameters
         except (ValueError,TypeError):
             params={}
-        # Explicit cache ABI, never guess from **kwargs alone.
-        if not {'past_key_values','use_cache'}.issubset(params):
+        if (getattr(args,'ppo_kv_cache','auto')=='off' or getattr(args,'input_map','') or
+                not {'past_key_values','use_cache'}.issubset(params)):
             cache_state['active']=False
-            return _logits(model, ids, args, start=ids.shape[1]-1, length=1)
+            return _rollout_logits(model, ids, args)
+        generation_config=getattr(model,'generation_config',None)
+        if (getattr(generation_config,'cache_implementation',None) not in (None,'dynamic') or
+                getattr(generation_config,'cache_config',None) is not None):
+            cache_state['active']=False
+            return _rollout_logits(model,ids,args)
+        config = getattr(model, 'config', None)
+        if config is not None:
+            estimate = estimate_cache_bytes(config, ids.shape[1], int(getattr(args, 'ppo_max_tokens', 128)))
+            available = available_memory_bytes(ids.device)
+            if estimate is None or available is None or estimate > min(available // 4, max(0, available - 256 * 1024**2)):
+                cache_state['active']=False
+                return _rollout_logits(model, ids, args)
+    elif ids.shape[1] != cache_state.get('last_len', -1)+1:
+        raise MixedLearningError('PPO KV cache prefix length changed unexpectedly')
+    try:
+        return _rollout_cached_forward(model, ids, cache_state, last_logit_options(model, 'causal-lm'))
+    except Exception as exc:
+        if not recoverable_cache_error(exc):
+            raise
+    # The exception frame (and any partially allocated cache) is gone here.
+    cache_state.clear()
+    cache_state.update(active=False, past=None)
+    release_allocator_cache(ids.device)
+    return _rollout_logits(model, ids, args)
+
+
+def _rollout_cached_forward(model, ids, cache_state, options):
+    if cache_state['active'] is None:
         data={'input_ids':ids,'attention_mask':torch.ones_like(ids),'use_cache':True}
     else:
-        # Hugging Face causal LMs generally expect the *full prefix* attention
-        # mask even though only the newest token is passed as input_ids. A
-        # one-token mask can corrupt RoPE/SDPA attention or fail on decode.
-        if ids.shape[1] != cache_state.get('last_len', -1)+1:
-            raise MixedLearningError('PPO KV cache prefix length changed unexpectedly')
-        data={'input_ids':ids[:,-1:],
-              'attention_mask':torch.ones_like(ids),
+        data={'input_ids':ids[:,-1:], 'attention_mask':torch.ones_like(ids),
               'past_key_values':cache_state['past'], 'use_cache':True}
-    result=model(**data)
+    result=model(**data, **options)
     _,logits=_loss_or_logits(result)
+    allowed = (1, data['input_ids'].shape[1]) if options else (data['input_ids'].shape[1],)
     if (not isinstance(logits,torch.Tensor) or logits.ndim!=3 or
-            logits.shape[0]!=1 or logits.shape[-1]<2 or logits.shape[1]!=data['input_ids'].shape[1]):
+            logits.shape[0]!=1 or logits.shape[-1]<2 or logits.shape[1] not in allowed):
         raise MixedLearningError('PPO cached actor returned invalid logits')
     past=(result.get('past_key_values') if isinstance(result,dict)
           else getattr(result,'past_key_values',None))
     if past is None:
         if cache_state['active']:
-            raise MixedLearningError('PPO actor stopped returning a live KV cache')
+            raise RuntimeError('PPO actor stopped returning past_key_values')
         cache_state['active']=False
     else:
         cache_state['active']=True
@@ -141,12 +200,14 @@ def _cached_step_logits(model, ids, args, cache_state):
     return last.float()
 
 
-def _features(logits, *, offset):
+def _features(logits, *, offset, logp=None, entropy=None):
     """Small bounded, detached critic features: no unbounded vocab-size head."""
     detached=logits.detach().float()
-    logp=F.log_softmax(detached,dim=-1)
-    p=logp.exp()
-    entropy=-(p*logp).sum(-1)
+    logp=F.log_softmax(detached,dim=-1) if logp is None else logp.detach()
+    if entropy is None:
+        entropy=-(logp.exp()*logp).sum(-1)
+    else:
+        entropy=entropy.detach()
     top2=detached.topk(k=min(2,detached.shape[-1]),dim=-1).values
     margin=(top2[...,0]-top2[...,-1]).clamp(0,30)
     normalized=-(logp.max(-1).values).clamp(0,30)

@@ -102,8 +102,10 @@ def capture(model):
     """Call before first sampled token, inside the model/adapter write fence."""
     groups=_overlays(model)
     live,base=_base_and_live(model,groups)
-    tensors={n:p.detach().to('cpu').contiguous().clone() for n,p in live}
-    if len(tensors)!=len(live):raise PatchError('duplicate trainable Actor tensor name')
+    # Validate the raw payload budget before copying tensors to CPU. Keep
+    # references only under the caller's model fence, then take exact copies.
+    sources=dict(live)
+    if len(sources)!=len(live):raise PatchError('duplicate trainable Actor tensor name')
     descriptors=[]
     for j,(path,mod) in enumerate(groups):
         entry=_schema(path,mod)
@@ -111,9 +113,13 @@ def capture(model):
                                 [('remote:'+key,mod.remotes[key]) for key in entry['remotes']]):
             for k,t in enumerate(_frozen_parts(mod,member)):
                 name=f'v82.overlay.{j}.{category}.{k}'
-                if name in tensors:raise PatchError('LoHA snapshot key collision')
-                tensors[name]=t.detach().to('cpu').contiguous().clone()
+                if name in sources:raise PatchError('LoHA snapshot key collision')
+                sources[name]=t
         descriptors.append(entry)
+    if sum(t.numel()*t.element_size() for t in sources.values())>MAX_CHECKPOINT_BYTES:
+        raise PatchError('LoHA behavior checkpoint exceeds 64MiB bound; snapshot sharding required')
+    tensors={name:t.detach().to('cpu',copy=True,memory_format=torch.contiguous_format)
+             for name,t in sources.items()}
     if not all(bool(torch.isfinite(t).all()) for t in tensors.values()):
         raise PatchError('nonfinite LoHA behavior tensor')
     meta={'version':FORMAT,'base_sha256':_tensor_digest(base),
@@ -122,6 +128,9 @@ def capture(model):
     blob=safe_save(tensors,metadata={'behavior':_canonical_json(meta).decode('utf8')})
     if len(blob)>MAX_CHECKPOINT_BYTES:
         raise PatchError('LoHA behavior checkpoint exceeds 64MiB bound; snapshot sharding required')
+    # Never emit a checkpoint that our own bounded decoder rejects.
+    if not 0<int.from_bytes(blob[:8],'little')<=1024*1024:
+        raise PatchError('LoHA behavior checkpoint header exceeds replay bound')
     return blob
 
 
@@ -225,7 +234,10 @@ class FrozenBaseCAS:
         return p.read_bytes() if p.is_file() and p.stat().st_size<=MAX_BASE_REPLAY_BYTES else None
 
 def _decode(blob):
-    digest(blob)
+    # digest(blob) used to hash all bytes and discard the result. The signed
+    # page assembly checks the expected digest; this decoder checks structure.
+    if not isinstance(blob,bytes) or not 0<len(blob)<=MAX_CHECKPOINT_BYTES:
+        raise PatchError('invalid behavior checkpoint size')
     if len(blob)<8:raise PatchError('truncated LoHA checkpoint')
     hsize=int.from_bytes(blob[:8],'little')
     if not 0<hsize<=1024*1024 or hsize>len(blob)-8:

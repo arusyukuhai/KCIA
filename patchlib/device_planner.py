@@ -91,12 +91,11 @@ def detect_device_budget(device='auto',directory='.',memory_fraction=.5):
     elif d.type=='mps':
         if not torch.backends.mps.is_available():raise RuntimeError('MPS unavailable')
         # MPS unified memory: do not double-count RAM and GPU memory.
-        usable=ram
-        try:
-            vram=max(0,int(torch.mps.recommended_max_memory())-int(torch.mps.current_allocated_memory()))
-            usable=min(ram,vram)
-            source+='+mps-recommended'
-        except (AttributeError,RuntimeError):pass
+        from .gpu_headroom import mps_headroom
+        measured=mps_headroom(torch)
+        vram=measured if measured is not None else 0
+        usable=min(ram,vram)
+        source+='+mps-driver' if measured is not None else '+mps-unavailable'
     else:
         usable=ram
     if d.type=='cuda':usable=vram

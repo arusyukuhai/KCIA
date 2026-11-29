@@ -102,7 +102,8 @@ class LiveEpochSwitchService:
                  validate_shards: bool = True, checkpoint_stager=None,
                  checkpoint_lifecycle=None, gc_runtime_factory=None,
                  gc_interval=60.0, old_ingress_frozen=None,
-                 warm_carry_batches_per_poll=8):
+                 warm_carry_batches_per_poll=8,
+                 single_resident_materialize=None):
         self.ledger = ledger
         self.router = router
         self.root = Path(root)
@@ -127,6 +128,9 @@ class LiveEpochSwitchService:
             raise ValueError('invalid warm carry budget')
         self.warm_carry_batches_per_poll=warm_carry_batches_per_poll
         self.old_ingress_frozen=old_ingress_frozen
+        if single_resident_materialize is not None and not callable(single_resident_materialize):
+            raise ValueError('single-resident materializer must be callable')
+        self.single_resident_materialize=single_resident_materialize
         self._pending_shadow=None
         self.shadow_ready=False  # v53: prewarm without publishing while trainer steps run
         self.pointer = self.root/'active-epoch.json'
@@ -322,9 +326,22 @@ class LiveEpochSwitchService:
             # phase, TrainerStepRouter fails closed until crash recovery.
             async def publish_network(old,new):
                 return await _await(self._transport(old,new,proposal)) is True
-            await self.router.switch(prepared.generation, verified=checked,
-                flush_old=self._flush,carry_old=carry,attest_new=attest,
-                pointer=self.pointer,activate_new=publish_network)
+            if self.single_resident_materialize is not None:
+                # This special mode deliberately shares ONE underlying model.
+                # The old writes were frozen and exact suffix archived before
+                # the materializer changes any effective tensor. Unlike normal
+                # warm switch, ANY failure is fatal until durable restart.
+                async def materialize(old,new):
+                    return await _await(self.single_resident_materialize(
+                        old,new,prepared,proposal))
+                await self.router.switch_in_place(prepared.generation,
+                    verified=checked,flush_old=self._flush,carry_old=carry,
+                    materialize=materialize,attest_new=attest,
+                    pointer=self.pointer,activate_new=publish_network)
+            else:
+                await self.router.switch(prepared.generation, verified=checked,
+                    flush_old=self._flush,carry_old=carry,attest_new=attest,
+                    pointer=self.pointer,activate_new=publish_network)
             self._pending_shadow=None
             self.shadow_ready=False
             if self.checkpoint_lifecycle is not None:

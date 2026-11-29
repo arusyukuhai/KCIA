@@ -152,6 +152,8 @@ def estimate_adapter_rank(*, config: dict | None, available_ram_bytes: int = 0,
         wire_ceiling = 32 * 1024**2
         recommended = [rank for rank in feasible if estimate(rank) // 4 <= wire_ceiling]
         chosen = max(recommended) if recommended else (min(feasible) if feasible else 4)
+    if kind == 'loha':
+        chosen = max(8, chosen)  # Room/peer GUI floor; capacity remains an honest advisory.
     return {'rank':chosen,'rank_capacity':max_safe,
             'memory_estimate_bytes':estimate(chosen),
             'wire_estimate_bytes':estimate(chosen) // 4,

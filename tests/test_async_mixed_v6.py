@@ -113,7 +113,7 @@ def test_async_signed_inbound_does_not_seal_local_or_reset_optimizer(tmp_path):
     asyncio.run(exercise())
 
 
-def test_pipeline_propagates_bad_events_and_does_not_ack(tmp_path):
+def test_pipeline_quarantines_bad_events_and_does_not_ack(tmp_path):
     async def exercise():
         genesis=hashlib.sha256(b'bad-event').hexdigest()
         engine=ContinualElasticEngine(UniversalAdapter(Tiny(),'mini','r',rank=3),
@@ -123,10 +123,9 @@ def test_pipeline_propagates_bad_events_and_does_not_ack(tmp_path):
         pipe=AsyncInboundPipeline(engine,on_commit,max_queue=1)
         pipe.start()
         assert pipe.submit('evil',b'not-an-event')
-        for _ in range(100):
-            await asyncio.sleep(.001)
-            if pipe.task.done():break
-        with pytest.raises(PatchError):pipe.check()
+        await pipe.drain()
+        pipe.check()
+        assert pipe.quarantine.rejected == 1
         assert not acknowledged and engine.journal.count()==0
         await pipe.stop()
         engine.journal.close()

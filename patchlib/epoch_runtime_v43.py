@@ -48,18 +48,29 @@ class EpochRuntimeV43:
         self.root.mkdir(parents=True,exist_ok=True)
         self.ledger=ledger
         self.adoption=OnlineAdoptionStore(self.root/'adoption.sqlite3',ledger)
-        self.db=sqlite3.connect(self.root/'runtime.sqlite3',timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
-        with self.db:
-            self.db.execute('''CREATE TABLE IF NOT EXISTS handoffs(
-                epoch INTEGER PRIMARY KEY, proposal TEXT NOT NULL,
-                state TEXT NOT NULL, old_journal TEXT NOT NULL,
-                manifest TEXT, store TEXT, new_journal TEXT,
-                updated REAL NOT NULL)''')
+        self.db=None
+        try:
+            self.db=sqlite3.connect(self.root/'runtime.sqlite3',timeout=30)
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=FULL')
+            with self.db:
+                self.db.execute('''CREATE TABLE IF NOT EXISTS handoffs(
+                    epoch INTEGER PRIMARY KEY, proposal TEXT NOT NULL,
+                    state TEXT NOT NULL, old_journal TEXT NOT NULL,
+                    manifest TEXT, store TEXT, new_journal TEXT,
+                    updated REAL NOT NULL)''')
+        except BaseException:
+            try:
+                if self.db is not None: self.db.close()
+            finally:
+                self.adoption.close()
+            raise
 
     def close(self):
-        self.adoption.close();self.db.close()
+        try:
+            self.adoption.close()
+        finally:
+            self.db.close()
 
     def _certificate(self,epoch):
         cert=self.ledger.certified_epoch(epoch)

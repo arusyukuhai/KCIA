@@ -59,7 +59,9 @@ def test_different_dataset_is_not_an_accidental_duplicate(tmp_path):
 def test_training_button_never_creates_new_room():
     html = compose_html()
     assert 'let activatedRoom=null' in html
-    assert "if(!activatedRoom||activatedRoom!==payload.room)" in html
+    assert "if(!activatedRoom)throw Error(" in html
+    assert "if(activatedRoom!==payload.room)throw Error(" in html
+    assert "if(!get('room'))await prepareNewDraft();" in html
     assert "else{await saveModel();}" not in html
     assert 'id="allowDuplicateModel"' in html
     assert 'data.prevent_duplicate=true' in html

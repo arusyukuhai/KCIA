@@ -1,9 +1,7 @@
-"""Crash containment policy for macOS Metal/MPS.
+"""GPU-first local compute selection, with an explicit MPS emergency opt-out.
 
-There are native Metal/PyTorch assertions that abort the Python interpreter,
-not Python exceptions. We cannot recover their in-memory optimizer state.
-Never silently select a crash-prone backend for a new training session.
-This policy is LOCAL ONLY; it never changes the model's signed identity.
+MPS can still cause native Metal/PyTorch aborts on some versions. Users may set
+KCIA_DISABLE_MPS=1 or request --device cpu; neither changes signed model state.
 """
 from __future__ import annotations
 
@@ -11,6 +9,7 @@ import os
 import sys
 
 _ENV = "KCIA_EXPERIMENTAL_MPS"
+_DISABLE_ENV = "KCIA_DISABLE_MPS"
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
 _reported = False
 
@@ -24,7 +23,15 @@ def experimental_mps() -> bool:
 
 
 def mps_allowed() -> bool:
-    return not is_macos() or experimental_mps()
+    if not is_macos():
+        return True
+    if str(os.environ.get(_DISABLE_ENV, "")).strip().lower() in _TRUTHY:
+        return False
+    # Respect a legacy *explicit* false value, but do not require opt-in.
+    legacy = os.environ.get(_ENV)
+    if legacy is not None and str(legacy).strip().lower() in ('0', 'false', 'no', 'off'):
+        return False
+    return True
 
 
 def safe_auto_device(*, cuda: bool = False, mps: bool = False) -> str:
@@ -40,9 +47,8 @@ def check_device(device, *, field: str = "device") -> None:
     if (name == "mps" or name.startswith("mps:")) and not mps_allowed():
         raise RuntimeError(
             f"{field}=mps is disabled by KCIA v92 on macOS because native "
-            "Metal command-buffer assertions abort the interpreter and may "
-            "leave optimizer state unpublished. Set KCIA_EXPERIMENTAL_MPS=1 "
-            "to opt in explicitly; or use device=cpu (recommended for stability)."
+            "Metal GPU was explicitly disabled by KCIA_DISABLE_MPS or "
+            "KCIA_EXPERIMENTAL_MPS=0. Use device=cpu or remove the opt-out."
         )
 
 
@@ -53,9 +59,8 @@ def guard_training_devices(args) -> None:
 
 def notify_safe_cpu() -> None:
     global _reported
-    if is_macos() and not experimental_mps() and not _reported:
+    if is_macos() and not mps_allowed() and not _reported:
         _reported = True
-        print("KCIA MPS SAFE MODE: automatic device=cpu on macOS. "
-              "Existing signed logs, weights and network protocol are unchanged. "
-              "For experimental GPU, set KCIA_EXPERIMENTAL_MPS=1 before launch.",
+        print("KCIA MPS OPT-OUT: automatic device=cpu on macOS. "
+              "Remove KCIA_DISABLE_MPS to use GPU, or choose --device cpu.",
               file=sys.stderr, flush=True)

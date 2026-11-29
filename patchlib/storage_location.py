@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import secrets
 from pathlib import Path
 
 
@@ -46,7 +47,7 @@ def choose_data_root(*, cwd: Path | None = None, home: Path | None = None,
     try:
         candidates = [p.resolve() for p in current.parent.iterdir()
                       if p.is_dir() and not p.is_symlink() and
-                      p.name.lower().startswith(('kcia-', 'kcia_', 'kcia-', 'kcia_'))
+                      p.name.lower().startswith(('kcia-', 'kcia_'))
                       and _has_models(p)]
     except OSError:
         candidates = []
@@ -64,7 +65,7 @@ def pin_data_root(root: Path, *, home: Path | None = None) -> None:
     user_home = (Path.home() if home is None else Path(home)).expanduser().resolve()
     destination = _config_file(user_home)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + f'.{os.getpid()}.tmp')
+    temporary = destination.with_name(destination.name + f'.{os.getpid()}.{secrets.token_hex(8)}.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                  getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:

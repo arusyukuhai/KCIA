@@ -6,7 +6,9 @@ def test_early_epoch_threshold_and_debounce():
     gib = 1024**3
     assert not should_propose_for_pressure(3*gib, 0, 0)
     assert should_propose_for_pressure(2*gib, 4*gib, 0)
-    assert not should_propose_for_pressure(gib, 4*gib, 0)
+    # v150.20 proactively attempts certified compaction from 20% usage.
+    assert should_propose_for_pressure(gib, 4*gib, 0)
+    assert not should_propose_for_pressure(gib//2, 4*gib, 0)
     assert should_propose_for_pressure(3*gib, 4*gib, 0)
     assert not should_propose_for_pressure(3*gib + 10, 4*gib, 3*gib)
     assert should_propose_for_pressure(3*gib + 128*1024**2, 4*gib, 3*gib)

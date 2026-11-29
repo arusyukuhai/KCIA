@@ -1,3 +1,6 @@
 # Optional OS-native WebView UI; requires a desktop session.
 # Install with: python -m pip install -r requirements-gui.txt
 pywebview>=6.1,<7
+
+# Trainer resource headroom monitoring (v144)
+psutil>=5.9,<8

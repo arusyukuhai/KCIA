@@ -19,12 +19,18 @@ from .livefed import _delta_block
 
 def _factor_tile(spec, parts, rs, cs):
     if spec.dense:
-        return parts[0][rs,cs]
-    a,b=parts[0],parts[1]
-    if spec.kind=='lora':
-        return (a[rs] @ b[cs].T)*(spec.alpha/parts[0].shape[-1])
-    c,d=parts[2],parts[3]
-    return ((a[rs] @ b[cs].T)*(c[rs] @ d[cs].T))*(spec.alpha/parts[0].shape[-1])
+        return parts[0][rs,cs].float()
+    a,b=parts[0][rs].float(),parts[1][cs].float()
+    # These are fresh matmul outputs, not views of signed factor storage.
+    # Reuse the first output for the Hadamard product and scale.
+    value=a @ b.T
+    if spec.kind!='lora':
+        c,d=parts[2][rs].float(),parts[3][cs].float()
+        value.mul_(c @ d.T)
+    scale=spec.alpha/parts[0].shape[-1]
+    if scale!=1:
+        value.mul_(scale)
+    return value
 
 
 class FactorLedgerSource:
@@ -56,11 +62,14 @@ class FactorLedgerSource:
         with self.lock,torch.no_grad():
             self._healthy()
             base=self.base[lo:hi,cl:ch].clone()
-            for now,old in self.entries:
+            for now,old,weight in self.entries:
                 # Float32 accumulation matches continual FedSum's update order.
                 diff=_factor_tile(self.spec,now,slice(lo,hi),slice(cl,ch))-\
                      _factor_tile(self.spec,old,slice(lo,hi),slice(cl,ch))
-                base=(base.float()+diff).to(self.dtype)
+                base=(base.float()+diff*weight).to(self.dtype)
+            if not bool(torch.isfinite(base).all().item()):
+                self.poisoned=True
+                raise LazyWeightError('nonfinite virtual factor ledger tile')
             return base
 
     def __getitem__(self,index):
@@ -77,8 +86,12 @@ class FactorLedgerSource:
             raise IndexError('out of range embedding ID')
         uniq,inv=torch.unique(cpu.reshape(-1),sorted=True,return_inverse=True)
         result=torch.empty((len(uniq),self.shape[1]),dtype=self.dtype)
-        for i,k in enumerate(uniq.tolist()):
-            result[i]=self.tile(slice(k,k+1),slice(0,self.shape[1]))[0]
+        # Hold one coherent ledger generation across all requested rows.
+        # tile() takes the same reentrant lock; preserve its row arithmetic.
+        with self.lock:
+            self._healthy()
+            for i,k in enumerate(uniq.tolist()):
+                result[i]=self.tile(slice(k,k+1),slice(0,self.shape[1]))[0]
         return result[inv].view(*ids.shape,self.shape[1])
 
     def rows(self,lo,hi):return self.tile(slice(lo,hi),slice(0,self.shape[1]))
@@ -99,17 +112,19 @@ class FactorLedgerSource:
             copy.poisoned=False
             return copy
 
-    def append(self,now,old):
+    def append(self,now,old,weight=1.0):
+        from .scalable_sync_v15020 import validate_mix_weight
+        weight=validate_mix_weight(weight)
         with self.lock:
             self._healthy()
             if len(self.entries)>=self.max_entries:
                 raise LazyWeightError('factor ledger full; compaction required')
-            self.entries.append((tuple(t.detach().to('cpu',dtype=torch.float32).contiguous().clone() for t in now),
-                                 tuple(t.detach().to('cpu',dtype=torch.float32).contiguous().clone() for t in old)))
+            self.entries.append((tuple(t.detach().to(device='cpu',dtype=torch.float32,copy=True).contiguous() for t in now),
+                                 tuple(t.detach().to(device='cpu',dtype=torch.float32,copy=True).contiguous() for t in old),weight))
 
     def stats(self):
         return {'entries':len(self.entries),
-                'factor_bytes':sum(t.numel()*t.element_size() for pair in self.entries for p in pair for t in p)}
+                'factor_bytes':sum(t.numel()*t.element_size() for now,old,_ in self.entries for p in (now,old) for t in p)}
 
 
 class _TransposeLedger:
@@ -177,7 +192,7 @@ class FactorLedgerManager:
             mod._kcia_disk_path='<factor-separated-journal-overlay>'
         return True
 
-    def _append(self,group,now,old):
+    def _append(self,group,now,old,weight=1.0):
         key=group.canonical
         source=self.sources.get(key)
         if source is None:
@@ -189,7 +204,7 @@ class FactorLedgerManager:
         if self.limit_bytes and self.factor_bytes+size+self.fallback.used_bytes>self.limit_bytes:
             self._compact(group)
             return False
-        source.append(now,old)
+        source.append(now,old,weight)
         self.factor_bytes+=size
         return True
 
@@ -247,7 +262,7 @@ class FactorLedgerManager:
         if cl is not None:
             rs,cs=slice(lo,hi),slice(cl,ce)
             return _factor_tile(spec,a,rs,cs)-_factor_tile(spec,b,rs,cs)
-        return _delta_block(spec,a,lo,hi)-_delta_block(spec,b,lo,hi)
+        return _delta_block(spec,[t.float() for t in a],lo,hi)-_delta_block(spec,[t.float() for t in b],lo,hi)
 
     def apply_verified(self,engine,updates):
         """Consume independently authenticated/validated event factors only.
@@ -258,11 +273,13 @@ class FactorLedgerManager:
         """
         self._healthy()
         adapter=self.adapter
-        for group in adapter.groups:
-            self.materialize_group(group)
+        active=[(gi,group) for gi,group in enumerate(adapter.groups)
+                if any(prepared.now_parts[gi] for _,prepared in updates)]
         try:
+            for _,group in active:
+                self.materialize_group(group)
             with torch.no_grad():
-                for gi,group in enumerate(adapter.groups):
+                for gi,group in active:
                     orig=self._original(group)
                     source=self.sources.get(group.canonical)
                     spec=group.overlay.local
@@ -272,26 +289,37 @@ class FactorLedgerManager:
                                   source[lo:hi,cl:ce])
                         else:
                             base=orig[lo:hi] if cl is None and group.shape else (orig if cl is None else orig[lo:hi,cl:ce])
-                        candidate=base.float()
-                        for _,prepared in updates:
+                        candidate=base
+                        for info,prepared in updates:
+                            if not prepared.now_parts[gi]:
+                                continue
                             value=self._piece(spec,prepared,gi,lo,hi,cl,ce)
-                            candidate=candidate+value.to(candidate.device)
-                        if not bool(torch.isfinite(candidate).all().item()):
-                            raise PatchError('nonfinite factor-separated effective base')
-            for gi,group in enumerate(adapter.groups):
+                            candidate=(candidate.float()+(value*info.mix_weight).to(candidate.device)).to(base.dtype)
+                            if not bool(torch.isfinite(candidate).all().item()):
+                                raise PatchError('nonfinite factor-separated effective base')
+            for gi,group in active:
                 key=group.canonical
-                if key in self.sources and len(self.sources[key].entries)+len(updates)>self.max_entries:
+                if key in self.sources and len(self.sources[key].entries)+sum(
+                        bool(prepared.now_parts[gi]) for _,prepared in updates)>self.max_entries:
                     self._compact(group)
                 orig=self._original(group)
                 spec=group.overlay.local
-                for _,prepared in updates:
+                for info,prepared in updates:
                     now,old=prepared.now_parts[gi],prepared.old_parts[gi]
-                    if key in self.sources and self._append(group,now,old):
+                    if not now:
                         continue
+                    if key in self.sources:
+                        # Store the coefficient separately: scaling factors before
+                        # reconstruction rounds differently from scaling the delta.
+                        if self._append(group,now,old,info.mix_weight):
+                            continue
                     for lo,hi,cl,ce in self._tiles(group.shape,engine.block_elements):
                         delta=self._piece(spec,prepared,gi,lo,hi,cl,ce)
                         dest=(orig[lo:hi] if group.shape else orig) if cl is None else orig[lo:hi,cl:ce]
-                        dest.copy_((dest.float()+delta.to(dest.device)).to(dest.dtype))
+                        candidate=(dest.float()+delta.to(dest.device)*info.mix_weight).to(dest.dtype)
+                        if not bool(torch.isfinite(candidate).all().item()):
+                            raise PatchError('nonfinite factor-separated destination')
+                        dest.copy_(candidate)
         except BaseException:
             self.poisoned=True
             raise

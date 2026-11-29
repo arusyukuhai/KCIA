@@ -11,11 +11,14 @@ import errno
 import fcntl
 import hashlib
 import os
+import re
+import stat
 import shutil
 import uuid
 import sys
 from pathlib import Path
 
+from .scratch_ownership import scratch_gate, open_lease
 from .core import PatchError
 from .disk_adamw import DiskAdamW, adapter_named_parameters
 
@@ -107,6 +110,41 @@ def _hash(path):
     return h.hexdigest()
 
 
+def _scratch_lock(fd, blocking=True):
+    fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+
+
+def reclaim_live_scratch(root):
+    """Only known, unleased optimizer scratch files; never saved moments."""
+    root=Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return 0
+    removed=0
+    with scratch_gate(root, _scratch_lock):
+        for old in root.iterdir():
+            if not re.fullmatch(r'scratch-[0-9a-f]{32}', old.name):
+                continue
+            if old.is_symlink() or not old.is_dir():
+                continue
+            fd=None
+            try:
+                fd=open_lease(old/'lease')
+                _scratch_lock(fd,False)
+                # Unexpected contents are not ours to recursively delete.
+                if any(not stat.S_ISREG(p.lstat().st_mode) or p.stat().st_nlink!=1 or
+                       not re.fullmatch(r'lease|optimizer\.json(?:\.tmp)?|optimizer\.dirty|[0-9a-f]{64}\.[mv]\.f32(?:\.[0-9a-f]{32}\.tmp)?',p.name)
+                       for p in old.iterdir()):
+                    continue
+                os.close(fd);fd=None
+                shutil.rmtree(old)
+                removed+=1
+            except OSError:
+                continue
+            finally:
+                if fd is not None:os.close(fd)
+    return removed
+
+
 class LiveDiskAdamW(DiskAdamW):
     """One-parameter-at-a-time optimizer, crash-safe via separate snapshots.
 
@@ -119,16 +157,8 @@ class LiveDiskAdamW(DiskAdamW):
     def __init__(self, adapter, root, *, lr, weight_decay, max_bytes=32*1024**3):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        # Recover space left by crashed processes, but never touch a live run.
-        for old in self.root.glob('scratch-*'):
-            if old.is_symlink() or not old.is_dir() or not (old/'lease').is_file():
-                continue
-            try:
-                with (old/'lease').open('rb') as lease:
-                    fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    shutil.rmtree(old)
-            except (OSError, BlockingIOError):
-                pass
+        # A root gate excludes collectors during lease publication.
+        reclaim_live_scratch(self.root)
         self.max_bytes = int(max_bytes)
         self._can_reflink = _reflinks_supported(self.root)
         params = adapter_named_parameters(adapter)
@@ -139,17 +169,33 @@ class LiveDiskAdamW(DiskAdamW):
         require_space(self.root,additional=required,action='reserve live disk AdamW mmap moments')
         # A new run MUST NOT resume partially modified mmap files.
         scratch = self.root / ('scratch-' + uuid.uuid4().hex)
-        scratch.mkdir(mode=0o700)
-        self._lease = (scratch / 'lease').open('wb')
-        fcntl.flock(self._lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self._closed = False
-        self._poisoned = False
+        self._lease = None
+        created=False
         try:
+            with scratch_gate(self.root, _scratch_lock):
+                scratch.mkdir(mode=0o700)
+                created=True
+                fd=open_lease(scratch/'lease',create=True)
+                try:
+                    _scratch_lock(fd)
+                    self._lease=os.fdopen(fd,'wb')
+                except BaseException:
+                    os.close(fd)
+                    raise
+            self._closed = False
+            self._poisoned = False
             super().__init__(params, scratch, lr=lr, weight_decay=weight_decay,
                              preallocate=True)
         except BaseException:
-            self._lease.close()
-            shutil.rmtree(scratch)
+            try:
+                if created:
+                    with scratch_gate(self.root, _scratch_lock):
+                        if self._lease is not None:
+                            self._lease.close()
+                        shutil.rmtree(scratch, ignore_errors=True)
+            finally:
+                if self._lease is not None and not self._lease.closed:
+                    self._lease.close()
             raise
 
     def step(self, closure=None):
@@ -172,6 +218,8 @@ class LiveDiskAdamW(DiskAdamW):
         """
         if self._closed or self._poisoned:
             raise PatchError('cannot checkpoint closed or partially failed disk optimizer')
+        from .mutation_guard import require_optimizer_healthy
+        require_optimizer_healthy(self)
         target = Path(target)
         destination = target.parent / (target.name + '.moments-' + uuid.uuid4().hex)
         from .disk_health_v86 import require_space, MIB
@@ -226,7 +274,9 @@ class LiveDiskAdamW(DiskAdamW):
         source = Path(parent) / folder
         if source.is_symlink() or not source.is_dir():
             raise PatchError('missing or unsafe optimizer snapshot directory')
-        expected = {f'{key}.{kind}.f32' for _,_,key in self.entries for kind in ('m','v')}
+        expected_sizes = {f'{key}.{kind}.f32': p.numel()*4
+                          for _,p,key in self.entries for kind in ('m','v')}
+        expected = set(expected_sizes)
         entries = meta.get('files')
         if not isinstance(entries, list) or {x.get('file') for x in entries if isinstance(x,dict)} != expected or len(entries) != len(expected):
             raise PatchError('incomplete optimizer snapshot')
@@ -236,28 +286,46 @@ class LiveDiskAdamW(DiskAdamW):
                 raise PatchError('invalid optimizer step counter')
         for item in entries:
             f = source / item['file']
-            if f.is_symlink() or not f.is_file() or f.stat().st_size != item['bytes'] or _hash(f) != item.get('sha256'):
+            if (type(item.get('bytes')) is not int or item['bytes'] != expected_sizes[item['file']]
+                    or f.is_symlink() or not f.is_file() or f.stat().st_size != expected_sizes[item['file']]
+                    or _hash(f) != item.get('sha256')):
                 raise PatchError('damaged optimizer snapshot; refusing partial restore')
-        for item in entries:
-            dst = self.directory / item['file']
-            tmp = self.directory / (item['file'] + '.' + uuid.uuid4().hex + '.tmp')
-            try:
-                _copy_immutable(source / item['file'],tmp)
-                os.replace(tmp,dst)
-            finally:tmp.unlink(missing_ok=True)
-        for _,p,key in self.entries:
-            step = meta['steps'][key]
-            if type(step) is not int or step < 0:
-                raise PatchError('invalid optimizer step counter')
-            self.state[p]['step'] = step
-        self.iteration = max(meta['steps'].values(),default=0)
-        self.flush()
+        # os.replace() swaps the inode: cached mmap tensors would otherwise
+        # continue updating the OLD optimizer files after a restore.
+        try:
+            self.clear_moment_maps()
+            for item in entries:
+                dst = self.directory / item['file']
+                tmp = self.directory / (item['file'] + '.' + uuid.uuid4().hex + '.tmp')
+                try:
+                    _copy_immutable(source / item['file'],tmp)
+                    os.replace(tmp,dst)
+                finally:tmp.unlink(missing_ok=True)
+            for _,p,key in self.entries:
+                step = meta['steps'][key]
+                if type(step) is not int or step < 0:
+                    raise PatchError('invalid optimizer step counter')
+                self.state[p]['step'] = step
+            self.iteration = max(meta['steps'].values(),default=0)
+            self.flush()
+        except BaseException:
+            # A failure after replacing any inode leaves a mixed optimizer.
+            # Never take another step or publish a working snapshot from it.
+            self._poisoned = True
+            raise
 
     def close(self):
         if not self._closed:
             self._closed = True
-            self._lease.close()
-            shutil.rmtree(self.directory, ignore_errors=True)
+            # Especially on Windows, mapped files must be released before
+            # their scratch directory can be deleted.
+            self.clear_moment_maps()
+            try:
+                with scratch_gate(self.root, _scratch_lock):
+                    self._lease.close()
+                    shutil.rmtree(self.directory, ignore_errors=True)
+            finally:
+                if not self._lease.closed:self._lease.close()
 
 
 def create_live_disk_optimizer(adapter, root, *, lr, weight_decay, max_gb=32):

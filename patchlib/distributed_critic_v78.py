@@ -183,7 +183,7 @@ class CriticGossip:
         self.unsafe=unsafe
         self.lock=lock
         self._applied=set()
-        self._baseline=[p.detach().clone() for p in self._original]
+        self._baseline=self._original  # immutable CPU baseline; replay only copies out
         try:
             self._install_base_hash()
             self.replay()
@@ -262,6 +262,17 @@ class CriticGossip:
         self.mixer.reuses=0
 
     def record_local(self,before,actor_tip=None):
+        from .mutation_guard import mark_optimizer_failed, require_optimizer_healthy
+        require_optimizer_healthy(self.mixer.critic_optim)
+        try:
+            return self._record_local(before,actor_tip)
+        except BaseException:
+            # The local optimizer already mutated the Critic. Do not save a
+            # standalone state that cannot be reconstructed from its journal.
+            mark_optimizer_failed(self.mixer.critic_optim)
+            raise
+
+    def _record_local(self,before,actor_tip=None):
         if len(before)!=len(self.params):raise PatchError('critic before/after layout changed')
         delta=[]
         for earlier,current in zip(before,self.params):
@@ -278,6 +289,8 @@ class CriticGossip:
         return wire
 
     def ingest(self,wire):
+        from .mutation_guard import mark_optimizer_failed, require_optimizer_healthy
+        require_optimizer_healthy(self.mixer.critic_optim)
         origin,seq,delta=unpack(wire,self.genesis,self.params,self.trusted,self.unsafe,self.known_actor_epochs)
         key=(origin,seq)
         if key in self._applied:
@@ -289,11 +302,15 @@ class CriticGossip:
         # must not permanently poison the replay journal with fp16 overflow.
         proposal=self._propose(delta)
         # Durable before apply, so interruption permits clean baseline replay.
-        if not self.journal.append(origin,seq,wire):
-            raise PatchError('critic durable index raced with a concurrent writer')
-        self._apply(delta,proposal=proposal)
-        self._applied.add(key)
-        if origin!=self.self_id:self.reset_optimizer()
+        try:
+            if not self.journal.append(origin,seq,wire):
+                raise PatchError('critic durable index raced with a concurrent writer')
+            self._apply(delta,proposal=proposal)
+            self._applied.add(key)
+            if origin!=self.self_id:self.reset_optimizer()
+        except BaseException:
+            mark_optimizer_failed(self.mixer.critic_optim)
+            raise
         return True
 
     def need(self,heads,limit=16):
@@ -304,21 +321,7 @@ class CriticGossip:
                     not isinstance(item[0],str) or not PEER_ID.fullmatch(item[0]) or
                     type(item[1]) is not int or not 1<=item[1]<2**63):
                 raise PatchError('malformed critic frontier')
-            # Request missing *gaps*, not merely the new maximum.
-            count,local=self.journal.db.execute('SELECT COUNT(*),COALESCE(MAX(seq),0) FROM events WHERE origin=?',(item[0],)).fetchone()
-            if count==local:
-                first=int(local)+1
-            else:
-                # First missing ordinal: COUNT(ids<=mid)==mid exactly when
-                # the entire 1..mid prefix exists. Indexed binary search.
-                low,high=1,int(local)
-                while low<high:
-                    mid=(low+high)//2
-                    present=self.journal.db.execute('SELECT COUNT(*) FROM events WHERE origin=? AND seq<=?',(item[0],mid)).fetchone()[0]
-                    if present==mid:low=mid+1
-                    else:high=mid
-                first=low
-
+            first=self.journal.first_missing_seq(item[0])
             last=min(int(item[1]),first+63)
             if first>last:continue
             for key in self.journal.missing_range(item[0],first,last):

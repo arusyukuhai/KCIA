@@ -119,3 +119,14 @@ def export_hf_safetensors(checkpoint: Path, store: Path, dest: Path, *,
     return {'tensors':len(weight_map),'bytes':meta['total_tensor_bytes'],
             'files':len(groups),'model_id':meta['model_id'],
             'revision':meta['revision']}
+
+
+# A running EVAL can convert shards to safetensors for minutes. Protect the
+# entire operation even if its checkpoint manifest is removed meanwhile.
+from functools import wraps as _gc_wraps
+_export_hf_safetensors_original = export_hf_safetensors
+@_gc_wraps(_export_hf_safetensors_original)
+def export_hf_safetensors(checkpoint, store, dest, **kwargs):
+    from .online_storage_gc_v15057 import store_use_lease
+    with store_use_lease(store):
+        return _export_hf_safetensors_original(checkpoint,store,dest,**kwargs)

@@ -29,10 +29,14 @@ class OnlineAdoptionStore:
         self.path.parent.mkdir(parents=True,exist_ok=True)
         self.ledger=ledger
         self.db=sqlite3.connect(self.path,timeout=30)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('CREATE TABLE IF NOT EXISTS epochs(epoch INTEGER PRIMARY KEY, proposal TEXT NOT NULL, state TEXT NOT NULL, new_journal TEXT, checkpoint TEXT)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS carries(epoch INTEGER NOT NULL,origin TEXT NOT NULL,seq INTEGER NOT NULL,digest TEXT NOT NULL,status TEXT NOT NULL,receipt TEXT,PRIMARY KEY(epoch,origin,seq))')
+        try:
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS epochs(epoch INTEGER PRIMARY KEY, proposal TEXT NOT NULL, state TEXT NOT NULL, new_journal TEXT, checkpoint TEXT)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS carries(epoch INTEGER NOT NULL,origin TEXT NOT NULL,seq INTEGER NOT NULL,digest TEXT NOT NULL,status TEXT NOT NULL,receipt TEXT,PRIMARY KEY(epoch,origin,seq))')
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):self.db.close()
 

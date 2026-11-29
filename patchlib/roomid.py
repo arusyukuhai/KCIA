@@ -18,6 +18,7 @@ import secrets
 import stat
 from pathlib import Path
 
+from .error_diagnostics import detached_error
 from .core import PatchError
 from .identity import _message
 
@@ -292,7 +293,7 @@ class RoomDiscovery:
               except PatchError as exc:
                 # A pinned manifest mismatch or invalid server roster is
                 # permanent; repeated joins cannot fix it. Fail visibly.
-                self.fatal_error=exc
+                self.fatal_error=detached_error(exc)
                 logging.getLogger('kcia.roomid').error(
                     'discovery rejected room permanently: %s',exc)
                 return

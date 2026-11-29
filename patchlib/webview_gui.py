@@ -194,11 +194,20 @@ class KCIABridge:
     def peer_pt_settings(self, payload: dict):
         return self._controller.peer_pt_settings(payload)
 
+    def peer_dataset_settings(self, payload):
+        return self._controller.peer_dataset_settings(payload)
+
+    def save_peer_datasets(self, payload):
+        return self._controller.save_peer_datasets(payload)
+
     def mixed_settings(self, payload: dict):
         return self._controller.mixed_settings(payload)
 
     def start_training(self, payload: dict):
         return self._controller.start(payload)
+
+    def switch_training(self, payload: dict):
+        return self._controller.switch_training(payload)
 
     def training_status(self, _payload=None):
         return self._controller.status()
@@ -238,6 +247,12 @@ class KCIABridge:
 
     def device_capabilities(self, _payload=None):
         return self._controller.device_capabilities()
+
+    def preflight_datasets(self, payload):
+        return self._controller.preflight_datasets(payload)
+
+    def preflight_training(self, payload):
+        return self._controller.preflight_training(payload)
 
     def inspect_dataset(self, payload):
         return self._controller.inspect_dataset(payload)
@@ -286,7 +301,10 @@ class KCIABridge:
 def compose_html() -> str:
     """Use exclusively bundled GUI CSS/JS; no third-party privileged scripts."""
     template = (WEB / 'desktop_webview.html').read_text(encoding='utf-8')
-    css = (WEB / 'tailwind.cdn.css').read_text(encoding='utf-8')
+    from .app_icon_v15027 import favicon_link
+    template = template.replace('</head>', favicon_link() + '\n</head>', 1)
+    reset_css = (WEB / 'ui-reset.css').read_text(encoding='utf-8')
+    css = reset_css + '\n' + (WEB / 'tailwind.cdn.css').read_text(encoding='utf-8')
     js = (WEB / 'desktop_webview.js').read_text(encoding='utf-8')
     # Trusted UI assets only; no user-supplied markup is ever interpolated.
     if '</style' in css.lower() or '</script' in js.lower():
@@ -560,6 +578,8 @@ def run_webview(*, workdir: Path | None = None, webview_module=None):
             easy_drag=False,  # Only the custom header may drag the window.
         )
         bridge.bind_window(window)
+        from .app_icon_v15027 import register_native_icon
+        register_native_icon(window)  # Mac Dock icon after native WebView initialization.
         try:
             debug = os.environ.get('KCIA_GUI_DEBUG', '').strip() == '1'
             if debug:
