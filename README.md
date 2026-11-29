@@ -1,52 +1,42 @@
-<p align="center">
-  <img src="web/assets/kcia.svg" alt="KCIA" width="260">
-</p>
+<p align="center"><img src="web/assets/kcia.svg" alt="KCIA" width="260"></p>
+<h1 align="center">団結は革新の王道だ。</h1>
+<p align="center">P2P分散学習プラットフォーム。自分のPCからモデルの学習に参加できます。</p>
+<p align="center"><a href="https://kcia.tech">公式サイト</a> · <a href="https://github.com/arusyukuhai/KCIA/releases">ダウンロード</a> · <a href="docs/INDEX.md">ドキュメント</a> · <a href="README_EN.md">English</a></p>
+<p align="center"><img src="docs/images/kcia-training.webp" width="920" alt="KCIAの学習画面。損失の推移、学習設定、ローカル学習の統計を表示"><br><sub>旧バージョンの実際の学習画面</sub></p>
 
-<h1 align="center">Train language models together.</h1>
+## KCIAとは
 
-<p align="center">Peer-to-peer training for language models.<br>Join a shared model, contribute your compute, and follow its progress from your desktop.</p>
+KCIAは言語モデルの分散学習を行う研究用ソフトウェアです。参加者が各端末でモデルを学習し、署名付きの更新をP2Pネットワークで交換します。既存の学習ルームに参加することも、Hugging Faceのモデルから新しいルームを作ることもできます。
 
-<p align="center">
-  <a href="https://kcia.tech">Website</a> · <a href="https://github.com/arusyukuhai/KCIA/releases">Download</a> · <a href="docs/INDEX.md">Documentation</a> · <a href="README_JA.md">日本語</a>
-</p>
+- PT・SFT・PPO・GRPO、LoHA／LoRAによる学習
+- WebRTCによる通信、署名付きGossip、チェックポイント同期・再接続復旧
+- GUIによるモデル一覧、学習指標、個別データセット、評価、ネットワークの確認
+- 端末のメモリ予算や通信間隔、ディスク使用量に応じた制御
 
-<p align="center"><img src="docs/images/kcia-training.webp" alt="KCIA desktop training interface with loss history, local training metrics and configuration" width="920"><br><sub>Training view from an earlier KCIA build.</sub></p>
+## ダウンロード
 
-## What is KCIA?
+[GitHub Releases](https://github.com/arusyukuhai/KCIA/releases) から対象OSの配布物を取得してください。
 
-KCIA is an experimental distributed training platform. Participants perform local optimization on their own devices and exchange signed parameter updates over a peer-to-peer network. You can join an existing training room or create a new one around a Hugging Face model.
-
-- **Training:** pretraining (PT), supervised fine-tuning (SFT), PPO and GRPO, with LoHA/LoRA adapters.
-- **Networking:** WebRTC peer connections, WSS signaling, signed gossip, checkpoint synchronization and reconnection recovery.
-- **Desktop:** model discovery, training metrics, local dataset selection, evaluation and network diagnostics.
-- **Resource management:** adaptive communication intervals, device memory budgets and storage safeguards.
-
-## Download and install
-
-Get the installer from [GitHub Releases](https://github.com/arusyukuhai/KCIA/releases). Check the release notes before downloading: older Windows builds are CPU-only, and preview builds may be unsigned.
-
-| Platform | Accelerator | Installer |
+| OS | 学習デバイス | 配布物 |
 | --- | --- | --- |
-| Windows x64 | NVIDIA CUDA 12.8 (compatible GPU and driver), CPU fallback | `KCIA-*-windows-x64-setup.exe` and all matching `setup-*.bin` files for split builds |
-| macOS Apple Silicon | Metal / MPS, CPU fallback | `KCIA-*-macos-arm64.dmg` |
-| Linux / Colab | Depends on installed PyTorch | Run from source; see [WAN setup](README_WAN_PILOT_JA.md) |
+| Windows x64 | 対応NVIDIA GPUでCUDA 12.8、またはCPU | `*-windows-x64-setup.exe` と分割版の全 `setup-*.bin` |
+| macOS (Apple Silicon) | MPS／CPU | `*-macos-arm64.dmg` |
+| Linux・Colab | PyTorchの対応デバイス | ソース起動 |
 
-Windows: save the EXE and every matching BIN from the **same release** in one folder, then run the EXE. WebView2 is required. Python and a separate CUDA Toolkit are not required for the bundled runtime. If upgrading from a CPU-only build, install the new package; source updates do not replace PyTorch.
+Windowsは同じリリースのEXEとBINをすべて同じフォルダーに置いてからEXEを実行します。WebView2と、GPUを使用する場合は対応NVIDIAドライバーが必要です。PythonやCUDA Toolkitの別途導入は不要です。旧CPU専用版からCUDA版へ移行する場合は、新しいインストーラーが必要です。CUDA版は検証中であり、実機動作はまだ保証できません。
 
-macOS: open the DMG and move KCIA to Applications. The native package targets Apple Silicon.
+macOSはDMGを開き、KCIAをApplicationsへ移動します。プレビュー版は未署名・未公証の場合があるため、リリースノートを確認してください。
 
-The CUDA package is under validation. A compatible NVIDIA driver and a successful GPU test are still required to establish real hardware support.
+## 学習を始める
 
-## Get started
+1. **MODELS** で学習ルームを選択するか、**NEW MODEL** で作成します。
+2. **TRAINING** と **DATASETS** で端末ごとの学習設定を確認します。
+3. **開始／再開** を押し、Loss、ローカルステップ、ネットワークの状態を確認します。
+4. **EVAL** で利用可能なチェックポイントを評価します。
 
-1. Open **MODELS** and select a room, or use **NEW MODEL** to create one.
-2. Review the model, dataset and local resource settings in **TRAINING** / **DATASETS**.
-3. Select **Start / Resume**. Monitor loss, token accuracy, local steps and network activity.
-4. Use **EVAL** to evaluate or chat with the available model checkpoint.
+## ソースから起動
 
-## Run from source
-
-Use Python 3.12 and install the PyTorch build appropriate for your device first. For CUDA-enabled Windows or Linux, follow the [official PyTorch installation guide](https://pytorch.org/get-started/locally/).
+Python 3.12と端末に適したPyTorchを用意します。CUDA版は[PyTorch公式の導入ガイド](https://pytorch.org/get-started/locally/)を参照してください。
 
 ```sh
 git clone https://github.com/arusyukuhai/KCIA.git
@@ -55,34 +45,18 @@ python -m pip install -r requirements-patches.txt -r requirements-gui.txt -r req
 python kcia.py
 ```
 
-For command-line workflows, run `python -m patchlib.cli --help`. For remote training see the [Colab notebook](notebooks/KCIA_Cloudflare_Mac_Colab.ipynb).
+CLIは `python -m patchlib.cli --help`。Colabは[ノートブック](notebooks/KCIA_Cloudflare_Mac_Colab.ipynb)を参照してください。
 
-## How training works
+## 技術資料
 
-```mermaid
-flowchart LR
-    A[Peer A: local training] <-->|Signed updates| B[Peer B: local training]
-    B <-->|Signed updates| C[Peer C: local training]
-    C <-->|Signed updates| A
-    S[WSS signaling / TURN] -.-> A
-    S -.-> B
-    S -.-> C
-```
-
-Each peer trains locally, exchanges updates, and maintains recoverable state. The signaling service coordinates connectivity; TURN may relay encrypted WebRTC traffic. Model weights and private signing keys are not uploaded to the signaling service as a model repository. Signed updates authenticate the sender and integrity of data; they do not by themselves prove that an update is benign or that learning will converge.
-
-## Documentation
-
-| Topic | Guide |
+| 内容 | 資料 |
 | --- | --- |
-| First training session | [Quick start](docs/guides/QUICKSTART_JA.md) |
-| WAN and Colab | [WAN pilot](README_WAN_PILOT_JA.md) · [VPS setup](deploy/vps/README_CLOUDFLARE_JA.md) |
-| Security and resource limits | [Participant safety](docs/guides/PARTICIPANT_SAFETY_JA.md) |
-| Desktop troubleshooting | [GUI troubleshooting](docs/guides/README_GUI_TROUBLESHOOTING.md) |
-| Architecture and implementation | [Source layout](docs/SOURCE_LAYOUT_JA.md) · [Documentation index](docs/INDEX.md) |
-| Release engineering | [Signed releases](README_V151_16_SIGNED_RELEASE_JA.md) · [Updater](README_V151_15_AUTO_UPDATE_JA.md) |
-| Earlier changes | [Previous README and release notes](README_HISTORY.md) |
+| クイックスタート | [学習の手順](docs/guides/QUICKSTART_JA.md) |
+| WAN接続・Colab | [WANパイロット](README_WAN_PILOT_JA.md) |
+| 安全性・資源制御 | [参加端末の保護](docs/guides/PARTICIPANT_SAFETY_JA.md) |
+| トラブルシューティング | [GUIの問題](docs/guides/README_GUI_TROUBLESHOOTING.md) |
+| コード構成 | [ソースマップ](docs/SOURCE_LAYOUT_JA.md) · [資料一覧](docs/INDEX.md) |
+| 配布と更新 | [署名済み配布](README_V151_16_SIGNED_RELEASE_JA.md) · [自動更新](README_V151_15_AUTO_UPDATE_JA.md) |
+| 過去の変更 | [旧README・更新履歴](README_HISTORY.md) |
 
-## Project status
-
-KCIA is research software in public alpha. Long-running WAN convergence, adversarial robustness, compatibility with every model and recovery from every hardware failure are not guaranteed. Back up important checkpoints and keep enough disk space available. Report reproducible issues with the OS, PyTorch version, accelerator and relevant logs via [GitHub Issues](https://github.com/arusyukuhai/KCIA/issues). Do not include access tokens, private keys or private training data.
+KCIAはPublic Alphaの研究実装です。長時間学習の安定性、分散学習の収束、悪意あるピアへの完全な耐性を保証するものではありません。重要なデータはバックアップしてください。不具合は[Issues](https://github.com/arusyukuhai/KCIA/issues)へ。OS、PyTorchの版、GPU、再現手順とログを添えていただけると助かります。秘密鍵やトークン、非公開データは投稿しないでください。
