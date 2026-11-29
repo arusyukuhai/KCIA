@@ -31,6 +31,8 @@ def source_archive(target):
 def prepare(tmp, torch_index):
     if sys.platform not in ('darwin','win32'): raise SystemExit('Build on macOS or Windows')
     win=sys.platform=='win32'; arch=platform.machine().lower()
+    torch_index=torch_index or ('https://download.pytorch.org/whl/cu128' if win else '')
+    cuda128=win and torch_index.rstrip('/').endswith('/cu128')
     if (win and arch not in ('amd64','x86_64')) or (not win and arch!='arm64'):
         raise SystemExit('Supported targets: Windows x64 and macOS Apple Silicon')
     tmp.mkdir(parents=True,exist_ok=False)
@@ -47,8 +49,24 @@ def prepare(tmp, torch_index):
     with zipfile.ZipFile(archive) as z:z.extractall(app)
     # Requirements are installed inside the bundled interpreter rather than
     # a non-relocatable venv or a frozen executable which breaks -m workers.
-    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache','torch>=2.3',*(['--index-url',torch_index] if torch_index else []))
-    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache', '-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5')
+    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache',('torch>=2.7' if cuda128 else 'torch>=2.3'),*(['--index-url',torch_index] if torch_index else []))
+    constraint=tmp/'torch-constraint.txt'
+    version=subprocess.check_output([str(py),'-c','import torch; print(torch.__version__)'],text=True).strip()
+    constraint.write_text('torch=='+version+'\n',encoding='utf-8')
+    run('uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache','--constraint',constraint,*(['--extra-index-url',torch_index] if torch_index else []), '-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5')
+    if cuda128:
+        run(py,'-c',"""
+import torch
+from patchlib.mps_policy_v92 import safe_auto_device
+assert torch.backends.cuda.is_built() and torch.version.cuda == '12.8'
+assert safe_auto_device(cuda=False,mps=False) == 'cpu'
+assert safe_auto_device(cuda=True,mps=False) == 'cuda'
+for device in ['cpu'] + (['cuda'] if torch.cuda.is_available() else []):
+    x=torch.ones(8,device=device,requires_grad=True)
+    (x*x).sum().backward()
+    assert torch.all(x.grad==2).item()
+print(torch.__version__,torch.version.cuda,torch.cuda.is_available())
+""",cwd=app)
     run(py,'-m','compileall','-q',app/'patchlib')
     # Verify imports and native training dependencies on the target OS.
     run(py,'-c','import torch, webview, aiortc, transformers, datasets; import patchlib.cli; print(torch.__version__, torch.cuda.is_available())',cwd=app)
@@ -80,7 +98,14 @@ def finish(tmp, out, signed=False):
             (tmp/'signed-uninstallers').mkdir(exist_ok=True)
             sign_options=['/DSignedRelease=1',inno_sign_tool()]
         run('iscc.exe','/Qp',f'/DSourceDir={bundle}',f'/DOutputDir={out}',f'/DVersion={update.VERSION}',*sign_options,ROOT/'packaging'/'windows.iss')
-        if signed: verify(out/f'KCIA-{update.VERSION}-windows-x64-setup.exe')
+        setup=out/f'KCIA-{update.VERSION}-windows-x64-setup.exe'
+        slices=list(out.glob(setup.stem+'-*.bin'))
+        if not slices or {p.name for p in slices}!={f'{setup.stem}-{n}.bin' for n in range(1,len(slices)+1)}:
+            raise RuntimeError('Missing or non-contiguous installer slices')
+        for p in [setup,*slices]:
+            if not 0<p.stat().st_size<2*1024**3:
+                raise RuntimeError('Invalid release asset size: '+str(p))
+        if signed: verify(setup)
     else:
         from sign_macos import sign_app, sign_and_notarize_dmg
         if signed: sign_app(bundle)

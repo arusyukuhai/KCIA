@@ -16,7 +16,7 @@ jobs:
         include:
           - os: windows-2025
             target: windows-x64
-            torch_index: https://download.pytorch.org/whl/cpu
+            torch_index: https://download.pytorch.org/whl/cu128
             extension: exe
           - os: macos-15
             target: macos-arm64
@@ -83,10 +83,16 @@ jobs:
           KCIA_AZURE_SIGN_ACCOUNT: ${{ vars.KCIA_AZURE_SIGN_ACCOUNT }}
           KCIA_AZURE_SIGN_PROFILE: ${{ vars.KCIA_AZURE_SIGN_PROFILE }}
         run: ./packaging/sign_win_ci.ps1 -Stage "$env:RUNNER_TEMP/kcia-stage" -Out dist
+      - name: Record Windows installer assets
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -- *-windows-x64-setup.exe *-windows-x64-setup-*.bin > windows-assets.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*.${{ matrix.extension }}
+          path: dist/*
           if-no-files-found: error
           compression-level: 0
   publish:
@@ -116,6 +122,8 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           test -s "dist/KCIA-${version}-windows-x64-setup.exe"
           test -s "dist/KCIA-${version}-macos-arm64.dmg"
+          (cd dist && sha256sum -c windows-assets.sha256 && rm windows-assets.sha256)
+          compgen -G "dist/KCIA-${version}-windows-x64-setup-*.bin" >/dev/null
           python packaging/build_desktop.py --source-only --out dist
           python packaging/sign_github_release.py --out dist --tag "$GITHUB_REF_NAME"
           (cd dist && sha256sum KCIA-* manifest.json > SHA256SUMS.txt)
@@ -124,7 +132,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "KCIA $GITHUB_REF_NAME" --generate-notes dist/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "KCIA $GITHUB_REF_NAME" --generate-notes --notes "Windows: download the EXE and all matching setup-*.bin files into one folder, then run the EXE. A compatible NVIDIA driver enables CUDA." dist/*
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
 
   publish-preview:
@@ -147,15 +155,17 @@ jobs:
           shopt -s nullglob
           exe=(dist/KCIA-*-windows-x64-setup.exe)
           dmg=(dist/KCIA-*-macos-arm64.dmg)
-          [[ ${#exe[@]} == 1 && ${#dmg[@]} == 1 ]]
+          bins=(dist/KCIA-*-windows-x64-setup-*.bin)
+          [[ ${#exe[@]} == 1 && ${#dmg[@]} == 1 && ${#bins[@]} -ge 1 ]]
           test -s "${exe[0]}"; test -s "${dmg[0]}"
           version="${exe[0]#dist/KCIA-}"
           version="${version%-windows-x64-setup.exe}"
           [[ "${dmg[0]}" == "dist/KCIA-${version}-macos-arm64.dmg" ]]
-          (cd dist && sha256sum -- *.exe *.dmg > SHA256SUMS.txt)
+          (cd dist && sha256sum -c windows-assets.sha256 && rm windows-assets.sha256)
+          (cd dist && sha256sum -- *.exe *.dmg *.bin > SHA256SUMS.txt)
           tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "KCIA ${version} (Public Alpha preview ${GITHUB_RUN_ID})" \
-            --notes 'TEST BUILD: Windows installer is unsigned; macOS app is ad-hoc signed and not notarized. OS trust warnings may appear. This prerelease is not an automatic-update channel; no signed update manifest is published.' \
-            "${exe[0]}" "${dmg[0]}" dist/SHA256SUMS.txt
+            --notes 'TEST BUILD: Windows installer is unsigned; macOS app is ad-hoc signed and not notarized. OS trust warnings may appear. This prerelease is not an automatic-update channel; no signed update manifest is published. Windows: download the EXE and all matching setup-*.bin files into the same folder before running setup.' \
+            "${exe[0]}" "${dmg[0]}" "${bins[@]}" dist/SHA256SUMS.txt
           gh release edit "$tag" --draft=false --prerelease --latest=false

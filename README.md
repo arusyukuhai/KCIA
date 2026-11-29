@@ -88,6 +88,12 @@ KCIAはWebRTC / WSSシグナリングを利用する分散PT・SFT・PPOの研�
 LoHA/LoRAによる局所学習、署名付きGossip、ジャーナルと再接続復旧に対応しています。
 **研究用ソフトウェアであり、WANの長期安定性・収束を保証するものではありません。**
 
+## Windows x64 (CUDA)
+
+新規 Windows ビルドは CUDA 12.8 対応 PyTorch を同梱する。対応 NVIDIA GPU とドライバーがある場合は CUDA を自動選択し、それ以外は CPU を選択する。Python や CUDA Toolkit の別途導入は不要。
+
+Releases から同じ版の setup.exe とすべての setup-*.bin を同じフォルダーに保存して EXE を実行する。既存 CPU 版からの移行には新しいインストーラーが必要であり、ソース自動更新だけではランタイムは変わらない。
+
 ## まず起動する
 
 ```bash

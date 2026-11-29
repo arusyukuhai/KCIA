@@ -12,6 +12,9 @@ OutputDir={#OutputDir}
 OutputBaseFilename=KCIA-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=no
+DiskSpanning=yes
+DiskSliceSize=1500000000
+SlicesPerDisk=1
 UninstallDisplayIcon={app}\KCIA.exe
 CloseApplications=yes
 #ifdef SignedRelease
