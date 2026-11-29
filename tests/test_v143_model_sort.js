@@ -14,7 +14,7 @@ const models=[
   {room_id:'c',model:'C',datasets:['1','2'],on_wan:true,online:3,cumulative_participants:40,training_seconds:3600*4,created_at:300},
   {room_id:'d',model:'D',datasets:[],on_wan:true,online:0,created_at:0},
 ];
-const context=vm.createContext({models,get:which=>which==='modelSort'?mode:which==='modelFilter'?'':which==='modelScope'?scope:'internet',Math,Number,String});
+const context=vm.createContext({models,get:which=>which==='modelSort'?mode:which==='modelFilter'?'':which==='modelScope'?scope:which==='modelActivity'?'all':'internet',Math,Number,String});
 vm.runInContext(code.slice(start,end),context);
 const ids=()=>Array.from(vm.runInContext('modelFiltered().map(x=>x.room_id)',context));
 assert.equal(ids()[0],'b','popular should use real history, not merely current online count');

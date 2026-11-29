@@ -6,6 +6,7 @@ const translations = {
     workspace:'ワークスペース',system:'システム',checkpoints:'チェックポイント',weightFiles:'モデル重み',genesis:'初期重み',
     modelsSubtitle:'分散モデルを見つけて管理する',language:'言語',connecting:'接続中',
     modelCurrentLoss:'直近のLoss',modelCurrentAccuracy:'直近のTop-1',autoRankLabel:'ランク（自動・共通）',
+    modelActivityLabel:'表示',modelActivityActive:'オンライン優先',modelActivityAll:'すべて',modelActivityFavorites:'お気に入り',
     modelsIntro:'モデルはアーキテクチャと既定データセットを含む学習空間です。',refreshModels:'一覧を更新',
     source:'表示',all:'すべて',local:'ローカル（デバッグ）',public:'WANルーム',searchModels:'モデル名・データセットで検索',
     noModels:'モデルがまだありません。「一覧を更新」を押してください。',independentExperiment:'同じ設定でも別の実験として作成する',selectedModel:'選択中のモデル',
@@ -60,6 +61,7 @@ const translations = {
     workspace:'WORKSPACE',system:'SYSTEM',checkpoints:'Checkpoints',weightFiles:'Weights',genesis:'Genesis',
     modelsSubtitle:'Discover and manage distributed models',language:'Language',connecting:'Connecting',
     modelCurrentLoss:'LATEST LOSS',modelCurrentAccuracy:'LATEST TOP-1',autoRankLabel:'Rank · auto / shared',
+    modelActivityLabel:'Show',modelActivityActive:'Online first',modelActivityAll:'All rooms',modelActivityFavorites:'Favorites',
     modelsIntro:'Each model includes architecture, default datasets, and a shared training space.',refreshModels:'Refresh models',
     source:'Source',all:'All',local:'Local (debug)',public:'WAN rooms',searchModels:'Search models or datasets',
     noModels:'No models yet. Refresh the directory to begin.',independentExperiment:'Create an independent experiment with identical settings',selectedModel:'SELECTED MODEL',
@@ -139,7 +141,7 @@ const short=(s,n=18)=>String(s||'—').length>n?String(s).slice(0,n)+'…':Strin
 function translate(){document.documentElement.lang=lang;document.querySelectorAll('[data-t]').forEach(n=>{n.textContent=t(n.dataset.t)});document.querySelectorAll('[data-ph]').forEach(n=>n.placeholder=t(n.dataset.ph));$('screenSubtitle').textContent=t(currentTab==='models'?'modelsSubtitle':currentTab==='training'?'trainingIntro':currentTab==='datasets'?'datasetsIntro':currentTab==='eval'?'evalIntro':currentTab==='network'?'networkIntro':'newIntro');drawModels();drawSources();drawHub();drawSelection();drawRun();drawGraph();}
 let toastTimer=null;
 function notify(msg,error=false){const node=$('feedback');node.textContent=String(msg);node.classList.toggle('error',error);node.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove('show'),6500);}
-function navigate(id){currentTab=id;for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===id;b.classList.toggle('current',active);b.setAttribute('aria-selected',active?'true':'false');}for(const panel of document.querySelectorAll('.screen'))panel.classList.toggle('active',panel.id==='panel-'+id);if(id==='new' && activatedRoom===get('room'))void prepareNewDraft().catch(e=>notify(e.message,true));if(id==='training'){ensureDeviceCapabilities();scheduleChartPaint(true);if(run.model_id)void refreshChartHistory().catch(()=>{});void safe('Auto tuning',refreshAutoPlan)();}if(id==='eval'){void loopEval();void updateCheckpoints().catch(()=>{});}if(id==='new'){ensureDeviceCapabilities();void safe('Auto tuning',refreshAutoPlan)();}if(id==='datasets'&&!hubResults.length)void searchDatasets().catch(e=>{setText('datasetCount','Hub unavailable');$('datasetInspectNote').textContent=String(e.message||e);});$('breadcrumb').textContent='KCIA / '+(id==='new'?'NEW MODEL':id.toUpperCase());$('screenSubtitle').textContent=t(id==='models'?'modelsSubtitle':id==='training'?'trainingIntro':id==='datasets'?'datasetsIntro':id==='eval'?'evalIntro':id==='network'?'networkIntro':'newIntro');}
+function navigate(id){currentTab=id;for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===id;b.classList.toggle('current',active);b.setAttribute('aria-selected',active?'true':'false');}for(const panel of document.querySelectorAll('.screen'))panel.classList.toggle('active',panel.id==='panel-'+id);if(id==='new' && activatedRoom===get('room'))void prepareNewDraft().catch(e=>notify(e.message,true));if(id==='models'&&window.__kciaBridgeReady)void refreshModels().catch(()=>{});if(id==='training'){ensureDeviceCapabilities();scheduleChartPaint(true);if(run.model_id)void refreshChartHistory().catch(()=>{});void safe('Auto tuning',refreshAutoPlan)();}if(id==='eval'){void loopEval();void updateCheckpoints().catch(()=>{});}if(id==='new'){ensureDeviceCapabilities();void safe('Auto tuning',refreshAutoPlan)();}if(id==='datasets'&&!hubResults.length)void searchDatasets().catch(e=>{setText('datasetCount','Hub unavailable');$('datasetInspectNote').textContent=String(e.message||e);});$('breadcrumb').textContent='KCIA / '+(id==='new'?'NEW MODEL':id.toUpperCase());$('screenSubtitle').textContent=t(id==='models'?'modelsSubtitle':id==='training'?'trainingIntro':id==='datasets'?'datasetsIntro':id==='eval'?'evalIntro':id==='network'?'networkIntro':'newIntro');}
 document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.tab)));
 $('language').addEventListener('change',()=>{lang=$('language').value;translate();});
 function get(id){return String($(id).value||'').trim();}
@@ -157,7 +159,7 @@ function ready(){return !!window.pywebview?.api&&typeof window.pywebview.api.def
 async function waitBridge(){if(ready())return window.pywebview.api;if(bridgeWait)return bridgeWait;bridgeWait=new Promise((resolve,reject)=>{const started=Date.now();let timer=null;function check(){if(ready()){clearTimeout(timer);resolve(window.pywebview.api);return;}if(Date.now()-started>9000){reject(new Error(t('noBrowser')));return;}timer=setTimeout(check,110);}check();}).finally(()=>{bridgeWait=null;});return bridgeWait;}
 // A JS timeout cannot cancel a native Python RPC. Keep the underlying
 // polling request registered until it actually settles, not until timeout.
-const pollingRoutes=new Set(['status','history','evalStatus','evalCheckpoints','snapshotStatus']);
+const pollingRoutes=new Set(['status','history','evalStatus','evalCheckpoints','snapshotStatus','publicModels','localModels']);
 const pollingRPCs=new Map();
 function invokeRPC(bridge,name,action,payload){
  if(!pollingRoutes.has(action))return Promise.resolve().then(()=>bridge[name](payload));
@@ -224,22 +226,54 @@ function modelSorted(items){
      String(a.room_id).localeCompare(String(b.room_id));
  });
 }
-function modelFiltered(){
- const q=get('modelFilter').toLowerCase(),scope=get('modelScope');
- return modelSorted(models.filter(x=>(scope==='all'||(scope==='local'?(x.local&&!x.on_wan&&!x.wan_registered):
-   (get('networkMode')==='internet'&&(x.on_wan||x.wan_registered))))&&
-   [x.model,...(x.datasets||[]),x.room_id].join(' ').toLowerCase().includes(q)));
+// Favorite IDs are scoped to the signaling server and never uploaded.
+let favoriteServer='',favoriteIds=new Set();
+function favoriteRooms(){
+ const url=get('ws');
+ if(url!==favoriteServer){favoriteServer=url;favoriteIds=new Set();try{
+   const saved=JSON.parse(window.localStorage?.getItem('kcia.models.favorites.v1:'+url)||'[]');
+   if(Array.isArray(saved))favoriteIds=new Set(saved.filter(x=>typeof x==='string'&&/^[A-Za-z0-9_-]{24,64}$/.test(x)).slice(0,250));
+ }catch(_){} }
+ return favoriteIds;
 }
+function favoriteRoom(x){return !!x&&favoriteRooms().has(x.room_id);}
+function modelPinned(x){return !!x&&(x.local||favoriteRoom(x)||x.room_id===startupPreferredRoom||x.room_id===activatedRoom||x.room_id===run.model_id||(selectedByUser&&x.room_id===selected?.room_id));}
+function modelScoped(x){const scope=get('modelScope');return scope==='all'||(scope==='local'?(x.local&&!x.on_wan&&!x.wan_registered):(get('networkMode')==='internet'&&(x.on_wan||x.wan_registered)));}
+function modelFiltered(){
+ const q=get('modelFilter').toLowerCase(),activity=get('modelActivity');
+ const list=modelSorted(models.filter(x=>modelScoped(x)&&
+   (activity==='all'||(activity==='favorites'?favoriteRoom(x):roomMetric(x,'online')>0||modelPinned(x)))&&
+   [x.model,...(x.datasets||[]),x.room_id].join(' ').toLowerCase().includes(q)));
+ if(activity==='active'&&get('modelSort')==='popular')list.sort((a,b)=>Number(roomMetric(b,'online')>0)-Number(roomMetric(a,'online')>0));
+ return list;
+}
+function modelOnlineText(x){return directoryStale&&(x.on_wan||x.wan_registered)?'~'+m(x.online):m(x.online);}
+function modelEmptyText(){
+ if(get('modelActivity')==='favorites')return lang==='ja'?'お気に入りのモデルがありません。モデルを選択して☆を押してください。':'No favorites. Select a room and press the star.';
+ if(get('modelFilter'))return lang==='ja'?'検索条件に一致するモデルがありません。':'No matching models.';
+ if(directoryStale)return lang==='ja'?'一覧を取得できません。接続を確認して再更新してください。':'Directory unavailable. Check connection and refresh.';
+ if(get('modelActivity')!=='all'&&models.some(modelScoped))return lang==='ja'?'オンラインのモデルがありません。「すべて」で休止中のモデルも表示できます。':'No online models. Choose All rooms to view inactive rooms.';
+ return lang==='ja'?'モデルがありません。NEW MODELから作成できます。':'No models. Create one from NEW MODEL.';
+}
+function renderDirectoryStatus(){
+ const node=$('modelDirectoryStatus');if(!node)return;
+ const online=models.filter(x=>modelScoped(x)&&roomMetric(x,'online')>0).length;
+ const total=models.filter(modelScoped).length;
+ const count=lang==='ja'?`${online} オンライン / ${total} モデル`:`${online} online / ${total} rooms`;
+ const status=directoryStale?(lang==='ja'?' · 更新失敗（前回の値）':' · Refresh failed (last known)'):directoryUpdated?(lang==='ja'?' · '+new Date(directoryUpdated).toLocaleTimeString()+' 更新':' · Updated '+new Date(directoryUpdated).toLocaleTimeString()):'';
+ node.textContent=count+status;
+}
+function updateFavoriteButton(){const button=$('favoriteModel');if(!button)return;const yes=favoriteRoom(selected);button.disabled=!selected||(!yes&&favoriteRooms().size>=250);button.textContent=yes?(lang==='ja'?'★ 登録済み':'★ Saved'):(lang==='ja'?'☆ お気に入り':'☆ Favorite');button.setAttribute('aria-pressed',String(yes));}
 function formatTrainingHours(seconds){const hours=roomMetric({value:seconds},'value')/3600;
  return hours>=100?Math.floor(hours)+'h':hours>=1?hours.toFixed(1)+'h':Math.floor(hours*60)+'min';}
 function statusClass(x){return x==='unavailable'||x==='unsupported'?'red':x==='candidate'||x==='unknown'?'amber':'gray';}
 function compatName(comp){if(!comp)return t('notChecked');return comp.status==='unavailable'||comp.status==='unsupported'?t('cannotTrain'):comp.status==='candidate'?t('candidate'):t('unknown');}
-function drawModels(){const list=modelFiltered();const pages=Math.max(1,Math.ceil(list.length/4));modelPage=Math.min(modelPage,pages-1);const root=$('modelCards');root.replaceChildren();if(!list.length){root.append(create('div','empty',get('modelScope')==='public'?'WANに登録済みのルームがありません。公開ディレクトリを確認するか、NEW MODELから登録してください。':t('noModels')));}for(const item of list.slice(modelPage*4,(modelPage+1)*4)){
-    const card=create('button','model-card'+(selected&&selected.room_id===item.room_id?' picked':''));card.type='button';const head=create('div','model-card-head');head.append(create('strong','',short(item.model.split('/').pop(),28)));
+function drawModels(){const list=modelFiltered();const pages=Math.max(1,Math.ceil(list.length/4));modelPage=Math.min(modelPage,pages-1);const root=$('modelCards'),scroll=root.scrollTop,focus=document.activeElement?.dataset?.roomId;root.replaceChildren();if(!list.length){root.append(create('div','empty',modelEmptyText()));}for(const item of list.slice(modelPage*4,(modelPage+1)*4)){
+    const card=create('button','model-card'+(selected&&selected.room_id===item.room_id?' picked':''));card.type='button';card.dataset.roomId=item.room_id;const head=create('div','model-card-head');head.append(create('strong','',(favoriteRoom(item)?'★ ':'')+short(item.model.split('/').pop(),28)));
     const comp=item.compatibility;head.append(create('span','pill '+statusClass(comp?.status),compatName(comp)));card.append(head);
     card.append(create('div','mono muted truncate',item.model));
     const related=models.filter(x=>x.model===item.model&&x.revision===item.revision).length;
-    const idText='ID '+String(item.room_id).slice(0,12)+' · '+(item.on_wan?t('remoteScope'):(item.wan_registered?t('registeredWan'):t('localScope')))+' · '+m(item.online)+' '+t('networkPeers')+(related>1?' · '+related+' distinct IDs':'');
+    const idText='ID '+String(item.room_id).slice(0,12)+' · '+(item.on_wan?t('remoteScope'):(item.wan_registered?t('registeredWan'):t('localScope')))+' · '+modelOnlineText(item)+' '+t('networkPeers')+(related>1?' · '+related+' distinct IDs':'');
     const idNode=create('small','',idText);idNode.title=String(item.room_id);card.append(idNode);
     if(item.on_wan||item.wan_registered){
       const hasStats=Number.isFinite(Number(item.cumulative_participants)) &&
@@ -251,7 +285,7 @@ function drawModels(){const list=modelFiltered();const pages=Math.max(1,Math.cei
         : '累計統計は未取得（シグナリングサーバーの更新が必要）'));
     }
     const tags=create('div','tag-list');taglist(tags,item.datasets);card.append(tags);card.addEventListener('click',()=>{selected=item;selectedByUser=true;historyVersion++;historyModel=item.room_id;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;drawModels();drawSelection();scheduleChartPaint(true);if(currentTab==='training')void refreshChartHistory(true).catch(()=>{});queueCompatibility(item);});root.append(card);
-  }setPageControls('model',modelPage,pages,list.length);setText('modelsCounter',list.length);
+  }if(focus){for(const card of root.children)if(card.dataset?.roomId===focus){card.focus({preventScroll:true});break;}}root.scrollTop=scroll;setPageControls('model',modelPage,pages,list.length);setText('modelsCounter',list.length);renderDirectoryStatus();
   // Probe only the visible page, without blocking rendering or flooding the Hub.
   if(ready())for(const item of list.slice(modelPage*4,(modelPage+1)*4))queueCompatibility(item);}
 function inviteUrl(ws,room){
@@ -260,8 +294,8 @@ function inviteUrl(ws,room){
   u.searchParams.set('ws',ws);u.searchParams.set('room',room);
   return u.toString();
 }
-function drawSelection(){const x=selected;
-  $('inviteLink').value=x?inviteUrl(get('ws'),x.room_id):'';setText('selectedModelTitle',x?x.model.split('/').pop(): '—');setText('selectedModelId',x?x.model:'—');setText('modelPeerCount',x?m(x.online):'—');setText('modelCumulativePeers',x&&x.cumulative_participants!=null&&Number.isFinite(Number(x.cumulative_participants))?Math.trunc(roomMetric(x,'cumulative_participants')).toLocaleString()+' ピア':'未取得');setText('modelCumulativeTraining',x&&x.training_seconds!=null&&Number.isFinite(Number(x.training_seconds))?formatTrainingHours(x.training_seconds):'未取得');setText('modelTask',x?.task||'causal-lm');setText('modelRevision',x?short(x.revision||'—',15):'—');setText('modelSize',x?.compatibility?.parameters?formatParams(x.compatibility.parameters):'—');taglist($('modelDatasets'),x?.datasets||[]);
+function drawSelection(){const x=selected;updateFavoriteButton();
+  $('inviteLink').value=x?inviteUrl(get('ws'),x.room_id):'';setText('selectedModelTitle',x?x.model.split('/').pop(): '—');setText('selectedModelId',x?x.model:'—');setText('modelPeerCount',x?modelOnlineText(x):'—');setText('modelCumulativePeers',x&&x.cumulative_participants!=null&&Number.isFinite(Number(x.cumulative_participants))?Math.trunc(roomMetric(x,'cumulative_participants')).toLocaleString()+' ピア':'未取得');setText('modelCumulativeTraining',x&&x.training_seconds!=null&&Number.isFinite(Number(x.training_seconds))?formatTrainingHours(x.training_seconds):'未取得');setText('modelTask',x?.task||'causal-lm');setText('modelRevision',x?short(x.revision||'—',15):'—');setText('modelSize',x?.compatibility?.parameters?formatParams(x.compatibility.parameters):'—');taglist($('modelDatasets'),x?.datasets||[]);
   drawSelectionMetrics();
   const cap=x?.compatibility;const badge=$('modelCompatibility');badge.textContent=compatName(cap);badge.className='pill '+statusClass(cap?.status);setText('compatibilityReason',cap?.reason||t('unknownModel'));$('selectModel').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';$('modelTrain').disabled=!x||cap?.status==='unsupported'||cap?.status==='unavailable';}
 function drawSelectionMetrics(){const x=selected;
@@ -295,64 +329,67 @@ function drainCompatibility(){
  }
 }
 let peerPtSources=[];
-let directoryRequestId=0, directoryWs=null;
+let directoryWs=null,directoryEpoch=0,directoryStale=false,directoryUpdated=0;
 let cachedLocalRooms=[], cachedPublicRooms=[];
-function updateModelDirectory(){
+let directoryRemoteTask=null,directoryLocalTask=null,directoryLocalUpdated=0,directoryLocalAgain=false;
+function updateModelDirectory(localAuthoritative=false){
  const map=new Map();
  for(const x of cachedPublicRooms)map.set(x.room_id,{...x,local:false,on_wan:true,wan_registered:true});
- for(const x of cachedLocalRooms){const prev=map.get(x.room_id);map.set(x.room_id,{...prev,...x,cumulative_participants:prev?.cumulative_participants??x.cumulative_participants,training_seconds:prev?.training_seconds??x.training_seconds,online:prev?.online||0,on_wan:!!prev?.on_wan,wan_registered:!!prev?.on_wan||!!x.wan_registered,local:true});}
- // Do not lose online information when an already-joined room exists locally.
- // Public WAN rooms are the primary directory; local-only rooms are debug.
+ for(const x of cachedLocalRooms){const prev=map.get(x.room_id);map.set(x.room_id,{...prev,...x,cumulative_participants:prev?.cumulative_participants??x.cumulative_participants,training_seconds:prev?.training_seconds??x.training_seconds,online:prev?.online??0,on_wan:!!prev?.on_wan,wan_registered:!!prev?.on_wan||!!x.wan_registered,local:true});}
+ // Retain both bounded server (250) and local (201) lists: do not evict saved
+ // rooms, favorites or the current room simply because popularity changed.
  models=modelSorted(Array.from(map.values()));
- if(models.length>250){
-   const pinned=models.find(x=>x.room_id===startupPreferredRoom&&x.local);
-   models=models.slice(0,250);
-   if(pinned&&!models.some(x=>x.room_id===pinned.room_id))models[249]=pinned;
- }
- // Restore previous HF compatibility results before painting a refreshed page.
  for(const item of models){const hit=cachedCompatibility(compatibilityKey(item));if(hit)item.compatibility=hit;}
- if(selected)selected=models.find(x=>modelKey(x)===modelKey(selected))||null;
- // An old auto-restored local room must not override WAN-first discovery.
- // The previous training room wins over live popularity ranking until the
- // user explicitly picks another model. WAN directory RPCs may return after
- // local recovery and must never replace the restored training selection.
- if(!selectedByUser&&startupPreferredRoom){
-   const remembered=models.find(x=>x.room_id===startupPreferredRoom&&x.local);
-   if(remembered)selected=remembered;
- }
- if(!selectedByUser&&!startupPreferredRoom&&get('modelScope')==='public'){
-   selected=models.find(x=>x.on_wan)||models.find(x=>x.wan_registered)||null;
- }
- if(!selected&&models.length&&get('modelScope')!=='public')selected=models[0];
+ if(selected){const fresh=models.find(x=>modelKey(x)===modelKey(selected));if(fresh)selected=fresh;else if(!selected.local||(localAuthoritative&&selected.room_id!==activatedRoom&&selected.room_id!==run.model_id))selected=null;}
+ if(!selectedByUser&&startupPreferredRoom){const remembered=models.find(x=>x.room_id===startupPreferredRoom&&x.local);if(remembered)selected=remembered;}
+ // Do not let background rankings replace a selected/activated room. If the
+ // initial automatic choice is filtered out, select only a visible room.
+ const visible=modelFiltered();
+ if(!selected&&!selectedByUser)selected=visible[0]||null;
+ else if(selected&&!selectedByUser&&!activatedRoom&&!startupPreferredRoom&&!visible.some(x=>x.room_id===selected.room_id))selected=visible[0]||null;
  drawModels();drawSelection();if(selected)queueCompatibility(selected);
 }
-async function refreshModels(){
- const serial=++directoryRequestId;
- const url=get('ws');
+async function refreshModels(options={}){
+ const automatic=options.automatic===true,url=get('ws');
  if(directoryWs!==url){
-   directoryWs=url;cachedPublicRooms=[];cachedLocalRooms=[];
-   updateModelDirectory();
+   directoryWs=url;directoryEpoch++;cachedPublicRooms=[];cachedLocalRooms=[];
+   directoryRemoteTask=null;directoryLocalTask=null;directoryLocalAgain=false;directoryLocalUpdated=0;directoryUpdated=0;directoryStale=false;
+   selected=null;selectedByUser=false;updateModelDirectory();
  }
- // Launch WAN discovery FIRST. Never let local filesystem scans delay the
- // network request; either result renders independently and updates cards.
- void api('publicModels',{ws:url}).then(remote=>{
-   if(serial!==directoryRequestId||get('ws')!==url)return;
-   cachedPublicRooms=(remote.rooms||[]).slice(0,250);
-   updateModelDirectory();
- }).catch(e=>{
-   if(serial!==directoryRequestId)return;
-   cachedPublicRooms=[];
-   updateModelDirectory();
-   console.warn("KCIA WAN directory unavailable",e);
- });
- try{
-   const local=await api('localModels',{ws:url});
-   if(serial!==directoryRequestId)return;
-   cachedLocalRooms=(local.models||[]).slice(0,250);
-   updateModelDirectory();
- }catch(e){if(serial===directoryRequestId)notify('Local cache: '+String(e.message||e),true);}
+ const epoch=directoryEpoch,valid=()=>epoch===directoryEpoch&&get('ws')===url;
+ if(!directoryRemoteTask){
+   const task=api('publicModels',{ws:url}).then(remote=>{
+     if(!valid())return;
+     if(!Array.isArray(remote?.rooms))throw Error('Invalid WAN directory response');
+     cachedPublicRooms=remote.rooms.slice(0,250);directoryStale=false;directoryUpdated=Date.now();updateModelDirectory();
+   }).catch(e=>{if(valid()){directoryStale=true;updateModelDirectory();console.warn('KCIA WAN directory unavailable',e);}}).finally(()=>{if(directoryRemoteTask===task)directoryRemoteTask=null;});
+   directoryRemoteTask=task;
+ }
+ // Local metadata scans are not required every 15 seconds. Explicit refreshes
+ // after save/join always get a fresh scan, even if an earlier one is pending.
+ if(automatic&&directoryLocalUpdated&&Date.now()-directoryLocalUpdated<60000)return;
+ if(directoryLocalTask){if(!automatic)directoryLocalAgain=true;return directoryLocalTask;}
+ const task=(async()=>{
+   do{
+     directoryLocalAgain=false;
+     try{const local=await api('localModels',{ws:url});if(!valid())return;if(!Array.isArray(local?.models))throw Error('Invalid local directory response');cachedLocalRooms=local.models.slice(0,250);directoryLocalUpdated=Date.now();updateModelDirectory(true);}
+     catch(e){if(valid())console.warn('KCIA local directory unavailable',e);}
+   }while(valid()&&directoryLocalAgain);
+ })().finally(()=>{if(directoryLocalTask===task)directoryLocalTask=null;});
+ directoryLocalTask=task;
+ return task;
 }
-$('refreshModels').addEventListener('click',safe('MODELS',refreshModels));$('modelFilter').addEventListener('input',()=>{modelPage=0;drawModels();});$('modelScope').addEventListener('change',()=>{modelPage=0;selectedByUser=false;updateModelDirectory();});
+$('refreshModels').addEventListener('click',safe('MODELS',async()=>{await refreshModels();await directoryRemoteTask;}));
+$('modelFilter').addEventListener('input',()=>{modelPage=0;drawModels();});
+$('modelScope').addEventListener('change',()=>{modelPage=0;updateModelDirectory();});
+$('modelActivity').addEventListener('change',()=>{modelPage=0;updateModelDirectory();});
+$('favoriteModel').addEventListener('click',()=>{
+ if(!selected)return;const ids=favoriteRooms(),room=selected.room_id;
+ if(!/^[A-Za-z0-9_-]{24,64}$/.test(room))return;
+ if(ids.has(room))ids.delete(room);else if(ids.size<250)ids.add(room);
+ try{window.localStorage?.setItem('kcia.models.favorites.v1:'+favoriteServer,JSON.stringify([...ids]));}catch(_){}
+ drawModels();drawSelection();
+});
 // Persist only the local UI preference. Public ranking data always comes from WAN.
 try { const saved=window.localStorage?.getItem('kcia.models.sort.v1');
   if(['popular','participants','training','online','newest','oldest','name','datasets'].includes(saved))$('modelSort').value=saved;
@@ -422,7 +459,7 @@ $('joinByInvite').addEventListener('click',safe('Join invitation',async()=>{
   if(saved.sha256!==loaded.sha256)throw Error('Invitation descriptor fingerprint changed');
   activatedRoom=room;await reloadMixed(room);await loadPeerData(room);await refreshModels().catch(()=>{});
   selected=models.find(x=>x.room_id===room)||{room_id:room,model:loaded.manifest.model.id,revision:loaded.manifest.model.revision,datasets:loaded.manifest.datasets.sources.map(x=>x.repo),local:true,online:0};
-  drawModels();drawSelection();notify('参加リンクからモデルを読み込みました');
+  selectedByUser=true;if(!modelScoped(selected))$('modelScope').value='all';if(get('modelActivity')==='favorites'&&!favoriteRoom(selected))$('modelActivity').value='active';drawModels();drawSelection();notify('参加リンクからモデルを読み込みました');
 }));
 $('selectModel').addEventListener('click',safe('Select model',selectModel));$('modelTrain').addEventListener('click',safe('Select model',async()=>{await selectModel();navigate('training');}));
 function sourcePayload(){return sources.map(s=>({...s,columns:{...s.columns}}));}
@@ -477,7 +514,7 @@ async function saveModel(){
  const saved=await api('save',data);
  $('room').value=saved.room;setText('fingerprint','SHA-256 '+saved.sha256);
  selected={room_id:saved.room,model:data.model,revision:data.revision,datasets:sources.map(s=>s.repo),task:data.task,local:true,online:0};
- activatedRoom=saved.room;await loadPeerData(saved.room);$('allowDuplicateModel').checked=false;
+ selectedByUser=true;activatedRoom=saved.room;if(!modelScoped(selected))$('modelScope').value='all';if(get('modelActivity')==='favorites'&&!favoriteRoom(selected))$('modelActivity').value='active';await loadPeerData(saved.room);$('allowDuplicateModel').checked=false;
  setText('newModelStatus','モデル設定保存済み · WAN登録待ち · ID '+saved.room.slice(0,12));
  notify(t('modelSaved')+' · '+data.model);
  // A disconnected VPS must not prevent local creation or block the UI for ten seconds.
@@ -1880,10 +1917,9 @@ async function boot(){
      setInterval(()=>{if(!document.hidden)void poll();},900);
      setInterval(()=>{if(!document.hidden&&(currentTab==='eval'||queuedEval))void loopEval();},3500);
      setInterval(()=>{if(!document.hidden&&currentTab==='eval')void updateCheckpoints().catch(()=>{});},8000);
-     // The public directory is a read-only summary; refresh at most once a
-     // minute while MODELS is visible, never on every graph/telemetry poll.
+     // Refresh the visible WAN directory, not the training telemetry loop.
      setInterval(()=>{if(!document.hidden&&currentTab==='models'&&get('networkMode')==='internet')
-       void refreshModels().catch(()=>{});},60000);
+       void refreshModels({automatic:true}).catch(()=>{});},15000);
    }
  }catch(e){
    notify('GUI initialization: '+String(e.message||e),true);
@@ -1914,7 +1950,7 @@ for(const [button,action] of [['windowMinimize','minimize'],['windowMaximize','t
  });
 }
 window.addEventListener('pywebviewready',()=>{void boot();});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){void poll();scheduleChartPaint(true);}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){void poll();scheduleChartPaint(true);if(currentTab==='models'&&window.__kciaBridgeReady)void refreshModels({automatic:true}).catch(()=>{});}});
 // A transient pywebview injection failure is recoverable without relaunching.
 setInterval(()=>{if(!startup&&ready())void boot();},6000);
 window.addEventListener('error',e=>{
