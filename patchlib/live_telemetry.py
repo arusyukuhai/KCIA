@@ -10,6 +10,7 @@ import math
 import os
 import time
 from pathlib import Path
+from .objective_metrics_v107 import OBJECTIVE_FIELDS
 
 
 def _safe_diagnostic(value, *, default: float = 0.0) -> float:
@@ -26,7 +27,7 @@ def _safe_diagnostic(value, *, default: float = 0.0) -> float:
 _ARCHIVE_FIELDS = ('steps', 'elapsed_s', 'wall_time_epoch', 'state', 'loss',
                    'accuracy', 'pt_accuracy', 'sft_accuracy',
                    'sft_preference_accuracy', 'ppo_reference_match',
-                   'ppo_reward', 'ppo_kl', 'ppo_critic_loss')
+                   'ppo_reward', 'ppo_kl', 'ppo_critic_loss', *OBJECTIVE_FIELDS)
 _ARCHIVE_POINTS = 4096
 # Distinguish cooperative resource holds from user-requested pause. The
 # WebView must not represent a healthy but paused peer as actively training.
@@ -272,7 +273,8 @@ class LocalTelemetry:
                context_configured_tokens: int | None = None,
                context_effective_tokens: int | None = None,
                context_batch_tokens: int | None = None,
-               context_valid_tokens: int | None = None):
+               context_valid_tokens: int | None = None,
+               objective_metrics: dict | None = None):
         if self.file is None:
             return False
         now = time.monotonic()
@@ -332,6 +334,10 @@ class LocalTelemetry:
                     aggregation_events=int(aggregation_events),
                     aggregation_batches=int(aggregation_batches),
                     aggregation_saved_mib=round(_safe_diagnostic(aggregation_saved_mib),2))
+        item['trainer_pid'] = os.getpid()
+        for key in OBJECTIVE_FIELDS:
+            if objective_metrics is not None and key in objective_metrics:
+                item[key] = finite_metric(objective_metrics[key])
         # v15043: the legacy telemetry record was ~1 KiB even when every
         # optional gauge was absent or zero.  Sparse JSONL reduces local
         # disk writes without changing signed events or graph semantics.

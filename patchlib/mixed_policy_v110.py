@@ -231,9 +231,9 @@ def validate_args(args):
         raise MixedLearningError('PPO token cap must be 1..128, reuse 1..8')
     if not 8<=int(getattr(args,'max_length',128))<=131072:
         raise MixedLearningError('max_length must be >= 8 for mixed causal-LM')
-    if not getattr(args,'mix_policy',None) and not source_selected(args,'sft') and getattr(args,'sft_weight',1.) not in (0.,1.):
+    if not getattr(args,'mix_policy',None) and not getattr(args,'_allow_pt_only',False) and not source_selected(args,'sft') and getattr(args,'sft_weight',1.) not in (0.,1.):
         raise MixedLearningError('SFT weight supplied without --sft-jsonl')
-    if not getattr(args,'mix_policy',None) and not source_selected(args,'ppo') and getattr(args,'ppo_weight',.2) not in (0.,.2):
+    if not getattr(args,'mix_policy',None) and not getattr(args,'_allow_pt_only',False) and not source_selected(args,'ppo') and getattr(args,'ppo_weight',.2) not in (0.,.2):
         raise MixedLearningError('PPO weight supplied without --ppo-jsonl')
     if float(args.pt_weight)+ (float(args.sft_weight) if source_selected(args,'sft') else 0) + (float(args.ppo_weight) if source_selected(args,'ppo') else 0) == 0:
         raise MixedLearningError('at least one mixed objective must have positive weight')
@@ -244,3 +244,23 @@ def validate_args(args):
     source_spec(args,'sft');source_spec(args,'ppo')
     spec(args)  # validate optional shared room policy before any network join
 
+
+
+def actor_genesis_policy(args, manifest):
+    """Private objectives alter local gradients, never the signed Actor identity."""
+    if not getattr(args,'peer_local_objectives',False):
+        return spec(args)
+    if manifest is None or getattr(args,'mix_policy',None) or getattr(args,'input_map',''):
+        raise MixedLearningError('Private objectives need a pinned room manifest, without --mix-policy or custom --input-map')
+    from .room_training_v119 import shared_policy, shared_options
+    shared=shared_options(manifest) or {}
+    # Distributed Critic/trajectory lanes are a separate signed protocol.
+    for name in ('distributed_critic','critic_rollout_gossip'):
+        if bool(getattr(args,name,False)) != bool(shared.get(name,False)):
+            raise MixedLearningError('Private objectives cannot alter signed Critic lanes')
+    if shared.get('distributed_critic'):
+        generated=spec(args)
+        pinned=shared_policy(manifest)
+        if generated is None or set(generated)!=set(pinned) or any(generated[k]!=pinned[k] for k in pinned if k not in ('objectives','weights')) or generated['weights'][2]!=pinned['weights'][2]:
+            raise MixedLearningError('Distributed Critic settings must match the signed policy')
+    return shared_policy(manifest)

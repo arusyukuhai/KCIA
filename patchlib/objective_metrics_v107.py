@@ -68,3 +68,42 @@ def finite_metric(value, *, minimum=None, maximum=None):
     if maximum is not None and number > maximum:
         return None
     return number
+
+
+OBJECTIVE_LOSSES = ('pt_loss','sft_loss','ppo_actor_loss','grpo_actor_loss')
+OBJECTIVE_NAMES = ('pt','sft','ppo','grpo')
+OBJECTIVE_FIELDS = (*OBJECTIVE_LOSSES, *(name+'_batches' for name in OBJECTIVE_NAMES),
+                    *(name+'_configured' for name in OBJECTIVE_NAMES), 'grpo_flat_reward_streak')
+
+def note_objectives(args, observed):
+    """Record completed local objective computations, not optimizer commits.
+
+    Replayed microbatches count as computations; GRPO flat groups count even
+    when no relative gradient is available. Publish a fresh snapshot atomically.
+    """
+    prior = getattr(args, '_objective_observations', {})
+    next_sample = dict(prior)
+    for name, key in zip(OBJECTIVE_NAMES, OBJECTIVE_LOSSES):
+        if key in observed:
+            value = finite_metric(observed[key])
+            if value is not None:
+                next_sample[key] = value
+                next_sample[name+'_batches'] = prior.get(name+'_batches', 0) + 1
+    args._objective_observations = next_sample
+
+def objective_snapshot(args):
+    """Configuration derives from effective Trainer arguments, never room defaults."""
+    from .hf_mixed_datasets_v68 import source_selected
+    sft = source_selected(args, 'sft') and float(getattr(args,'sft_weight',0.)) > 0
+    rl = source_selected(args, 'ppo') and float(getattr(args,'ppo_weight',0.)) > 0
+    grpo = rl and getattr(args,'rl_algorithm','ppo') == 'grpo'
+    configured = (float(getattr(args,'pt_weight',1.)) > 0, sft, rl and not grpo, grpo)
+    prior = getattr(args,'_objective_observations',{})
+    result = {}
+    for name, key, active in zip(OBJECTIVE_NAMES, OBJECTIVE_LOSSES, configured):
+        result[name+'_configured'] = int(active)
+        result[name+'_batches'] = prior.get(name+'_batches',0) if active else 0
+        result[key] = prior.get(key) if active else None
+    if grpo:
+        result['grpo_flat_reward_streak'] = (getattr(args,'_v65_ppo_metrics',None) or {}).get('flat_reward_streak')
+    return result

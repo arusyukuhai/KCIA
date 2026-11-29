@@ -14,7 +14,7 @@ const translations = {
     trainingIntro:'LoHa / LoRA · 継続FedSum · ローカル学習メトリクス',start:'▶ 開始 / 再開',
     pause:'Ⅱ 学習停止（中継継続）',disconnect:'ネットワークから切断',saveLog:'ログを保存',localLoss:'ローカルミニバッチ',
     accuracy:'トークン正解率',localAccuracy:'学習中のTop-1（検証ではない）',throughput:'学習速度',
-    historyWindow:'表示期間',chartBoth:'全指標',ptAccuracyChart:'PT · 次トークンTop-1',sftAccuracyChart:'SFT · 応答Top-1',sftPreferenceChart:'SFT · 選好ペア勝率',ppoReferenceChart:'PPO · 正解文との位置一致率',ppoRewardChart:'PPO · 平均報酬（精度ではない）',ppoKlChart:'PPO · 近似KL',ppoCriticLossChart:'PPO · Critic Loss',chartLossOnly:'Lossを拡大',chartAccuracyOnly:'Top-1を拡大',entireRun:'実行全期間',lossChart:'Lossの推移',accuracyChart:'Top-1正解率の推移',activity:'直近ログ',copy:'コピー',
+    historyWindow:'表示期間',chartBoth:'全指標',ptAccuracyChart:'PT · 次トークンTop-1',sftAccuracyChart:'SFT · 応答Top-1',sftPreferenceChart:'SFT · 選好ペア勝率',ppoReferenceChart:'PPO · 正解文との位置一致率',ppoRewardChart:'PPO / GRPO · 平均報酬（精度ではない）',ppoKlChart:'PPO · 近似KL',ppoCriticLossChart:'PPO · Critic Loss',chartLossOnly:'Lossを拡大',chartAccuracyOnly:'Top-1を拡大',entireRun:'実行全期間',lossChart:'Lossの推移',accuracyChart:'Top-1正解率の推移',activity:'直近ログ',copy:'コピー',
     trainingSettings:'学習設定',adapter:'アダプター',optimizer:'最適化手法',learningRate:'学習率',
     publishPolicy:'送信間隔',wanPublish:'WAN · モデル規模＋更新サイズで自動調整',customPublish:'カスタム（手動）',adaptivePublish:'従来の自動調整（デバッグ）',stepsPerUpdate:'ミニバッチ/更新',snapshotPriority:'スナップショット同期中',continueTraining:'学習を継続（推奨）',pauseTraining:'学習を一時停止',turnTransport:'TURNトランスポート',relayPolicy:'ICE候補',anyIce:'自動選択（推奨）',relayOnly:'TURNのみ（診断用）',
     localSteps:'公開ごとのステップ',contextLength:'文脈長',peers:'参加者（観測値）',cacheFraction:'VRAMキャッシュ率',
@@ -68,7 +68,7 @@ const translations = {
     trainingIntro:'LoHa / LoRA · continual FedSum · local training metrics',start:'▶ Start / resume',
     pause:'Ⅱ Pause · keep relaying',disconnect:'Disconnect',saveLog:'Save log',localLoss:'Local minibatch',
     accuracy:'TOKEN ACCURACY',localAccuracy:'Local top-1, not validation',throughput:'Throughput',
-    historyWindow:'DISPLAY RANGE',chartBoth:'All metrics',ptAccuracyChart:'PT · token Top-1',sftAccuracyChart:'SFT · response Top-1',sftPreferenceChart:'SFT · preference-pair win',ppoReferenceChart:'PPO · reference token match',ppoRewardChart:'PPO · reward (not accuracy)',ppoKlChart:'PPO · approximate KL',ppoCriticLossChart:'PPO · Critic loss',chartLossOnly:'Enlarge loss',chartAccuracyOnly:'Enlarge Top-1',entireRun:'実行全期間',lossChart:'Loss history',accuracyChart:'Top-1 accuracy',activity:'RECENT ACTIVITY',copy:'Copy',
+    historyWindow:'DISPLAY RANGE',chartBoth:'All metrics',ptAccuracyChart:'PT · token Top-1',sftAccuracyChart:'SFT · response Top-1',sftPreferenceChart:'SFT · preference-pair win',ppoReferenceChart:'PPO · reference token match',ppoRewardChart:'PPO / GRPO · reward (not accuracy)',ppoKlChart:'PPO · approximate KL',ppoCriticLossChart:'PPO · Critic loss',chartLossOnly:'Enlarge loss',chartAccuracyOnly:'Enlarge Top-1',entireRun:'実行全期間',lossChart:'Loss history',accuracyChart:'Top-1 accuracy',activity:'RECENT ACTIVITY',copy:'Copy',
     trainingSettings:'TRAINING SETTINGS',adapter:'Adapter',optimizer:'Optimizer',learningRate:'Learning rate',
     publishPolicy:'Publication cadence',wanPublish:'WAN · model-size-aware automatic',customPublish:'Custom cadence',adaptivePublish:'Legacy adaptive (debug)',stepsPerUpdate:'Minibatches/update',snapshotPriority:'During snapshot sync',continueTraining:'Continue learning (recommended)',pauseTraining:'Pause learning',turnTransport:'TURN transport',relayPolicy:'ICE candidates',anyIce:'Automatic (recommended)',relayOnly:'TURN only (diagnostic)',
     localSteps:'Steps / publication',contextLength:'Context length',peers:'Online peers (observed)',cacheFraction:'VRAM cache fraction',
@@ -820,7 +820,7 @@ async function openHubPicker(role,trigger){if(!hubPurposes[role])throw Error('In
 }
 async function chooseHubCandidate(role,item,selectedAt){
  const stillCurrent=()=>!$('hubPicker').hidden&&hubPickerRole===role&&hubPickerSequence===selectedAt;
- if(hubPickerReturn?.peerDataChoose){const target=hubPickerReturn;const info=await api('mixPinDataset',{repo:item.id});if(stillCurrent()&&target.peerDataCurrent()){target.peerDataChoose(info);closeHubPicker();}return;}
+ if(hubPickerReturn?.peerDataChoose){const target=hubPickerReturn;const info=await api(role==='critic'||role==='reward'?'rewardInspect':'mixPinDataset',{repo:item.id});if(stillCurrent()&&target.peerDataCurrent()){target.peerDataChoose(info);closeHubPicker();}return;}
  if(role==='model'){
   $('model').value=item.id;
   $('revision').value=item.revision||'main';
@@ -1564,6 +1564,10 @@ function plot(id,field,precomputedPoints=null){
 const objectivePlots=[
  ['monitorLossPlot','loss','lossLatest'],
  ['monitorAccuracyPlot','accuracy','accuracyLatest'],
+ ['monitorPtLossPlot','pt_loss','ptLossLatest'],
+ ['monitorSftLossPlot','sft_loss','sftLossLatest'],
+ ['monitorPpoActorLossPlot','ppo_actor_loss','ppoActorLossLatest'],
+ ['monitorGrpoActorLossPlot','grpo_actor_loss','grpoActorLossLatest'],
  ['monitorPtAccuracyPlot','pt_accuracy','ptAccuracyLatest'],
  ['monitorSftAccuracyPlot','sft_accuracy','sftAccuracyLatest'],
  ['monitorSftPreferencePlot','sft_preference_accuracy','sftPreferenceLatest'],
@@ -1739,15 +1743,15 @@ function peerSummary(){
  $('peerDataOpen').disabled=!d||d.room!==get('room');
  if(!d){setText('peerDataSummary','保存済みルームを選択してください');return;}
  const items=['PT: '+(d.pt_sources.length?'独自 '+d.pt_sources.map(x=>x.repo).join(', '):'ルーム既定')];
- for(const role of ['sft','ppo'])if(d.room_mixed?.[role+'_hf_repo']){
-  const e=d.choices[role]||{mode:'room'},name=role==='ppo'?(d.room_mixed.rl_algorithm||'ppo').toUpperCase():'SFT';
-  items.push(name+': '+(e.mode==='off'?'OFF':e.mode==='room'?'ルーム既定':e.fields?.[role+'_hf_repo']||'ローカルJSONL'));
+ for(const role of ['sft','ppo'])if(!d.legacy_mixed&&(d.task||'causal-lm')==='causal-lm'){
+  const e=d.choices[role]||{mode:'room'},offered=!!d.room_mixed?.[role+'_hf_repo'],name=role==='ppo'?(e.algorithm||d.room_mixed?.rl_algorithm||'ppo').toUpperCase():'SFT';
+  items.push(name+': '+(e.mode==='off'||(e.mode==='room'&&!offered)?'OFF':e.mode==='room'?'ルーム既定':e.fields?.[role+'_hf_repo']||'ローカルJSONL'));
  }
  if(d.legacy_mixed)items.push('旧形式のRL/SFT設定は従来の設定を維持');
  setText('peerDataSummary',items.join(' · '));
 }
 async function loadPeerData(room){const d=await api('peerData',{room});if(get('room')!==room)return;peerDataState=d;peerPtSources=d.pt_sources||[];$('peerPtMode').value=peerPtSources.length?'custom':'room';peerSummary();}
-function privateMixedPayload(){if(peerDataState?.room===get('room')&&peerDataState.room_mixed){if(!peerDataState.effective_mixed)throw Error('個別データセットの設定が無効です。TRAINING → 個別データセットで修正してください');return peerDataState.effective_mixed;}return mixedPayload();}
+function privateMixedPayload(){if(peerDataState?.room===get('room')&&!peerDataState.legacy_mixed){if(!peerDataState.effective_mixed)throw Error('個別データセットの設定が無効です。TRAINING → 個別データセットで修正してください');return peerDataState.effective_mixed;}return mixedPayload();}
 function pdInput(root,label,value='',type='text',wide=false){const l=create('label',wide?'wide':'');l.append(create('span','',label));const i=create('input');i.type=type;i.value=value??'';l.append(i);root.append(l);return i;}
 function pdSelect(root,label,opts,value){const l=create('label');l.append(create('span','',label));const s=create('select');for(const [key,name] of opts){const o=create('option','',name);o.value=key;s.append(o);}s.value=value;l.append(s);root.append(l);return s;}
 function pdButton(root,label,fn){const b=create('button','secondary',label);b.type='button';b.addEventListener('click',safe(label,fn));root.append(b);return b;}
@@ -1769,6 +1773,27 @@ function pdHubFields(root,role,initial,columns){
  pdButton(acts,'SHA固定・Split確認',async()=>{const id=repo.value.trim();const info=await api('mixPinDataset',{repo:id});if(current()&&repo.value.trim()===id)fill(info);});
  return {read:()=>({repo:repo.value.trim(),revision:revision.value.trim(),config:config.value.trim(),split:split.value.trim(),columns:Object.fromEntries(Object.entries(colInputs).map(([k,v])=>[k,v.value.trim()]))}),note,colInputs,acts,current};
 }
+function pdCriticEditor(card,shared,entry){
+ const panel=create('div','peer-data-role');card.append(panel);panel.append(create('strong','','VALUE CRITIC · PPO'));
+ const inherited=entry.critic||{},defaults={critic_kind:'mlp',critic_hidden:32,critic_lr:.001,critic_init:'',critic_hf_repo:'',critic_hf_revision:'',critic_hf_loader:'sequence_classification',critic_hf_device:'cpu',critic_hf_max_length:512,critic_hf_head_init:'new',critic_offpolicy:'auto',ppo_value_coef:.5,ppo_gamma:.99,ppo_gae_lambda:.95,ppo_critic_grad_norm:0},v={...defaults,...shared,...inherited};
+ const mode=pdSelect(panel,'Critic 設定',[['room','ルーム既定 / 標準'],['custom','自分専用の Critic']],entry.critic?'custom':'room');
+ const box=create('div','peer-data-fields');panel.append(box);
+ const kind=pdSelect(box,'Critic アーキテクチャ',[['mlp','MLP'],['linear','Linear'],['hf','Hugging Face']],v.critic_kind);
+ const numeric={};for(const [key,label,min,max,step] of [['critic_hidden','Hidden size',8,512,1],['critic_lr','Critic 学習率',.0000001,.1,.0000001],['ppo_value_coef','Value loss coefficient',0,10,.01],['ppo_gamma','Gamma',.01,1,.01],['ppo_gae_lambda','GAE lambda',.01,1,.01],['ppo_critic_grad_norm','Critic gradient norm',0,100,.1]]){const el=pdInput(box,label,v[key],'number');el.min=min;el.max=max;el.step=step;numeric[key]=el;}
+ const offpolicy=pdSelect(box,'Off-policy 補正',[['auto','Auto'],['gae','GAE'],['trajectory_is','Trajectory IS']],v.critic_offpolicy);
+ const local=create('div','wide');box.append(local);const init=pdInput(local,'初期 Critic (.safetensors)',v.critic_init);pdButton(local,'Critic ファイルを選択',async()=>{const result=await api('pickMixFile',{kind:'critic'});if(init.isConnected&&!$('peerDataDialog').hidden&&result.path)init.value=result.path;});
+ const hub=create('div','wide peer-data-fields');box.append(hub);const repo=pdInput(hub,'HF Critic repository',v.critic_hf_repo,'text',true),revision=pdInput(hub,'Critic 固定コミット SHA',v.critic_hf_revision,'text',true);
+ const current=()=>panel.isConnected&&!$('peerDataDialog').hidden;
+ const fill=info=>{repo.value=info.id;revision.value=info.revision;};
+ repo.addEventListener('input',()=>{revision.value='';});
+ const acts=pdActions(hub);const search=pdButton(acts,'Critic を Hub から探す',()=>openHubPicker('critic',search));search.peerDataChoose=fill;search.peerDataCurrent=current;
+ pdButton(acts,'Critic SHA 固定',async()=>{const id=repo.value.trim(),info=await api('rewardInspect',{repo:id});if(current()&&repo.value.trim()===id)fill(info);});
+ const loader=pdSelect(hub,'Critic モデル形式',[['sequence_classification','Sequence classification'],['token_classification','Token classification']],v.critic_hf_loader),device=pdSelect(hub,'Critic デバイス',[['cpu','CPU'],['cuda','CUDA'],['mps','MPS']],v.critic_hf_device),head=pdSelect(hub,'Value head 初期化',[['new','新規スカラーヘッド'],['pretrained','学習済みスカラーヘッド']],v.critic_hf_head_init);
+ const maxlen=pdInput(hub,'Critic 最大トークン数',v.critic_hf_max_length,'number');maxlen.min=16;maxlen.max=8192;maxlen.step=1;
+ panel.append(create('small','muted','Critic は報酬モデルとは別です。構造の変更時は未公開の Actor/Critic チェックポイントを退避する場合があります。'));
+ const sync=()=>{box.hidden=mode.value!=='custom';hub.hidden=kind.value!=='hf';local.hidden=kind.value==='hf';numeric.critic_hidden.parentElement.hidden=kind.value!=='mlp';};mode.addEventListener('change',sync);kind.addEventListener('change',sync);sync();
+ return {panel,read:()=>{if(panel.hidden||mode.value!=='custom')return {};const out={critic_kind:kind.value,critic_offpolicy:offpolicy.value,...Object.fromEntries(Object.entries(numeric).map(([key,el])=>[key,Number(el.value)])),critic_init:kind.value==='hf'?'':init.value.trim()};if(kind.value==='hf')Object.assign(out,{critic_hf_repo:repo.value.trim(),critic_hf_revision:revision.value.trim(),critic_hf_loader:loader.value,critic_hf_device:device.value,critic_hf_head_init:head.value,critic_hf_max_length:Number(maxlen.value)});return {critic:out};}};
+}
 let peerDataRead=null;
 function renderPeerDataEditor(reset=false){
  const d=peerDataState,root=$('peerDataEditors');root.replaceChildren();if(!d)return;
@@ -1780,30 +1805,33 @@ function renderPeerDataEditor(reset=false){
  const add=pdButton(ptBox,'＋ PTデータセット',()=>addPt());add.classList.add('wide');for(const s of reset?[]:d.pt_sources)addPt(s);if(!ptReaders.length)addPt();ptBox.hidden=ptMode.value==='room';ptMode.addEventListener('change',()=>{ptBox.hidden=ptMode.value==='room';});
  const readers={};
  for(const role of ['sft','ppo']){
-  const shared=d.room_mixed,name=role==='sft'?'SFT · 教師あり学習':((shared?.rl_algorithm||'ppo').toUpperCase()+' · 強化学習');
-  if(!shared?.[role+'_hf_repo']){pdRole(root,name,d.legacy_mixed?'旧ルーム: 既存の学習ポリシーを維持します。':'このルームでは無効です。');continue;}
+  const shared=d.room_mixed||{},offered=!!shared[role+'_hf_repo'],name=role==='sft'?'SFT · 教師あり学習':((offered?(shared.rl_algorithm||'ppo').toUpperCase():'PPO / GRPO')+' · 強化学習');
+  if(d.legacy_mixed||(d.task||'causal-lm')!=='causal-lm'){pdRole(root,name,d.legacy_mixed?'旧署名ルーム: 既存の学習ポリシーを維持します。':'Causal LM のみ対応');continue;}
   const prefix=role+'_hf_',other=role==='sft'?'response':'reference',e=reset?{mode:'room'}:d.choices[role]||{mode:'room'},f=e.mode==='custom'?e.fields:shared;
-  const card=pdRole(root,name,'ルーム既定: '+shared[prefix+'repo']+' / '+shared[prefix+'split']+(role==='ppo'?' · Reward: '+shared.ppo_reward:''));
-  const mustUse=role==='sft'?Number(shared.sft_pref_coef)>0:!!shared.distributed_critic||Number(shared.ppo_reference_aux_coef)>0;
-  const mode=pdSelect(card,'使用するデータ',[['room','ルーム既定'],['custom','自分のデータセット'],...(!mustUse?[['off','このピアでは学習しない']]:[])],mustUse&&e.mode==='off'?'room':e.mode);if(mustUse)card.append(create('small','muted','署名済みポリシーにより、この学習データは必須です。'));
+  const card=pdRole(root,name,offered?'ルーム既定: '+shared[prefix+'repo']+' / '+shared[prefix+'split']+(role==='ppo'?' · Reward: '+shared.ppo_reward:''):'ルーム既定なし · このピアで独自に有効化できます');
+  const mustUse=offered&&(role==='sft'?Number(shared.sft_pref_coef)>0:!!shared.distributed_critic||Number(shared.ppo_reference_aux_coef)>0);
+  const mode=pdSelect(card,'使用するデータ',[...(offered?[['room','ルーム既定']]:[]),['custom','自分のデータセット'],...(!mustUse?[['off','このピアでは学習しない']]:[])],mustUse&&e.mode==='off'?'room':!offered&&e.mode==='room'?'off':e.mode);if(mustUse)card.append(create('small','muted','署名済み共有機能との互換性により、この学習データは必須です。'));
   const custom=create('div','peer-data-role');card.append(custom);const source=pdSelect(custom,'データ形式',[['hf','Hugging Face Hub'],['local','ローカル JSONL']],f?.[role+'_jsonl']?'local':'hf');
+  const algorithm=role==='ppo'&&!offered?pdSelect(custom,'強化学習方式',[['ppo','PPO'],['grpo','GRPO']],e.algorithm||'ppo'):null;
   const hub=create('div');custom.append(hub);const initial={repo:f?.[prefix+'repo']||'',revision:f?.[prefix+'revision']||'',config:f?.[prefix+'config']||'',split:f?.[prefix+'split']||'train'};
   const cols={prompt:f?.[prefix+'prompt_column']||'prompt',[other]:f?.[prefix+other+'_column']||other};if(role==='sft')cols.rejected=f?.[prefix+'rejected_column']||'rejected';
   const h=pdHubFields(hub,role,initial,cols);
-  pdButton(h.acts,'列を検証',async()=>{const x=h.read(),sig=JSON.stringify(x);h.note.textContent='最初の行を検証中…';const result=await api('mixProbeDataset',{role,repo:x.repo,revision:x.revision,config:x.config,split:x.split,prompt_column:x.columns.prompt,[other+'_column']:x.columns[other],rejected_column:x.columns.rejected,require_rejected:role==='sft'&&Number(shared.sft_pref_coef)>0,reward:shared.ppo_reward});if(h.current()&&JSON.stringify(h.read())===sig){if(result.mode==='columns'){h.colInputs.prompt.value=result.prompt_column;h.colInputs[other].value=result[other+'_column'];}h.note.textContent='確認済み: '+result.columns.join(', ');}});
+  pdButton(h.acts,'列を検証',async()=>{const x=h.read(),sig=JSON.stringify(x);h.note.textContent='最初の行を検証中…';const result=await api('mixProbeDataset',{role,repo:x.repo,revision:x.revision,config:x.config,split:x.split,prompt_column:x.columns.prompt,[other+'_column']:x.columns[other],rejected_column:x.columns.rejected,require_rejected:role==='sft'&&Number(shared.sft_pref_coef)>0,reward:shared.ppo_reward||'token_match'});if(h.current()&&JSON.stringify(h.read())===sig){if(result.mode==='columns'){h.colInputs.prompt.value=result.prompt_column;h.colInputs[other].value=result[other+'_column'];}h.note.textContent='確認済み: '+result.columns.join(', ');}});
   const local=create('div');custom.append(local);const file=pdInput(local,'JSONL ファイル',f?.[role+'_jsonl']||'','text',true);pdButton(local,'ファイルを選択',async()=>{const v=await api('pickMixFile',{kind:role});if(! $('peerDataDialog').hidden&&file.isConnected&&v.path)file.value=v.path;});
   local.append(create('small','muted',role==='sft'?'必要なキー: prompt / response'+(Number(shared.sft_pref_coef)>0?' / rejected':''):'必要なキー: prompt'+(shared.ppo_reward==='hf_model'?'':' / reference')));
-  const sync=()=>{custom.hidden=mode.value!=='custom';hub.hidden=source.value!=='hf';local.hidden=source.value!=='local';};mode.addEventListener('change',sync);source.addEventListener('change',sync);sync();
-  readers[role]=()=>{if(mode.value!=='custom')return {mode:mode.value};if(source.value==='local')return {mode:'custom',fields:{[role+'_jsonl']:file.value.trim()}};const x=h.read(),fields={[prefix+'repo']:x.repo,[prefix+'revision']:x.revision,[prefix+'config']:x.config,[prefix+'split']:x.split};for(const [key,val] of Object.entries(x.columns))fields[prefix+key+'_column']=val;return {mode:'custom',fields};};
+  const critic=role==='ppo'&&!shared.distributed_critic&&!shared.critic_rollout_gossip?pdCriticEditor(card,shared,e):null;
+  if(role==='ppo'&&!critic)card.append(create('small','muted','共有署名 Critic: 構造とハイパーパラメータはルームで固定されます。'));
+  const sync=()=>{custom.hidden=mode.value!=='custom';hub.hidden=source.value!=='hf';local.hidden=source.value!=='local';if(critic)critic.panel.hidden=mode.value==='off'||(algorithm?algorithm.value:shared.rl_algorithm||'ppo')!=='ppo';};mode.addEventListener('change',sync);source.addEventListener('change',sync);if(algorithm)algorithm.addEventListener('change',sync);sync();
+  readers[role]=()=>{const valueOptions=critic?critic.read():{};if(mode.value!=='custom')return {mode:mode.value,...valueOptions};const alg={...(algorithm?{algorithm:algorithm.value}:{}),...valueOptions};if(source.value==='local')return {mode:'custom',...alg,fields:{[role+'_jsonl']:file.value.trim()}};const x=h.read(),fields={[prefix+'repo']:x.repo,[prefix+'revision']:x.revision,[prefix+'config']:x.config,[prefix+'split']:x.split};for(const [key,val] of Object.entries(x.columns))fields[prefix+key+'_column']=val;return {mode:'custom',...alg,fields};};
  }
  peerDataRead=()=>({room:d.room,pt_sources:ptMode.value==='custom'?ptReaders.map(r=>r()):[],choices:Object.fromEntries(Object.entries(readers).map(([role,r])=>[role,r()]))});
- setText('peerDataNotice',run.running&&run.model_id===d.room?'学習中: 保存後は切断してから開始してください（単なる一時停止・再開では変更されません）。':'保存後、次回の学習起動時に適用されます。');
+ setText('peerDataNotice',run.running&&run.model_id===d.room?'学習中: 保存後は切断してから開始してください（単なる一時停止・再開では変更されません）。':'保存後、次回の学習起動時に適用されます。PPOから変更時は未公開のローカル状態を退避し、署名済み履歴から再開する場合があります。');
 }
 function closePeerData(){if(peerDataBusy)return;if(!$('hubPicker').hidden&&hubPickerReturn?.peerDataChoose)closeHubPicker();$('peerDataDialog').hidden=true;$('peerDataOpen').focus();}
 $('peerDataOpen').addEventListener('click',()=>{if(!peerDataState||peerDataState.room!==get('room'))return;$('peerDataDialog').hidden=false;renderPeerDataEditor();$('peerDataClose').focus();});
 for(const id of ['peerDataClose','peerDataBackdrop'])$(id).addEventListener('click',closePeerData);
 $('peerDataReset').addEventListener('click',()=>{if(!peerDataBusy)renderPeerDataEditor(true);});
-$('peerDataSave').addEventListener('click',safe('Save peer datasets',async()=>{if(peerDataBusy||!peerDataRead)return;const payload=peerDataRead();if(payload.room!==get('room'))throw Error('ルームが変わりました');if($('peerDataEditors').querySelector('select')?.value==='custom'&&!payload.pt_sources.length)throw Error('PTデータセットを追加してください');peerDataBusy=true;$('peerDataSave').disabled=true;try{const d=await api('savePeerData',payload);if(get('room')!==payload.room)return;peerDataState=d;peerPtSources=d.pt_sources;$('peerPtMode').value=peerPtSources.length?'custom':'room';peerSummary();setText('peerDataNotice','保存しました。次回の学習起動から適用されます。');notify('個別データセットを保存しました');}catch(e){setText('peerDataNotice',String(e.message||e));throw e;}finally{peerDataBusy=false;$('peerDataSave').disabled=false;}}));
+$('peerDataSave').addEventListener('click',safe('Save peer datasets',async()=>{if(peerDataBusy||!peerDataRead)return;const payload=peerDataRead();if(payload.room!==get('room'))throw Error('ルームが変わりました');if($('peerDataEditors').querySelector('select')?.value==='custom'&&!payload.pt_sources.length)throw Error('PTデータセットを追加してください');peerDataBusy=true;$('peerDataSave').disabled=true;try{const d=await api('savePeerData',payload);if(get('room')!==payload.room)return;peerDataState=d;peerPtSources=d.pt_sources;$('peerPtMode').value=peerPtSources.length?'custom':'room';peerSummary();setText('peerDataNotice','保存しました。次回の学習起動から適用されます。PPOから変更時は未公開ローカル状態を退避する場合があります。');notify('個別データセットを保存しました');}catch(e){setText('peerDataNotice',String(e.message||e));throw e;}finally{peerDataBusy=false;$('peerDataSave').disabled=false;}}));
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('peerDataDialog').hidden&&$('hubPicker').hidden)closePeerData();});
 
 let deviceProbeStarted=false;

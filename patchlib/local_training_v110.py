@@ -266,12 +266,14 @@ def run_step(model, adapter, optimizer, batch, args):
                                      policy=getattr(args,'loss_policy','auto'))
             loss = anna.add_to(loss)
         if mixer is not None:
+            observed={}
             total=0.0
             if loss is not None:
                 if not bool(torch.isfinite(loss.detach()).all()):
                     raise ValueError('nonfinite PT objective; refusing mixed optimizer update')
                 (loss * args.pt_weight / args.grad_accum).backward()
-                total += float(loss.detach())*args.pt_weight
+                observed['pt_loss']=float(loss.detach())
+                total += observed['pt_loss']*args.pt_weight
                 mixer.counts['pt']+=1
             _record_pt_accuracy(outputs, batch, args)
             # The PT output may own a full [batch, sequence, vocab] tensor,
@@ -282,7 +284,8 @@ def run_step(model, adapter, optimizer, batch, args):
                 if not bool(torch.isfinite(sft_loss.detach()).all()):
                     raise ValueError('nonfinite SFT objective; refusing mixed optimizer update')
                 (sft_loss*args.sft_weight/args.grad_accum).backward()
-                total+=float(sft_loss.detach())*args.sft_weight
+                observed['sft_loss']=float(sft_loss.detach())
+                total+=observed['sft_loss']*args.sft_weight
                 del sft_loss
             if (mixer.ppo is not None and args.ppo_weight>0 and
                     getattr(args,'rl_algorithm','ppo')=='grpo'):
@@ -291,6 +294,7 @@ def run_step(model, adapter, optimizer, batch, args):
                 # Check accumulated Actor gradients, including PT/SFT; no
                 # nonfinite group may reach a signed optimizer update.
                 metrics['actor_grad_norm']=_actor_grad_norm(adapter.trainable_parameters())
+                observed['grpo_actor_loss']=grpo_loss
                 total+=grpo_loss*args.ppo_weight
                 args._v65_ppo_metrics=metrics
             elif mixer.ppo is not None and args.ppo_weight>0:
@@ -342,11 +346,14 @@ def run_step(model, adapter, optimizer, batch, args):
                     args._v80_rollout_pending=(mixer.export_rollout_v80(),mixer.cached['behavior_checkpoint_v82'])
                 if mixer.critic_steps%10==0 and not getattr(mixer,'_v75_paired',False):
                     mixer.save_critic()
-                total+=float(ppo_actor.detach())*args.ppo_weight
+                observed['ppo_actor_loss']=float(ppo_actor.detach())
+                total+=observed['ppo_actor_loss']*args.ppo_weight
                 args._v65_ppo_metrics=metrics
             args._metric_step=getattr(args,'_metric_step',0)+1
             if not math.isfinite(total):
                 raise ValueError('nonfinite mixed objective')
+            from .objective_metrics_v107 import note_objectives
+            note_objectives(args,observed)
             return total
         _record_pt_accuracy(outputs, batch, args)
         args._metric_step = getattr(args, '_metric_step', 0) + 1
@@ -359,5 +366,8 @@ def run_step(model, adapter, optimizer, batch, args):
         if (str(getattr(getattr(model, 'config', None),'model_type','')) == 'qwen3_5_text'
                 and target.type == 'mps'):
             _check_qwen_mps_gradients(adapter)
-        return float(loss.detach().cpu())
+        value=float(loss.detach().cpu())
+        from .objective_metrics_v107 import note_objectives
+        note_objectives(args,{'pt_loss':value})
+        return value
 

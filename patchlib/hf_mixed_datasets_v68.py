@@ -91,6 +91,43 @@ def _text(value, field):
     return value
 
 
+def _target_text(value, field, column):
+    """Project common QA answers without treating metadata as reward text.
+
+    A plural answers column may hold alternatives or SQuAD-style text arrays.
+    The current objectives accept one target: use the first nonempty textual
+    answer, in dataset order. Never stringify arbitrary structures or infer
+    correctness from metadata. Explicit dotted fields remain supported.
+    """
+    if 'answers' not in column.split('.'):
+        return _text(value, field)
+    if isinstance(value, list) and value and all(
+            isinstance(item, Mapping) and 'role' in item for item in value):
+        return _text(value, field)
+
+    def extract(item, depth=0):
+        if depth > 4:
+            raise HFMixedDatasetError(f'{field}: answer nesting exceeds limit')
+        if isinstance(item, str):
+            return item if item.strip() else None
+        if isinstance(item, Mapping):
+            keys = [key for key in ('text', 'answer', 'content', 'response') if key in item]
+            if len(keys) != 1:
+                raise HFMixedDatasetError(f'{field}: ambiguous/unsupported answer object; select an explicit dotted field')
+            return extract(item[keys[0]], depth+1)
+        if isinstance(item, list):
+            for entry in item[:128]:
+                candidate = extract(entry, depth+1)
+                if candidate is not None:
+                    return candidate
+            return None
+        if item is None:
+            return None
+        raise HFMixedDatasetError(f'{field}: unsupported answer type; expected text or textual alternatives')
+
+    return _text(extract(value), field)
+
+
 
 # Only recognize exact, widely used prompt/target pairs.  Arbitrary column
 # guessing would silently train on the wrong supervision signal.
@@ -100,12 +137,14 @@ _COMMON_PAIRS = {
         ('prompt', 'completion'), ('query', 'response'),
         ('question', 'response'), ('instruction', 'response'),
         ('query', 'answer'), ('input', 'output'),
+        ('question', 'answers'), ('prompt', 'answers'), ('query', 'answers'),
     ),
     'ppo': (
         ('question', 'answer'), ('instruction', 'output'),
         ('prompt', 'completion'), ('query', 'reference'),
         ('question', 'reference'), ('prompt', 'answer'),
         ('query', 'answer'), ('input', 'output'),
+        ('question', 'answers'), ('prompt', 'answers'), ('query', 'answers'),
     ),
 }
 _DEFAULT_PAIR = {'sft': ('prompt', 'response'), 'ppo': ('prompt', 'reference')}
@@ -231,6 +270,8 @@ class HFRowCycle:
             else:
                 other='response' if self.role=='sft' else 'reference'
                 display=f'{fields[0]} -> prompt; {fields[1]} -> {other}'
+                if 'answers' in fields[1].split('.'):
+                    display+=' (first textual answer for alternatives)'
             # Only field names are logged, never dataset contents.
             print(f'KCIA HF DATASET MAP role={self.role} repo={self.spec["repo"]} {display}',flush=True)
         mode,fields=self._resolved_mapping
@@ -246,7 +287,7 @@ class HFRowCycle:
         except HFMixedDatasetError:
             if self.role=='ppo' and not self.spec.get('require_reference',False):return result  # External RM only in trainer.
             raise
-        result[other]=_text(value,other)
+        result[other]=_target_text(value,other,fields[1])
         if self.role=='sft' and self.spec.get('require_rejected',False):
             # Fail at Hub preflight before loading expensive actor/critic weights.
             rejected=self.spec.get('rejected_column','rejected')

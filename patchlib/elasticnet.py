@@ -1399,7 +1399,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     startup = startup_scope()
     from .mps_runtime_v91 import model_task, execution_device
     from .mps_policy_v92 import guard_training_devices
-    from .release_provenance_v15110 import emit_runtime_source_status
+    from .release_provenance_v15114 import emit_runtime_source_status
     emit_runtime_source_status()
     # Never start another trainer while an offline checkpoint retirement has
     # temporarily moved effective manifests/shards into quarantine.
@@ -1745,8 +1745,8 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     # Legacy reset-v1 peers/journals must never join this new genesis.
     genesis_input['optimizer_protocol']='continual-elastic-fedsum-relora-mixed-async-v6'
     genesis_input['reinit_every']=getattr(args,'reinit_every',20)
-    from .mixed_learning_v65 import spec as mixed_learning_spec
-    mix_protocol=mixed_learning_spec(args)
+    from .mixed_policy_v110 import actor_genesis_policy
+    mix_protocol=actor_genesis_policy(args,room_manifest)
     if mix_protocol is not None:
         genesis_input['mixed_learning_protocol']=mix_protocol
 
@@ -2393,7 +2393,22 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     paired_saver=AsyncPairedSaver()
     paired_exists=paired_path(journal).exists()
     if paired_exists and not _v75_paired_active:
-        raise PatchError('paired v75 checkpoint exists but PPO critic or AdamW paired recovery is disabled')
+        if (not getattr(args,'peer_local_objectives',False) or distributed_critic or
+                (_v75_has_source(args,'ppo') and getattr(args,'rl_algorithm','ppo')!='grpo')):
+            raise PatchError('paired v75 checkpoint exists but PPO critic or AdamW paired recovery is disabled')
+        from .peer_datasets import retire_local_pair
+        archived=retire_local_pair(journal)
+        print('LOCAL OBJECTIVE CHANGE: archived local PPO/working snapshots; resuming verified signed Actor history, unpublished local steps not restored: '+', '.join(map(str,archived)),flush=True)
+        paired_exists=False
+    if (paired_exists and _v75_paired_active and not distributed_critic and
+            getattr(args,'peer_local_objectives',False)):
+        from .peer_datasets import critic_identity_changed, retire_local_pair
+        if critic_identity_changed(journal,adapter,args):
+            archived=retire_local_pair(journal)
+            print('LOCAL CRITIC CHANGE: archived incompatible local Actor/Critic snapshots; preserving verified signed history: '+', '.join(map(str,archived)),flush=True)
+            paired_exists=False
+            # Prevent reloading an unrelated standalone Critic after the pair was archived.
+            args._v75_skip_legacy_critic=True
     if paired_exists:
         # All actor + critic tensors are validated together before any apply.
         # Never fall back to a separately saved Critic on a mismatched WAL tip.
@@ -2528,12 +2543,14 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     if _wan_bandit is not None:
         # Shared monotonic charged-byte counter survives RTC generation churn.
         wan_last_egress=gossip_budget.traffic_bytes["gossip"]
+    from .objective_metrics_v107 import objective_snapshot
     def record_telemetry(state='training', force=False):
         telemetry.record(steps=total_steps,loss=recent_loss,emitted=emitted,
             inbound_applied=inbound_pipeline.applied,
             inbox=inbound_pipeline.queue.qsize(),
             channels=sum(bool(s.node and s.node.connected.is_set()) for s in slots.values()),
             state=state,force=force,
+            objective_metrics=objective_snapshot(args),
             context_configured_tokens=configured_context_tokens,
             context_effective_tokens=(int(args.max_length) if getattr(args,'max_length',None) is not None else None),
             context_batch_tokens=getattr(args,'_kcia_last_batch_tokens',None),

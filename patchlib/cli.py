@@ -792,6 +792,10 @@ def main():
     add_swarm_parser(sub)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
+    if getattr(args,'peer_local_objectives',False):
+        if not (args.cmd in ('train-live','train-elastic') and args.mode=='elastic' and getattr(args,'room_manifest',None) and not getattr(args,'mix_policy',None)):
+            parser.error('--peer-local-objectives requires elastic training with a pinned room manifest, without --mix-policy')
+        args._allow_pt_only=True
     from .mixed_learning_v65 import validate_args as validate_mixed_args
     try:
         validate_mixed_args(args)

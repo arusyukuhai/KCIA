@@ -332,14 +332,19 @@ def start_training(self, payload: dict, *, profile_allocator):
         from .room_training_v119 import for_local_peer, shared_policy
         requested_mixed=payload.get('mixed_training',{})
         private_preferences=None
+        peer_local_objectives=False
         if payload.get('use_peer_datasets') is True:
             from .peer_datasets import read, resolve, validate_pt
             pref=path.parent/('peer-datasets-'+profile.name+'.json')
             if pref.exists():
                 private_preferences=read(pref,room)
-                resolved=resolve(manifest,private_preferences['choices'],local=requested_mixed)
-                if resolved is not None:requested_mixed=resolved
-        if manifest.get('training'):
+                legacy_pin=(path.parent/'mixed-objectives-v66.json').exists() and not manifest.get('training')
+                if not legacy_pin:
+                    requested_mixed=resolve(manifest,private_preferences['choices'],local=requested_mixed)
+                    peer_local_objectives=True
+                elif private_preferences['choices']:
+                    raise ValueError('Legacy signed mixed room does not support private objective additions')
+        if manifest.get('training') and not peer_local_objectives:
             requested_mixed=for_local_peer(manifest,requested_mixed)
         from .mix_gui_v66 import normalize, objective_policy, atomic_json
         mixed_policy_file=path.parent/'mixed-objectives-v66.json'
@@ -350,7 +355,7 @@ def start_training(self, payload: dict, *, profile_allocator):
                 raise ValueError('Pinned shared mixed-learning policy is unreadable') from exc
         mixed=normalize(requested_mixed,
                         task=manifest['model']['architecture'],
-                        allow_pt_only=existing_policy is not None or bool(manifest.get('training')))
+                        allow_pt_only=peer_local_objectives or existing_policy is not None or bool(manifest.get('training')))
         if existing_policy is not None and not mixed['enabled']:
             raise ValueError('Mixed training objective policy is immutable for this room. Choose mixed mode or create a NEW room.')
         manifest_policy=shared_policy(manifest)
@@ -363,7 +368,8 @@ def start_training(self, payload: dict, *, profile_allocator):
                 atomic_json(mixed_policy_file,manifest_policy)
                 existing_policy=manifest_policy
         try:
-            mixed_spec=objective_policy(mixed, pinned=mixed_policy_file if existing_policy is not None else None)
+            mixed_spec=(manifest_policy if peer_local_objectives else
+                        objective_policy(mixed, pinned=mixed_policy_file if existing_policy is not None else None))
         except ValueError as exc:
             raise ValueError('Mixed training objective policy is immutable for this room: '+str(exc)) from exc
         # Local acceleration is NOT a signed objective; validate explicit
@@ -407,6 +413,17 @@ def start_training(self, payload: dict, *, profile_allocator):
             # Explicit room default must not resurrect a previous private PT override.
             (path.parent/('peer-pt-sources-'+profile.name+'.json')).unlink(missing_ok=True)
         critic_dir=path.parent/'critics'/profile.name
+        if (peer_local_objectives and private_preferences['choices'].get('ppo',{}).get('critic') and
+                mixed['rl_algorithm']=='ppo' and not mixed['distributed_critic']):
+            # Private architecture-specific legacy files must not collide with
+            # the room default or a different private model. Paired files are
+            # handled separately against the verified journal at startup.
+            import hashlib
+            from .hf_value_critic_v69 import critic_spec
+            from types import SimpleNamespace
+            kind=mixed['critic_kind']
+            identity=critic_spec(SimpleNamespace(**mixed)) if kind=='hf' else {'kind':kind,'hidden':mixed['critic_hidden']}
+            critic_dir=critic_dir/('private-'+hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:24])
         pause_file = path.parent / ('pause-'+profile.name+'.flag')
         journal = profile.journal.resolve()
         # Never overwrite/remove the immutable genesis or the append-only journal.
@@ -449,7 +466,8 @@ def start_training(self, payload: dict, *, profile_allocator):
             sharded_base_store=sharded_base_store,
             disk_cache_fraction=payload.get('disk_cache_fraction',.6),pause_file=pause_file,
             snapshot_request_file=snapshot_request_file,
-            mixed_options=mixed,mixed_policy=mixed_policy_file if mixed_spec else None,
+            mixed_options=mixed,mixed_policy=mixed_policy_file if mixed_spec and not peer_local_objectives else None,
+            peer_local_objectives=peer_local_objectives,
             critic_state_dir=critic_dir,
             device=payload.get('compute_device','auto'),
             min_publish_steps=payload.get('min_publish_steps',0),

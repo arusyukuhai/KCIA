@@ -550,11 +550,12 @@ class WebviewController:
             path=self._room_path(room).parent/('peer-datasets-'+self.profiles[room].name+'.json')
             saved=read(path,room) if path.exists() else {'room':room,'pt_sources':pt['sources'],'choices':infer_choices(manifest,local)}
             shared=shared_options(manifest)
-            try: effective=resolve(manifest,saved['choices'],local=local) if shared else None
+            legacy=bool(local.get('pinned_policy') and shared is None)
+            try: effective=resolve(manifest,saved['choices'],local=local) if not legacy else None
             except (ValueError,OSError): effective=None
             return {**saved,'room_pt':manifest['datasets']['sources'],
                     'room_mixed':shared,'effective_mixed':effective,
-                    'legacy_mixed':bool(local.get('pinned_policy') and shared is None)}
+                    'legacy_mixed':legacy,'task':manifest['model']['architecture']}
 
     def save_peer_datasets(self, payload):
         from .peer_datasets import validate_pt, resolve
@@ -565,7 +566,10 @@ class WebviewController:
         with self.lock:
             manifest=load_manifest(self._room_path(room))
             pt=validate_pt(manifest,payload['pt_sources'])
-            resolve(manifest,payload['choices'])
+            local=self.mixed_settings({'room':room})
+            if local.get('pinned_policy') and not manifest.get('training') and payload['choices']:
+                raise ValueError('Legacy signed mixed room has no portable objective policy; existing settings retained')
+            resolve(manifest,payload['choices'],local=local)
             if room not in self.profiles:self.profiles[room]=allocate_profile(self._room_path(room).parent)
             path=self._room_path(room).parent/('peer-datasets-'+self.profiles[room].name+'.json')
             atomic_json(path,{'room':room,'pt_sources':pt,'choices':payload['choices']})

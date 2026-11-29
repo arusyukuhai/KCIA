@@ -50,7 +50,7 @@ class DesktopController:
                       max_journal_gb=4,streaming_base=False,stream_chunk_mib=8,
                       disk_cache_fraction=.6,pause_file=None,snapshot_request_file=None,
                       sharded_base_manifest=None,sharded_base_store=None,
-                      mixed_options=None,mixed_policy=None,critic_state_dir=None,
+                      mixed_options=None,mixed_policy=None,critic_state_dir=None,peer_local_objectives=False,
                       device='auto',min_publish_steps=0,snapshot_priority=None,turn_transport=None,relay_only=None,shard_mb=None,
                       auto_model_cadence=False,peer_pt_sources_file=None,
                       bandit_wire_cost=.08,
@@ -250,6 +250,7 @@ class DesktopController:
             from .mix_gui_v66 import command_options
             command.extend(command_options(mixed_options,state_dir=critic_state_dir))
             if mixed_policy: command.extend(['--mix-policy',str(mixed_policy)])
+        if peer_local_objectives: command.append('--peer-local-objectives')
         return command
 
     def start(self, command, logfile):

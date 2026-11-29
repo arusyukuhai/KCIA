@@ -97,6 +97,7 @@ def add_train_args(p):
     p.add_argument('--input-map',default='',
                    help='JSON mapping, e.g. {"input_ids":"tokens","attention_mask":null}; pin consistently across peers')
     # v65: one model, simultaneous gradient contributions from PT, SFT and PPO.
+    p.add_argument('--peer-local-objectives',action='store_true',help='Private objective inputs; use immutable room manifest for actor genesis')
     p.add_argument('--mix-policy',type=Path,
                    help='Optional shared immutable JSON objective protocol: permits PT-only, SFT, or PPO specialized peers in one signed room')
     p.add_argument('--sft-jsonl',type=Path,help='Local JSONL {prompt,response}; alternatively use --sft-hf-repo and related flags')
