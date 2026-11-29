@@ -18,7 +18,15 @@ def release(tmp_path):
     archive=tmp_path/'test.zip'
     def make(extra=None,ver='151.17'):
         with zipfile.ZipFile(archive,'w') as z:
-            for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items(): z.writestr(name,content)
+            for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items():
+                # Preserve malformed names even on Windows, where zipfile rewrites backslashes.
+                z.writestr(name.replace('\\', '~').replace('\x00', '~'),content)
+        for name in extra or {}:
+            if '\\' in name or '\x00' in name:
+                placeholder=name.replace('\\', '~').replace('\x00', '~').encode()
+                data=archive.read_bytes()
+                assert data.count(placeholder)==2  # local and central ZIP headers
+                archive.write_bytes(data.replace(placeholder,name.encode()))
         p={'schema':1,'version':ver,'url':'https://example.test/release.zip','sha256':u.file_hash(archive),'size':archive.stat().st_size}
         return p,json.dumps({'payload':p,'signature':base64.b64encode(key.sign(u.canonical(p))).decode()}).encode()
     return config,archive,make
@@ -60,10 +68,27 @@ def test_hash_failure(tmp_path,release):
     assert not list(u.cache_dir(tmp_path).iterdir())
 
 
-@pytest.mark.parametrize('name',['../evil.py','patchlib/../../evil.py','patchlib/.git/evil','patchlib/.kcia-gui/x','patchlib/CON.py','patchlib/x.pem','/absolute.py','patchlib\\evil.py'])
+@pytest.mark.parametrize('name',['../evil.py','patchlib/../../evil.py','patchlib/.git/evil','patchlib/.kcia-gui/x','patchlib/CON.py','patchlib/x.pem','/absolute.py','patchlib\\evil.py','patchlib/evil.py\x00suffix'])
 def test_unsafe_paths(tmp_path,release,name):
     config,archive,make=release;p,raw=make({name:'x'})
     with pytest.raises(ValueError):u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    assert not list(u.cache_dir(tmp_path).iterdir())
+
+
+
+@pytest.mark.parametrize('name,normalized', [('patchlib\\evil.py','patchlib/evil.py'), ('patchlib/evil.py\x00suffix','patchlib/evil.py')])
+def test_normalized_archive_names_rejected(tmp_path,release,monkeypatch,name,normalized):
+    config,archive,make=release;p,raw=make({name:'x'})
+    # Simulate Windows ZipInfo normalization when running on a POSIX CI host.
+    original_init=zipfile.ZipInfo.__init__
+    def normalize(self,filename='NoName',*a,**kw):
+        original_init(self,filename,*a,**kw)
+        if self.orig_filename==name: self.filename=normalized
+    monkeypatch.setattr(zipfile.ZipInfo,'__init__',normalize)
+    with zipfile.ZipFile(archive) as z:
+        assert any(i.orig_filename==name and i.filename==normalized for i in z.infolist())
+    with pytest.raises(ValueError,match='unsafe archive path'):
+        u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
     assert not list(u.cache_dir(tmp_path).iterdir())
 
 

@@ -118,7 +118,7 @@ def verify_archive(path,p):
 def source_path(name):
     p=PurePosixPath(name)
     parts=p.parts
-    if not parts or p.is_absolute() or '\\' in name or ':' in name or any(x in ('','.','..') for x in name.rstrip('/').split('/')):
+    if not parts or p.is_absolute() or '\\' in name or ':' in name or '\x00' in name or any(x in ('','.','..') for x in name.rstrip('/').split('/')):
         raise ValueError('unsafe archive path')
     if len(parts)==1:
         if parts[0] not in SOURCE_FILES and not (name.endswith('/') and parts[0] in SOURCE_DIRS) and not re.fullmatch(r'README[^/]*\.(?:md|txt)|requirements[^/]*\.txt',parts[0]):
@@ -134,7 +134,11 @@ def archive_entries(z):
     seen=set(); total=0; entries=[]
     if len(z.infolist())>10000: raise ValueError('too many archive entries')
     for i in z.infolist():
-        p=source_path(i.filename)
+        # zipfile may normalize backslashes on Windows or truncate NULs.
+        # Validate the original archive name before trusting its normalized form.
+        p=source_path(i.orig_filename)
+        if i.orig_filename != i.filename:
+            raise ValueError('normalized archive path differs from original')
         mode=stat.S_IFMT(i.external_attr>>16)
         if mode not in (0,stat.S_IFREG,stat.S_IFDIR) or (mode==stat.S_IFDIR and not i.is_dir()): raise ValueError('non-regular archive entry')
         # Case-insensitive filesystems (macOS/Windows) must not alias entries.
