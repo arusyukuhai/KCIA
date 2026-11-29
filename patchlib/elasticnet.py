@@ -1399,7 +1399,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     startup = startup_scope()
     from .mps_runtime_v91 import model_task, execution_device
     from .mps_policy_v92 import guard_training_devices
-    from .release_provenance_v15115 import emit_runtime_source_status
+    from .release_provenance_v15116 import emit_runtime_source_status
     emit_runtime_source_status()
     # Never start another trainer while an offline checkpoint retirement has
     # temporarily moved effective manifests/shards into quarantine.

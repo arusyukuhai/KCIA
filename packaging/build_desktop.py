@@ -58,6 +58,8 @@ def build(out, torch_index):
         # Remove bytecode: the staged signed updater never trusts unsigned pyc.
         for p in app.rglob('__pycache__'): shutil.rmtree(p)
         if win:
+            # Convert the existing artwork without changing its design.
+            run(sys.executable, '-c', 'from PIL import Image; import sys; Image.open(sys.argv[1]).save(sys.argv[2], format="ICO", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])', app/'web/assets/kcia-icon.png', bundle/'KCIA.ico')
             run('powershell','-NoProfile','-NonInteractive','-File',ROOT/'packaging'/'build_launcher.ps1',bundle)
             run('iscc.exe','/Qp',f'/DSourceDir={bundle}',f'/DOutputDir={out}',f'/DVersion={update.VERSION}',ROOT/'packaging'/'windows.iss')
         else:

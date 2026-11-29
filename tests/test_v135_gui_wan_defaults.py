@@ -39,7 +39,7 @@ def test_defaults_are_wan_and_public_directory(tmp_path):
     assert settings['reinit_every']==20
     html=compose_html()
     assert 'id="networkMode"' in html
-    assert '<option value="internet" selected>' in html
+    assert 'id="networkMode" type="hidden" value="internet"' in html
     assert f'value="{WAN_SIGNALING_URL}"' in html
     assert '<option value="public" selected' in html
     for element in ('trainPublishMode','trainLocalSteps','trainSnapshotPriority',

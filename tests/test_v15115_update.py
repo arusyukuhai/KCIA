@@ -16,7 +16,7 @@ def release(tmp_path):
     key=Ed25519PrivateKey.generate()
     config={'manifest_url':'https://example.test/manifest.json','public_key':base64.b64encode(key.public_key().public_bytes_raw()).decode()}
     archive=tmp_path/'test.zip'
-    def make(extra=None,ver='151.16'):
+    def make(extra=None,ver='151.17'):
         with zipfile.ZipFile(archive,'w') as z:
             for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items(): z.writestr(name,content)
         p={'schema':1,'version':ver,'url':'https://example.test/release.zip','sha256':u.file_hash(archive),'size':archive.stat().st_size}
@@ -83,7 +83,7 @@ def test_modified_source_not_launched(tmp_path,release,monkeypatch):
 
 def test_existing_newer_release_not_replaced(tmp_path,release):
     config,archive,make=release;p,raw=make(ver='151.20');u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
-    p,raw=make(ver='151.16');assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['version']=='151.20'
+    p,raw=make(ver='151.17');assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['version']=='151.20'
 
 
 def test_mismatched_archive_version(tmp_path,release):

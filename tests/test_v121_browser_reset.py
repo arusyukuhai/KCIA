@@ -34,7 +34,7 @@ def test_full_reset_dialog_requires_preview_and_explicit_confirmation():
           },{get:(obj,key)=>key==='then'?undefined:obj[key]||(async()=>({}))})};
           window.dispatchEvent(new Event('pywebviewready'));
         }''')
-        page.locator('#bridgeState.online').wait_for(timeout=5000)
+        page.wait_for_function('window.__kciaBridgeReady === true', timeout=5000)
         assert page.evaluate('window.__started')==0, 'GUI boot cannot start training'
         page.locator('#resetAllData').click()
         assert page.locator('#resetDialog').is_visible()

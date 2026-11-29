@@ -141,62 +141,10 @@ let toastTimer=null;
 function notify(msg,error=false){const node=$('feedback');node.textContent=String(msg);node.classList.toggle('error',error);node.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>node.classList.remove('show'),6500);}
 function navigate(id){currentTab=id;for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===id;b.classList.toggle('current',active);b.setAttribute('aria-selected',active?'true':'false');}for(const panel of document.querySelectorAll('.screen'))panel.classList.toggle('active',panel.id==='panel-'+id);if(id==='new' && activatedRoom===get('room'))void prepareNewDraft().catch(e=>notify(e.message,true));if(id==='training'){ensureDeviceCapabilities();scheduleChartPaint(true);if(run.model_id)void refreshChartHistory().catch(()=>{});void safe('Auto tuning',refreshAutoPlan)();}if(id==='eval'){void loopEval();void updateCheckpoints().catch(()=>{});}if(id==='new'){ensureDeviceCapabilities();void safe('Auto tuning',refreshAutoPlan)();}if(id==='datasets'&&!hubResults.length)void searchDatasets().catch(e=>{setText('datasetCount','Hub unavailable');$('datasetInspectNote').textContent=String(e.message||e);});$('breadcrumb').textContent='KCIA / '+(id==='new'?'NEW MODEL':id.toUpperCase());$('screenSubtitle').textContent=t(id==='models'?'modelsSubtitle':id==='training'?'trainingIntro':id==='datasets'?'datasetsIntro':id==='eval'?'evalIntro':id==='network'?'networkIntro':'newIntro');}
 document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.tab)));
-$('language').addEventListener('change',()=>{lang=$('language').value;translate();updateWsNotice();});
+$('language').addEventListener('change',()=>{lang=$('language').value;translate();});
 function get(id){return String($(id).value||'').trim();}
-function updateWsNotice(){
-  let msg='';const url=get('ws');
-  try{const parsed=new URL(url);const local=['localhost','127.0.0.1','[::1]'].includes(parsed.hostname);
-    if(local){msg=lang==='ja'?'ローカル接続専用です。インターネット越しには公開WSSシグナリングとTURN設定が必要です。':'Local-only URL. Public networks need a reachable WSS signaling server and TURN setup.';}
-    else if(parsed.protocol!=='wss:'){msg=lang==='ja'?'リモート接続では暗号化されたwss://が必要です。':'Remote signaling must use encrypted wss://.';}
-  }catch(_){msg=lang==='ja'?'WebSocketのURLを確認してください。':'Check WebSocket URL.';}
-  setText('wsNotice',msg);
-}
-$('ws').addEventListener('input',()=>{updateWsNotice();setText('signalConnectivity','NOT TESTED');});
 const DEFAULT_WAN_WS='wss://signal.kcia.tech/ws';
-let previousRemoteWs=DEFAULT_WAN_WS;
-$('networkMode').addEventListener('change',()=>{
-  if(run.running){
-    // The backend refuses network changes during training. Keep the screen
-    // consistent with the actual running peer, not a rejected dropdown value.
-    $('networkMode').value=get('ws').startsWith('wss://')?'internet':'local';
-    notify('Disconnect the training worker before switching networks',true);
-    return;
-  }
-  const mode=get('networkMode');
-  if(mode==='local'){
-    if(get('ws').startsWith('wss://'))previousRemoteWs=get('ws');
-    $('ws').value='ws://127.0.0.1:8080/ws';
-  }else if(!get('ws').startsWith('wss://')){
-    $('ws').value=previousRemoteWs||DEFAULT_WAN_WS;
-  }
-  // Never show old WAN directory entries for the newly chosen network.
-  cachedPublicRooms=[];
-  $('modelScope').value=mode==='local'?'local':'public';
-  updateWsNotice();drawSelection();setText('signalConnectivity','NOT TESTED');
-  // Select is an explicit network action; persist WAN WSS. Local debug is
-  // intentionally ephemeral across GUI restarts (WAN must remain default).
-  void api('setNetwork',{ws:get('ws')}).catch(e=>notify('Network: '+String(e.message||e),true));
-  void refreshModels().catch(e=>notify('Directory: '+String(e.message||e),true));
-});
-$('connectNetwork').addEventListener('click',safe('Network',async()=>{
-  const url=get('ws');
-  await api('setNetwork',{ws:url});
-  $('networkMode').value=url.startsWith('wss://')?'internet':'local';
-  if(url.startsWith('wss://'))previousRemoteWs=url;
-  setText('signalConnectivity','CHECKING');
-  try{
-    const result=await api('probeNetwork',{ws:url});
-    setText('signalConnectivity','CONNECTED');
-    setText('networkConnectionDetail','HTTP directory reachable · '+result.public_rooms+' published models · '+result.mode);
-    notify('Signaling connected · '+result.ws);
-    await refreshModels();
-  }catch(e){
-    setText('signalConnectivity','OFFLINE');
-    setText('networkConnectionDetail','接続先は保存しました。再接続時に試してください: '+String(e.message||e));
-    notify('Saved, but signaling cannot be reached: '+String(e.message||e),true);
-  }
-}));
-function get(id){return String($(id).value||'').trim();}
+// Network state is internal; the public GUI no longer offers local debug controls.
 const routes=Object.freeze({defaults:'defaults',newRoom:'new_room',setNetwork:'configure_network',setTrainingPrefs:'configure_training',probeNetwork:'probe_network',save:'save_room',join:'join_room',register:'register_room',
   publicModels:'list_rooms',localModels:'local_models',select:'select_model',compat:'model_compatibility',
   mixedSettings:'mixed_settings',peerPtSettings:'peer_pt_settings',peerData:'peer_dataset_settings',savePeerData:'save_peer_datasets',pickMixFile:'pick_training_file',
@@ -391,12 +339,11 @@ async function refreshModels(){
    if(serial!==directoryRequestId||get('ws')!==url)return;
    cachedPublicRooms=(remote.rooms||[]).slice(0,250);
    updateModelDirectory();
-   setText('networkConnectionDetail','kcia.tech · '+cachedPublicRooms.length+' public rooms');
  }).catch(e=>{
    if(serial!==directoryRequestId)return;
    cachedPublicRooms=[];
    updateModelDirectory();
-   setText('networkConnectionDetail','WAN directory unavailable · '+String(e.message||e)+' · 登録済み履歴のみ表示');
+   console.warn("KCIA WAN directory unavailable",e);
  });
  try{
    const local=await api('localModels',{ws:url});
@@ -470,8 +417,7 @@ $('joinByInvite').addEventListener('click',safe('Join invitation',async()=>{
   const loaded=await api('join',{room,ws});
   await api('setNetwork',{ws});
   $('ws').value=ws;$('networkMode').value=ws.startsWith('wss://')?'internet':'local';
-  if(ws.startsWith('wss://'))previousRemoteWs=ws;
-  updateWsNotice();applyManifest(loaded,room);
+  applyManifest(loaded,room);
   const saved=await api('save',{...settingsPayload(true),prevent_duplicate:false});
   if(saved.sha256!==loaded.sha256)throw Error('Invitation descriptor fingerprint changed');
   activatedRoom=room;await reloadMixed(room);await loadPeerData(room);await refreshModels().catch(()=>{});
@@ -1683,8 +1629,8 @@ function drawGraph(){const svg=$('networkGraph');const last=latestTelemetry.at(-
  if(actualPeerCount>peers.length)svg.append(svgEl('text',{x:cx,y:280,'text-anchor':'middle',fill:'#8cbea0','font-size':11},'+'+(actualPeerCount-peers.length)+' more directly connected peers'));
  if(!peers.length)svg.append(svgEl('text',{x:cx,y:325,'text-anchor':'middle',fill:'#739784','font-size':14},t('noNetwork')));}
 let pollPending=false,evalPending=false,historyModel=null;
-async function poll(){if(pollPending)return;pollPending=true;try{const result=await api('status');run=result;latestTelemetry=result.telemetry||[];if(graphRoom()!==historyModel){historyModel=graphRoom();historyVersion++;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;}if(currentTab==='training'&&graphRoom())void refreshChartHistory().catch(()=>{});if(result.checkpoint_ready)setText('storageStatus',result.checkpoint_file);if(!$('bridgeState').classList.contains('online')){$('bridgeState').textContent='● KCIA WAN · GUI READY';$('bridgeState').classList.add('online');}drawRun();if(currentTab==='network')drawGraph();const value=result.logs||'—';if(value!==lastLog){const log=$('logs');log.textContent=value.split('\n').slice(-9).join('\n');lastLog=value;}
- }catch(e){setText('bridgeState','Bridge offline · '+e.message);$('bridgeState').classList.remove('online');}finally{pollPending=false;}}
+async function poll(){if(pollPending)return;pollPending=true;try{const result=await api('status');run=result;latestTelemetry=result.telemetry||[];if(graphRoom()!==historyModel){historyModel=graphRoom();historyVersion++;chartTelemetry=[];chartHistoryAxis='steps';lastHistoryFetch=0;}if(currentTab==='training'&&graphRoom())void refreshChartHistory().catch(()=>{});if(result.checkpoint_ready)setText('storageStatus',result.checkpoint_file);window.__kciaBridgeReady=true;drawRun();if(currentTab==='network')drawGraph();const value=result.logs||'—';if(value!==lastLog){const log=$('logs');log.textContent=value.split('\n').slice(-9).join('\n');lastLog=value;}
+ }catch(e){window.__kciaBridgeReady=false;console.warn('KCIA status unavailable',e);}finally{pollPending=false;}}
 async function loopEval(){if(evalPending)return;evalPending=true;try{await pollEval();}catch(e){const msg=String(e?.message||e);if(msg.includes('RPC timeout')){setText('evalStatus','RECONNECTING');setText('evalResult','状態取得を再試行しています（推論は自動再送しません）…');}else{setText('evalStatus','ERROR');setText('evalResult','Inference status error: '+msg);}}finally{evalPending=false;}}
 // Objective configuration is a ROOM-CREATION concern; place its existing
 // validated controls directly below model identity instead of TRAINING.
@@ -1870,7 +1816,7 @@ let bootTimersInstalled=false;
 async function boot(){
  if(startup)return bootPromise;
  startup=true;
- setText('bridgeState','CONNECTING · KCIA WAN');
+ window.__kciaBridgeReady=false;
  bootPromise=(async()=>{
  try{
    const settings=await api('defaults');
@@ -1879,9 +1825,7 @@ async function boot(){
    $('modelInitialization').value=settings.initialization;
    lastModelForRevision=settings.model;
    $('networkMode').value=settings.ws.startsWith('wss://')?'internet':'local';
-   $('modelScope').value=settings.ws.startsWith('wss://')?'public':'local';
-   if(settings.ws.startsWith('wss://'))previousRemoteWs=settings.ws;
-   updateWsNotice();
+   $('modelScope').value=settings.ws.startsWith('wss://')?'public':'all';
    for(const [key,id] of Object.entries({reinit_every:'trainReinitEvery',lr:'trainLr',disk_cache_fraction:'trainDiskCacheFraction',wide_lora_rank:'trainWideRank',push_fanout:'trainPushFanout',max_journal_gb:'trainJournalMaxGb'}))$(id).value=settings[key];
    $('trainPublishMode').value=settings.publish_mode||'wan';
    $('trainLocalSteps').value=String(settings.local_steps||32);
@@ -1902,8 +1846,7 @@ async function boot(){
    $('trainStreamingBase').value=settings.streaming_base?'on':'off';
    sources=settings.sources||[];
    syncCreationMode(false);drawSources();
-   $('bridgeState').textContent='● KCIA WAN · GUI READY';
-   $('bridgeState').classList.add('online');
+   window.__kciaBridgeReady=true;
    // These are deliberately detached; every UI event handler is already live.
    void poll();
    await refreshModels();
@@ -1944,8 +1887,7 @@ async function boot(){
    }
  }catch(e){
    notify('GUI initialization: '+String(e.message||e),true);
-   $('bridgeState').textContent='RECONNECT · '+String(e.message||e);
-   $('bridgeState').classList.remove('online');
+   window.__kciaBridgeReady=false;
    startup=false;
  }finally{
    startupPreferredRoom=null;
@@ -1971,15 +1913,13 @@ for(const [button,action] of [['windowMinimize','minimize'],['windowMaximize','t
    });
  });
 }
-$('retryBridge').addEventListener('click',()=>{startup=false;void boot();});
 window.addEventListener('pywebviewready',()=>{void boot();});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){void poll();scheduleChartPaint(true);}});
 // A transient pywebview injection failure is recoverable without relaunching.
 setInterval(()=>{if(!startup&&ready())void boot();},6000);
 window.addEventListener('error',e=>{
   const message=String(e.message||'JavaScript error');
-  setText('bridgeState','UI ERROR · '+message.slice(0,80));
-  $('bridgeState').classList.remove('online');
+  console.error('KCIA UI error',message);
 });
 window.addEventListener('unhandledrejection',e=>{
   const message=String(e.reason?.message||e.reason||'Async UI error');

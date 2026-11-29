@@ -32,7 +32,7 @@ def test_browser():
         page.on('pageerror',lambda e: errors.append(str(e)))
         page.set_content(compose_html(),wait_until='domcontentloaded')
         page.evaluate(JS_BRIDGE)
-        page.locator('#bridgeState.online').wait_for(timeout=7000)
+        page.wait_for_function('window.__kciaBridgeReady === true', timeout=7000)
         for name in ['windowMinimize','windowMaximize','windowClose']:
             page.locator('#'+name).click()
         assert page.evaluate('window.__calls')==['minimize','toggle_maximize','close']

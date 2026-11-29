@@ -13,7 +13,7 @@ def test_adobe_csp_allows_font_data_uris_and_usage_tracking():
     html = compose_html()
     assert "font-src data: https://fonts.gstatic.com https://use.typekit.net" in html
     assert "img-src data: https://p.typekit.net" in html
-    assert 'id="fontStatus"' in html
+    assert 'id="fontStatus"' not in html
     assert 'window.__kciaFontStatus' in html
     assert 'document.fonts.load(weight +' in html
     assert KIT in html
@@ -53,7 +53,7 @@ def test_mocked_local_font_face_actually_loads_and_ui_reports_success():
         '''))
         page.set_content(compose_html(), wait_until='load')
         page.wait_for_function("window.__kciaFontStatus?.phase === 'active'", timeout=8000)
-        assert page.locator('#fontStatus').inner_text() == 'FONT ✓'
+        assert page.locator('#fontStatus').count() == 0
         assert page.evaluate('window.__kciaFontStatus.faces') >= 1
         assert 'myriad-pro-cond' in page.locator('body').evaluate('(el) => getComputedStyle(el).fontFamily')
         browser.close()
@@ -78,7 +78,7 @@ def test_font_status_click_retries_after_network_failure():
         page.route(KIT, kit)
         page.set_content(compose_html(), wait_until='load')
         page.wait_for_function("window.__kciaFontStatus?.phase === 'error'", timeout=8000)
-        page.locator('#fontStatus').click()
+        page.evaluate('window.__kciaRetryFont()')
         page.wait_for_function("window.__kciaFontStatus?.phase === 'active'", timeout=8000)
         assert requests['count'] >= 2
         browser.close()

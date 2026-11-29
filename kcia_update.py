@@ -17,7 +17,7 @@ import urllib.request
 from urllib.parse import urlsplit
 import zipfile
 
-VERSION = '151.15'
+VERSION = '151.16'
 ROOT = Path(__file__).resolve().parent
 MAX_MANIFEST = 64 * 1024
 MAX_ARCHIVE = 128 * 1024 * 1024

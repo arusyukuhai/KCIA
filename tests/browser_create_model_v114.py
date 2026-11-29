@@ -42,7 +42,7 @@ def test_browser():
         page.on('pageerror',lambda e: errors.append(str(e)))
         page.set_content(compose_html(),wait_until='domcontentloaded')
         page.evaluate(BRIDGE)
-        page.locator('#bridgeState.online').wait_for(timeout=7000)
+        page.wait_for_function('window.__kciaBridgeReady === true', timeout=7000)
         page.locator('[data-tab="new"]').click()
         assert page.locator('#pickBaseModel').is_visible()
         assert page.locator('#model').input_value()=='roneneldan/TinyStories-1M'
@@ -72,7 +72,7 @@ def test_browser():
         offline.on('pageerror',lambda e:offline_errors.append(str(e)))
         offline.set_content(compose_html(),wait_until='domcontentloaded')
         offline.evaluate(BRIDGE.replace('register_room:async()=>({public:false}),', "register_room:async()=>{throw Error('VPS offline')},"))
-        offline.locator('#bridgeState.online').wait_for(timeout=7000)
+        offline.wait_for_function('window.__kciaBridgeReady === true', timeout=7000)
         offline.locator('[data-tab="new"]').click()
         offline.locator('#save').click()
         offline.locator('#panel-models.active').wait_for(timeout=9000)

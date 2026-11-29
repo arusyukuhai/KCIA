@@ -343,21 +343,10 @@ def compose_html() -> str:
     stylesheet:false, family:FAMILY, weights:[], url:KIT,
     origin:location.origin, stage:'init'};
   window.__kciaFontStatus = status;
-  const labelFor = {
-    active: 'FONT ✓', partial: 'FONT WGT?', loading: 'FONT …',
-    missing: 'FONT KIT?', error: 'FONT CDN!', unsupported: 'FONT API!'
-  };
   function report(phase, message, faces) {
     status.phase = phase;
     status.message = message;
     if (typeof faces === 'number') status.faces = faces;
-    const control = document.getElementById('fontStatus');
-    if (control) {
-      control.textContent = labelFor[phase] || 'FONT !';
-      control.className = 'font-status font-' + phase;
-      control.title = message + ' — click to retry';
-      control.setAttribute('aria-label', 'Adobe Fonts: ' + message + '. Click to retry.');
-    }
   }
   function matchingFaces() {
     return Array.from(document.fonts || []).filter(face =>
@@ -437,8 +426,7 @@ def compose_html() -> str:
     document.head.appendChild(stylesheet);
   }
   function ready() {
-    const control = document.getElementById('fontStatus');
-    if (control) control.addEventListener('click', loadAdobeFont);
+    window.__kciaRetryFont = loadAdobeFont;
     loadAdobeFont();
     const noto = document.createElement('link');
     noto.rel = 'stylesheet';

@@ -11,6 +11,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=KCIA-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=no
+SetupIconFile={#SourceDir}\KCIA.ico
 UninstallDisplayIcon={app}\KCIA.exe
 CloseApplications=yes
 [Files]

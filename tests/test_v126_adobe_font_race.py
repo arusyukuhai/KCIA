@@ -27,7 +27,7 @@ def test_condensed_load_from_printless_stylesheet(browser_page):
     '''))
     page.set_content(compose_html(),wait_until='load')
     wait(page,'active')
-    assert page.locator('#fontStatus').inner_text()=='FONT ✓'
+    assert page.locator('#fontStatus').count() == 0
     assert page.locator('link[href="'+KIT+'"]').get_attribute('media') is None
     assert page.evaluate('window.__kciaFontStatus.weights') == ['400']
 
@@ -38,8 +38,8 @@ def test_kit_missing_family_status_is_explanatory(browser_page):
     '''))
     page.set_content(compose_html(),wait_until='load')
     wait(page,'missing')
-    assert page.locator('#fontStatus').inner_text()=='FONT KIT?'
-    assert 'no myriad-pro-cond @font-face' in page.locator('#fontStatus').get_attribute('title')
+    assert page.locator('#fontStatus').count() == 0
+    assert 'no myriad-pro-cond @font-face' in page.evaluate('window.__kciaFontStatus.message')
 
 def test_if_kit_has_only_bold_face_reports_partial(browser_page):
     page=browser_page
@@ -48,16 +48,16 @@ def test_if_kit_has_only_bold_face_reports_partial(browser_page):
     '''))
     page.set_content(compose_html(),wait_until='load')
     wait(page,'partial')
-    assert page.locator('#fontStatus').inner_text()=='FONT WGT?'
-    assert 'Regular 400 is missing' in page.locator('#fontStatus').get_attribute('title')
+    assert page.locator('#fontStatus').count() == 0
+    assert 'Regular 400 is missing' in page.evaluate('window.__kciaFontStatus.message')
 
 def test_css_network_failure_status(browser_page):
     page=browser_page
     page.route(KIT,lambda r:r.abort())
     page.set_content(compose_html(),wait_until='load')
     wait(page,'error')
-    assert page.locator('#fontStatus').inner_text()=='FONT CDN!'
-    assert 'CSS could not be downloaded' in page.locator('#fontStatus').get_attribute('title')
+    assert page.locator('#fontStatus').count() == 0
+    assert 'CSS could not be downloaded' in page.evaluate('window.__kciaFontStatus.message')
 
 def test_retry_after_css_network_failure(browser_page):
     page=browser_page
@@ -71,6 +71,6 @@ def test_retry_after_css_network_failure(browser_page):
     page.route(KIT,reply)
     page.set_content(compose_html(),wait_until='load')
     wait(page,'error')
-    page.locator('#fontStatus').click()
+    page.evaluate('window.__kciaRetryFont()')
     wait(page,'active')
     assert calls['n']==2

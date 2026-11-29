@@ -18,7 +18,7 @@ def test_serverless_inline_webview_page():
     assert "connect-src 'none'" in html
     # pywebview generates the JS API dynamically with new Function().
     assert "script-src 'unsafe-inline' 'unsafe-eval'" in html
-    assert "id=\"retryBridge\"" in html
+    assert "id=\"retryBridge\"" not in html
     assert '<link rel="stylesheet"' not in html
     assert 'cdn.jsdelivr.net' not in html
     assert 'fetch(path' not in html

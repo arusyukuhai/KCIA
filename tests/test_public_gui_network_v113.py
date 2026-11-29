@@ -88,7 +88,7 @@ def test_webview_has_no_room_field_or_token_required():
     script=(ROOT/'web/desktop_webview.js').read_text()
     assert 'id="room" type="hidden"' in html
     assert 'id="newRoom"' not in html
-    assert 'id="networkMode"' in html and 'id="connectNetwork"' in html
+    assert 'id="networkMode" type="hidden"' in html and 'id="connectNetwork"' not in html
     assert 'id="joinInvite"' in html and 'id="copyInvite"' in html
     assert 'id="ws"' in html
     assert 'APP_TOKEN' not in html

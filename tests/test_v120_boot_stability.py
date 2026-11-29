@@ -91,7 +91,7 @@ def test_renderer_unresponsive_bridge_does_not_block_clicks():
           window.pywebview={api:new Proxy(window.__rpc,{get(target,key){if(key==='then')return;return target[key]||(async()=>({}));}})};
           window.dispatchEvent(new Event('pywebviewready'));
         }''')
-        page.locator('#bridgeState.online').wait_for(timeout=6000)
+        page.wait_for_function('window.__kciaBridgeReady === true', timeout=6000)
         assert page.locator('#trainReinitEvery').input_value()=='20'
         for tab in ['new','training','models','network','new']:
             start=time.monotonic()

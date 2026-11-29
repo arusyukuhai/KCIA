@@ -90,7 +90,7 @@ def test_chromium_remote_font_stylesheet_from_loopback():
                 raise
             page.wait_for_function('window.__kciaFontStatus?.phase === "active"',timeout=10000)
             assert page.evaluate('location.origin === "http://kcia-ui.test"')
-            assert page.locator('#fontStatus').inner_text()=='FONT ✓'
+            assert page.locator('#fontStatus').count() == 0
             assert 'myriad-pro-cond' in page.evaluate('getComputedStyle(document.body).fontFamily')
             browser.close()
 
