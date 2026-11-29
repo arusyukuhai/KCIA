@@ -7,6 +7,7 @@ receipt are required.  This path is NOT a replacement for an existing member's
 signed history, and does not authorize removal of any predecessor journal.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import hashlib
 import json
@@ -46,10 +47,8 @@ def _durable_receipt(path: Path, payload: bytes) -> None:
             os.fsync(stream.fileno())
         # Existence was checked before staging; this path is only reached by
         # the owner of the root epoch pointer and no remote pathname is used.
-        os.replace(tmp,path)
-        dirfd=os.open(path.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try: os.fsync(dirfd)
-        finally: os.close(dirfd)
+        durable_replace(tmp,path)
+        sync_directory(path.parent)
     finally:
         Path(tmp).unlink(missing_ok=True)
 

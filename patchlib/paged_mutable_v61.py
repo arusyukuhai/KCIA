@@ -9,6 +9,7 @@ All writes must arrive through ContinualElasticEngine's signed update gate.
 The overlay MUST be materialized before legacy snapshot/whole-model export.
 """
 from __future__ import annotations
+from .platform_io import pread, pwrite, offset_gate
 import hashlib
 import math
 from collections import OrderedDict
@@ -45,7 +46,7 @@ class SparsePageStore:
         self.pages=set()
         self.limit_callback=limit_callback
         self.on_fault=on_fault
-        self.fd=os.open(self.path,os.O_RDWR|os.O_CREAT|os.O_EXCL,0o600)
+        self.fd=os.open(self.path,os.O_RDWR|os.O_CREAT|os.O_EXCL|getattr(os,'O_BINARY',0),0o600)
         self.closed=False
         self.poisoned=False
 
@@ -66,7 +67,7 @@ class SparsePageStore:
         if page not in self.pages:
             return self.base.reshape(-1)[a:b].clone()
         length=(b-a)*self.base.element_size()
-        data=os.pread(self.fd,length,a*self.base.element_size())
+        data=pread(self.fd,length,a*self.base.element_size())
         if len(data)!=length:raise LazyWeightError('short COW page read')
         # clone: never allow caller to mutate the returned bytes or original base.
         return torch.frombuffer(bytearray(data),dtype=self.dtype).clone()
@@ -175,7 +176,7 @@ class SparsePageStore:
                     except OSError as exc:
                         import errno
                         if exc.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL):raise
-                if os.pwrite(self.fd,data,offset)!=len(data):
+                if pwrite(self.fd,data,offset)!=len(data):
                     raise LazyWeightError('short COW page write')
                 if page not in self.pages:
                     self.pages.add(page)

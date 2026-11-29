@@ -54,11 +54,11 @@ def ensure_state(args, *, load_model):
     # ".creating" marker made the second window exit immediately, and a crash
     # left a permanent marker. flock is reclaimed by the kernel on process exit.
     # The fixed lock filename must never be deleted (another waiter may hold it).
-    import fcntl
+    from . import platform_lock as fcntl
     lock = path.with_name(path.name + '.creating.lock')
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o600) if hasattr(os, "fchmod") else None
         started = time.monotonic()
         next_report = started
         while True:

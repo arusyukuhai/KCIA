@@ -26,6 +26,7 @@ class DesktopController:
         self.log_handle = None
         self.stop_requested = False
         self.live_eval = None
+        self._windows_stop_file = None
 
     @staticmethod
     def create_manifest(model: str, revision: str, task: str, sources: list,
@@ -302,6 +303,13 @@ class DesktopController:
             # Give the trainer its own process session on POSIX. Closing the
             # WebView/terminal must not SIGHUP a multi-GB checkpoint export.
             launch_options = {}
+            if os.name == 'nt':
+                import uuid
+                if self._windows_stop_file is not None:
+                    self._windows_stop_file.unlink(missing_ok=True)
+                self._windows_stop_file = self.logfile.parent / ('.stop-'+uuid.uuid4().hex)
+                env['KCIA_GUI_STOP_FILE'] = str(self._windows_stop_file)
+                launch_options['creationflags'] = subprocess.CREATE_NO_WINDOW
             env.pop('KCIA_LIVE_EVAL_FD', None)
             if os.name == 'posix' and '--eval-snapshot-request-file' in command:
                 import socket
@@ -337,7 +345,10 @@ class DesktopController:
             # Do not emit repeated TERM signals while one cleanup is already
             # under way. This is idempotent under rapid GUI stop/restart clicks.
             if not self.stop_requested:
-                self.proc.terminate()
+                if os.name == 'nt':
+                    if self._windows_stop_file is None:raise RuntimeError('missing graceful stop channel')
+                    self._windows_stop_file.touch(exist_ok=True)
+                else:self.proc.terminate()
                 self.stop_requested=True
             if wait:
                 try:

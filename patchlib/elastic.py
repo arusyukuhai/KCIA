@@ -157,7 +157,7 @@ class EventJournal:
             except sqlite3.OperationalError:
                 pass  # A new DB may not yet have initialized its meta table.
         try:
-            import fcntl
+            from . import platform_lock as fcntl
             lockfile = Path(str(self.path)+'.train.lock')
             self._lock_fd = os.open(lockfile, os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),0o600)
             resources.callback(os.close, self._lock_fd)
@@ -209,7 +209,7 @@ class EventJournal:
         self.min_free_mib = min_free_mib
         # The trainer holds the exclusive .train.lock for the whole lifetime.
         self.log_path = payload_path(self.path)
-        self._log_fd = os.open(self.log_path, os.O_RDWR | os.O_CREAT |
+        self._log_fd = os.open(self.log_path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0) |
                                getattr(os, 'O_NOFOLLOW', 0), 0o600)
         resources.callback(os.close, self._log_fd)
         self._committed_end = recover_tail(self.db, self._log_fd)

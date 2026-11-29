@@ -11,7 +11,7 @@ consumers. All mutating calls require a user-confirmed, fully stopped KCIA.
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
-import fcntl
+from . import platform_lock as fcntl
 import hashlib
 import json
 import os

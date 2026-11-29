@@ -6,8 +6,9 @@ concurrent stage operations are serialized with a process-safe flock.  A crash
 cannot make a partially hardlinked view look complete.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
-import fcntl
+from . import platform_lock as fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -21,9 +22,7 @@ from .live_epoch_switch_v48 import verify_candidate_files
 
 
 def _sync_dir(path):
-    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|getattr(os,'O_NOFOLLOW',0))
-    try:os.fsync(fd)
-    finally:os.close(fd)
+    sync_directory(path)
 
 
 def _safe_dir(path):

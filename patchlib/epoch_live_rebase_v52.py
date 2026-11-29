@@ -12,6 +12,7 @@ No O(events) Python lists, no SQL OFFSET, no forced worldwide stop-the-world,
 no time-based history deletion. Missing cut events fail closed.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import asyncio
 import hashlib
@@ -302,10 +303,8 @@ class StreamingCertifiedRebase:
         try:
             with os.fdopen(fd,'wb') as writer:
                 writer.write(raw);writer.flush();os.fsync(writer.fileno())
-            os.replace(tmp,path)
-            directory=os.open(path.parent,os.O_DIRECTORY)
-            try:os.fsync(directory)
-            finally:os.close(directory)
+            durable_replace(tmp,path)
+            sync_directory(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
 

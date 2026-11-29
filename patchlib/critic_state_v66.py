@@ -4,6 +4,7 @@ No torch.load/pickle, no model code execution. Critic optimizer and weights are
 kept entirely outside signed peer adapter patches. This is a *local* checkpoint.
 """
 from __future__ import annotations
+from .platform_io import sync_file
 
 import json
 import math
@@ -62,7 +63,7 @@ def save(root,critic,optimizer,*,kind,hidden,identity,steps):
     tensors=_tensors(critic,optimizer)
     try:
         save_file(tensors,str(tmp),metadata=_metadata(kind,hidden,identity,steps))
-        with tmp.open('rb') as f:os.fsync(f.fileno())
+        sync_file(tmp)
         os.replace(tmp,dest)
         fd=os.open(destdir,os.O_RDONLY)
         try:os.fsync(fd)

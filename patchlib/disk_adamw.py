@@ -5,6 +5,7 @@ parameter's moments are staged at a time. Crash-consistent full-step recovery
 is NOT provided (call flush() for a best-effort durable boundary).
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 import hashlib
 import json
 import os
@@ -95,7 +96,7 @@ class DiskAdamW(torch.optim.Optimizer):
                          'steps':{key:int(self.state[p].get('step',0)) for _,p,key in self.entries}})
         with staging.open('w') as f:
             f.write(data);f.flush();os.fsync(f.fileno())
-        os.replace(staging,self.directory/'optimizer.json')
+        durable_replace(staging,self.directory/'optimizer.json')
 
     def clear_moment_maps(self):
         """Release cached mmap references before replacing optimizer files."""
@@ -112,9 +113,7 @@ class DiskAdamW(torch.optim.Optimizer):
         return maps
 
     def _sync_directory(self):
-        fd=os.open(self.directory,os.O_RDONLY | getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(fd)
-        finally:os.close(fd)
+        sync_directory(self.directory)
 
     def _mark_dirty(self):
         # LiveDiskAdamW scratch is never resumed. Its verified immutable
@@ -143,7 +142,7 @@ class DiskAdamW(torch.optim.Optimizer):
         """Flush current mapped moment files and write current step counter."""
         for _,_,key in self.entries:
             for suffix in ('m','v'):
-                with (self.directory/f'{key}.{suffix}.f32').open('rb') as f:os.fsync(f.fileno())
+                sync_file((self.directory/f'{key}.{suffix}.f32'))
         self._manifest(self._description)
 
     @torch.no_grad()

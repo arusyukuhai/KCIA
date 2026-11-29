@@ -10,6 +10,7 @@ This attests a replayable policy distribution, NOT honest random sampling.
 The caller must serialize capture/replay with adapter.lock and all model writes.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 from contextlib import contextmanager
 import hashlib
@@ -220,10 +221,8 @@ class FrozenBaseCAS:
             # produce same canonical bytes (not assumed without validation).
             if path.exists() and path.read_bytes()!=blob:
                 raise PatchError('base CAS concurrent equivocation')
-            os.replace(path_tmp,path)
-            directory_fd=os.open(self.folder,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-            try:os.fsync(directory_fd)
-            finally:os.close(directory_fd)
+            durable_replace(path_tmp,path)
+            sync_directory(self.folder)
             return path
         finally:path_tmp.unlink(missing_ok=True)
 

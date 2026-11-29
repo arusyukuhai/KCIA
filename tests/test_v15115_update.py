@@ -1,0 +1,102 @@
+import base64
+import json
+from pathlib import Path
+import sys
+import os
+import subprocess
+import zipfile
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import kcia_update as u
+
+
+@pytest.fixture
+def release(tmp_path):
+    key=Ed25519PrivateKey.generate()
+    config={'manifest_url':'https://example.test/manifest.json','public_key':base64.b64encode(key.public_key().public_bytes_raw()).decode()}
+    archive=tmp_path/'test.zip'
+    def make(extra=None,ver='151.16'):
+        with zipfile.ZipFile(archive,'w') as z:
+            for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items(): z.writestr(name,content)
+        p={'schema':1,'version':ver,'url':'https://example.test/release.zip','sha256':u.file_hash(archive),'size':archive.stat().st_size}
+        return p,json.dumps({'payload':p,'signature':base64.b64encode(key.sign(u.canonical(p))).decode()}).encode()
+    return config,archive,make
+
+
+def fake_fetch(archive,raw):
+    def f(url,limit,target=None):
+        if target is None:return raw
+        target.write_bytes(archive.read_bytes())
+    return f
+
+
+def test_stage_and_bootstrap(tmp_path,release,monkeypatch):
+    config,archive,make=release;p,raw=make();root=tmp_path/'data';root.mkdir()
+    history=root/'history';history.write_text('unchanged')
+    assert u.check(root,config=config,downloader=fake_fetch(archive,raw))['state']=='ready'
+    d=u.cached(u.cache_dir(root),config,u.VERSION)[0][1];u.validate_installed(d,p)
+    monkeypatch.setattr(u,'load_config',lambda:config)
+    monkeypatch.delenv('KCIA_UPDATE_CHILD',raising=False)
+    calls=[];monkeypatch.setattr(u.os,'execve',lambda *a:calls.append(a))
+    if os.name=='nt':
+        monkeypatch.setattr(subprocess,'call',lambda cmd,**kw:(calls.append((cmd[0],cmd,kw['env'])) or 0))
+        with pytest.raises(SystemExit):u.bootstrap(root)
+    else:u.bootstrap(root)
+    assert len(calls)==1 and calls[0][1][1]==str(d/'app'/'kcia.py')
+    assert calls[0][2]['KCIA_DATA_DIR']==str(root) and history.read_text()=='unchanged'
+    monkeypatch.setenv('KCIA_UPDATE_CHILD','1');u.bootstrap(root);assert len(calls)==1
+
+
+def test_bad_signature(tmp_path,release):
+    config,archive,make=release;p,raw=make();env=json.loads(raw);env['payload']['version']='999.1'
+    with pytest.raises(Exception):u.check(tmp_path,config=config,downloader=fake_fetch(archive,json.dumps(env).encode()))
+    assert not u.cached(u.cache_dir(tmp_path),config,u.VERSION)
+
+
+def test_hash_failure(tmp_path,release):
+    config,archive,make=release;p,raw=make();archive.write_bytes(b'corrupted')
+    with pytest.raises(ValueError,match='SHA-256'):u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    assert not list(u.cache_dir(tmp_path).iterdir())
+
+
+@pytest.mark.parametrize('name',['../evil.py','patchlib/../../evil.py','patchlib/.git/evil','patchlib/.kcia-gui/x','patchlib/CON.py','patchlib/x.pem','/absolute.py','patchlib\\evil.py'])
+def test_unsafe_paths(tmp_path,release,name):
+    config,archive,make=release;p,raw=make({name:'x'})
+    with pytest.raises(ValueError):u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    assert not list(u.cache_dir(tmp_path).iterdir())
+
+
+def test_old_and_disabled(tmp_path,release,monkeypatch):
+    config,archive,make=release;p,raw=make(ver='151.14')
+    assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['state']=='current'
+    monkeypatch.setenv('KCIA_AUTO_UPDATE','0');assert u.load_config() is None
+
+
+def test_modified_source_not_launched(tmp_path,release,monkeypatch):
+    config,archive,make=release;p,raw=make();u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    d=u.cached(u.cache_dir(tmp_path),config,u.VERSION)[0][1];(d/'app'/'kcia.py').write_text('modified')
+    with pytest.raises(ValueError,match='modified'):u.validate_installed(d,p)
+    monkeypatch.setattr(u,'load_config',lambda:config);monkeypatch.delenv('KCIA_UPDATE_CHILD',raising=False)
+    monkeypatch.setattr(u.os,'execve',lambda *a:pytest.fail('invalid release started'));u.bootstrap(tmp_path)
+
+
+def test_existing_newer_release_not_replaced(tmp_path,release):
+    config,archive,make=release;p,raw=make(ver='151.20');u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    p,raw=make(ver='151.16');assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['version']=='151.20'
+
+
+def test_mismatched_archive_version(tmp_path,release):
+    config,archive,make=release;p,raw=make({'kcia_update.py':"VERSION='151.99'"})
+    with pytest.raises(ValueError,match='version differs'):u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+
+
+def test_https_only():
+    for url in ['http://example.test','file:///tmp/x','https://a:b@example.test/','https://example.test/#x']:
+        with pytest.raises(ValueError):u.https(url)
+
+
+def test_unsigned_extra_rejected(tmp_path,release):
+    config,archive,make=release;p,raw=make();u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    d=u.cached(u.cache_dir(tmp_path),config,u.VERSION)[0][1];(d/'app'/'patchlib'/'extra.py').write_text('pass')
+    with pytest.raises(ValueError,match='unexpected executable'):u.validate_installed(d,p)

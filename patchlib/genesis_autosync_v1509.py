@@ -6,6 +6,7 @@ hashes authenticate the transferred .fstate.  Old, nonempty journals are never
 modified, replayed under another root, or automatically migrated.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import base64
 import binascii
@@ -213,11 +214,9 @@ def _write_atomic_json(path:Path, value:dict):
     try:
         with os.fdopen(fd,'wb') as fp:
             fp.write(raw);fp.flush();os.fsync(fp.fileno())
-        os.replace(tmp,path)
+        durable_replace(tmp,path)
         if hasattr(os,'O_DIRECTORY'):
-            directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-            try:os.fsync(directory)
-            finally:os.close(directory)
+            sync_directory(path.parent)
     finally:tmp.unlink(missing_ok=True)
 
 
@@ -252,7 +251,7 @@ def promote_received(args, downloaded:AutoGenesisReceived) -> dict:
                 out.flush();os.fsync(out.fileno())
             if sha256_file(tmp)!=p['file_sha256']:
                 raise PatchError('Genesis copy corrupted before commit')
-            os.replace(tmp,canonical)
+            durable_replace(tmp,canonical)
         finally:tmp.unlink(missing_ok=True)
     new_journal=current.with_name(current.name+'.genesis-'+p['genesis'][:20]+'.sqlite3')
     if not empty_unready_journal(new_journal):

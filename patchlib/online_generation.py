@@ -8,6 +8,7 @@ no Byzantine committee; unique durable voting identity; content-verified
 snapshots; one vote per height/parent; no remote Python execution.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import hashlib
 import json
@@ -297,10 +298,8 @@ def atomic_publish_certificate(path:Path, certificate:dict) -> None:
     try:
         with os.fdopen(fd,'wb') as out:
             out.write(raw);out.flush();os.fsync(out.fileno())
-        os.replace(tmp,path)
-        dfd=os.open(path.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(dfd)
-        finally:os.close(dfd)
+        durable_replace(tmp,path)
+        sync_directory(path.parent)
     finally:Path(tmp).unlink(missing_ok=True)
 
 
@@ -436,7 +435,7 @@ def retire_adopted_offline_journal(*, ledger:GenerationLedger,
     Never remove a current v1 journal, nor drop events past the signed cut.
     This is NOT a network-wide concurrent compaction method.
     """
-    import fcntl
+    from . import platform_lock as fcntl
     old=Path(old_journal);new=Path(new_journal)
     if old.is_symlink() or new.is_symlink():raise PatchError('unsafe symlink journal')
     old=old.resolve();new=new.resolve()

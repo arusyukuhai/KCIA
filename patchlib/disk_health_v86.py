@@ -212,7 +212,7 @@ def reclaim(journal_path):
     Obtain EventJournal's exclusive .train.lock first; even the preview/report
     may run concurrently, but reclaim MUST NOT race active trainer/network IO.
     """
-    import fcntl
+    from . import platform_lock as fcntl
     journal = Path(journal_path).expanduser().absolute()
     lock_path=Path(str(journal)+'.train.lock')
     if lock_path.is_symlink() or journal.is_symlink() or journal.parent.is_symlink():

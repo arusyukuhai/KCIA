@@ -106,7 +106,7 @@ def _assert_inactive(gui: Path):
             if app_lock.exists() or app_lock.is_symlink():
                 if app_lock.is_symlink():
                     raise RuntimeError(f'unsafe symbolic link in GUI lock: {app_lock}')
-                import fcntl
+                from . import platform_lock as fcntl
                 fd = os.open(app_lock, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -116,7 +116,7 @@ def _assert_inactive(gui: Path):
                 locks.append(fd)
             rooms = gui / 'rooms'
             if rooms.is_dir() and not rooms.is_symlink():
-                import fcntl  # Only available on POSIX (GUI peer-lock platform).
+                from . import platform_lock as fcntl  # Only available on POSIX (GUI peer-lock platform).
                 for parent, dirs, files in os.walk(rooms, followlinks=False):
                     dirs[:] = [d for d in dirs if not (Path(parent) / d).is_symlink()]
                     for name in files:

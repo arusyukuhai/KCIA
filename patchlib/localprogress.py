@@ -6,6 +6,7 @@ only when its recorded journal tip still matches. A crash cannot roll a newer
 journal back to stale adapter factors.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 
 import json
 import os
@@ -94,13 +95,11 @@ def write_working_capture(captured):
             # Immutable reflinks are checksummed off the trainer/optimizer lock.
             disk_optimizer.finalize_moments(meta['disk_optimizer'],target.parent)
         save_file(tensors,str(name),metadata={'kcia':json.dumps(meta,sort_keys=True)})
-        with name.open('rb') as fh: os.fsync(fh.fileno())
-        os.replace(name,target)
+        sync_file(name)
+        durable_replace(name,target)
         published=True
         # Atomic rename alone is not a power-loss durable publication.
-        dfd=os.open(target.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
+        sync_directory(target.parent)
         # Reuse the startup collector's strict names and current pointer.
         # The caller serializes all working saves under the journal ownership.
         from .disk_health_v86 import cleanup_working_orphans

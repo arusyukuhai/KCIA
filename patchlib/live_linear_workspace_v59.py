@@ -5,7 +5,7 @@ Crash leftovers are reclaimed under non-blocking file locks. Only locations
 created by this allocator (scratch-*) are eligible for automatic deletion.
 """
 from __future__ import annotations
-import fcntl
+from . import platform_lock as fcntl
 import os
 import re
 import stat

@@ -8,6 +8,7 @@ but NOT a strict zero-pause/300B exporter. Receipt verifies the pinned honest
 producer's assertion (CFT), not a Byzantine proof of model computation.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 import hashlib
 import json
 import os
@@ -118,12 +119,10 @@ def export_at_step_boundary(*, journal, model, adapter, store, incoming, room, e
         for digest in shard_map(meta):
             shard=_blob_path(store,digest)
             if shard.is_symlink():raise PatchError('unsafe export shard symlink')
-            with shard.open('rb') as fp:os.fsync(fp.fileno())
+            sync_file(shard)
             directories.add(shard.parent)
         for directory in directories:
-            fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
-            try:os.fsync(fd)
-            finally:os.close(fd)
+            sync_directory(directory)
         # A full indexed cut is checked again after export, preventing any
         # accidentally unfenced DB mutation from silently becoming certified.
         if frozen is None:
@@ -148,11 +147,9 @@ def export_at_step_boundary(*, journal, model, adapter, store, incoming, room, e
         else:
             # fsync manifest and enclosing directory before signing receipt;
             # export_state_sharded uses atomic rename but does not fsync itself.
-            with temp.open('rb') as fp:os.fsync(fp.fileno())
-            os.replace(temp,published)
-            dfd=os.open(incoming,os.O_RDONLY|os.O_DIRECTORY)
-            try:os.fsync(dfd)
-            finally:os.close(dfd)
+            sync_file(temp)
+            durable_replace(temp,published)
+            sync_directory(incoming)
         receipt=_sign({'protocol':RECEIPT_PROTOCOL,'room':room,'epoch':epoch,
              'proposal':_digest(p),'manifest':manifest_hash,
              'inventory':inventory,'frontier_digest':p['frontier_digest']},peer,signer)

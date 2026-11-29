@@ -8,7 +8,7 @@ claim that all third-party programs coordinate with this protocol.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
+from . import platform_lock as fcntl
 import json
 import os
 from pathlib import Path
@@ -280,7 +280,11 @@ def _compatible_active_peers(room):
         if (val.get('version')!=15058 or type(val.get('pid')) is not int or
                 val['pid']<=0 or val.get('journal')!=str(base)):
             raise PatchError('invalid active GC trainer capability')
-        try:os.kill(val['pid'],0)
+        try:
+            if os.name=='nt':
+                import psutil
+                if not psutil.pid_exists(val['pid']):raise ProcessLookupError(val['pid'])
+            else:os.kill(val['pid'],0)
         except ProcessLookupError as exc:
             raise PatchError('stale active GC trainer capability') from exc
         except PermissionError:
@@ -300,6 +304,8 @@ def sweep(journal, *, dry_run=False, min_age_seconds=_DEFAULT_AGE,
     active v150.56/legacy trainer causes a fail-closed refusal. Explicit
     external/uncoordinated consumers are not supported by this GC protocol.
     """
+    if os.name=='nt' and not dry_run:
+        return {'status':'unsupported','files':0,'freed_estimate':0,'reason':'Windows online GC crash durability is not yet validated'}
     if (type(min_age_seconds) is not int or min_age_seconds<3600 or
             type(max_files) is not int or not 1<=max_files<=512 or
             type(max_bytes) is not int or not MIB<=max_bytes<=512*MIB):

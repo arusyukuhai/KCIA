@@ -12,7 +12,7 @@ import secrets
 from pathlib import Path
 
 try:
-    import fcntl
+    from . import platform_lock as fcntl
 except ImportError:  # POSIX/macOS only; fail closed instead of identity collisions.
     fcntl = None
 
@@ -34,7 +34,7 @@ def _acquire(lock_path: Path):
         raise RuntimeError('GUI multi-peer profiles require POSIX flock; unsupported on this system')
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o600) if hasattr(os, "fchmod") else None
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd
     except OSError as e:

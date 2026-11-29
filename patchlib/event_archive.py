@@ -6,6 +6,7 @@ Unindexed tail frames are discarded at the next exclusive journal open. An
 indexed but damaged/missing frame is always fatal; never silently skip events.
 """
 from __future__ import annotations
+from .platform_io import pread, pwrite, offset_gate
 
 import hashlib
 import os
@@ -25,23 +26,24 @@ def payload_path(db_path: Path) -> Path:
 def append_frame(fd: int, wire: bytes, *, durable: bool = True,
                  digest: bytes | None = None) -> tuple[int, int]:
     """Append a complete, checksummed frame and sync before returning."""
-    start = os.lseek(fd, 0, os.SEEK_END)
-    if digest is None:
-        digest = hashlib.sha256(wire).digest()
-    elif len(digest) != 32:
-        raise ValueError('archive digest must have 32 bytes')
-    # Avoid allocating/copying a second giant wire object just to prefix it.
-    head = HEADER.pack(MAGIC, len(wire), digest)
-    for chunk in (head, wire):
-        view = memoryview(chunk)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError('append-only archive could not write data')
-            view = view[written:]
-    if durable:
-        os.fsync(fd)
-    return start, HEADER.size + len(wire)
+    with offset_gate():
+        start = os.lseek(fd, 0, os.SEEK_END)
+        if digest is None:
+            digest = hashlib.sha256(wire).digest()
+        elif len(digest) != 32:
+            raise ValueError('archive digest must have 32 bytes')
+        # Avoid allocating/copying a second giant wire object just to prefix it.
+        head = HEADER.pack(MAGIC, len(wire), digest)
+        for chunk in (head, wire):
+            view = memoryview(chunk)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('append-only archive could not write data')
+                view = view[written:]
+        if durable:
+            os.fsync(fd)
+        return start, HEADER.size + len(wire)
 
 
 def _checked_header(fd: int, offset: int, frame_len: int, wire_len: int,
@@ -49,7 +51,7 @@ def _checked_header(fd: int, offset: int, frame_len: int, wire_len: int,
     if (offset is None or offset < 0 or frame_len != HEADER.size + wire_len or
             wire_len < 0 or frame_len < HEADER.size):
         raise PatchError('invalid indexed event archive range')
-    header = os.pread(fd, HEADER.size, offset)
+    header = pread(fd, HEADER.size, offset)
     if len(header) != HEADER.size:
         raise PatchError('committed event archive frame is missing')
     magic, n, sha = HEADER.unpack(header)
@@ -62,7 +64,7 @@ def _payload_chunks(fd: int, offset: int, wire_len: int):
     remaining = wire_len
     cursor = offset + HEADER.size
     while remaining:
-        chunk = os.pread(fd, min(4 * 1024 * 1024, remaining), cursor)
+        chunk = pread(fd, min(4 * 1024 * 1024, remaining), cursor)
         if not chunk:
             raise PatchError('committed event archive payload is truncated')
         cursor += len(chunk)
@@ -88,7 +90,7 @@ def read_frame(fd: int, offset: int, frame_len: int, wire_len: int,
     # of the payload in a list of chunks. Short reads remain valid on POSIX.
     # Keep the old bounded chunk path for very large or short reads.
     if wire_len <= 128 * 1024 * 1024 and os.fstat(fd).st_size >= offset + frame_len:
-        wire = os.pread(fd, wire_len, offset + HEADER.size)
+        wire = pread(fd, wire_len, offset + HEADER.size)
         if len(wire) != wire_len:
             del wire
             wire = b''.join(_payload_chunks(fd, offset, wire_len))
@@ -112,7 +114,7 @@ def read_stored_wire(db_path: Path, wire: bytes, offset: int | None,
         return data
     path = payload_path(db_path)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
     except OSError as exc:
         raise PatchError('committed event archive is missing') from exc
     try:

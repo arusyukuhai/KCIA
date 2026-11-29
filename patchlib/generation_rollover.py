@@ -6,11 +6,12 @@ bound to a verified complete checkpoint.  The old room must be quiescent; peers
 must explicitly join the *same* new room/checkpoint. Never implicitly delete.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import argparse
 import base64
 from contextlib import contextmanager
-import fcntl
+from . import platform_lock as fcntl
 import hashlib
 import json
 import os
@@ -49,10 +50,8 @@ def _atomic_json(path: Path, value):
     try:
         with os.fdopen(fd, 'wb') as out:
             out.write(raw); out.flush(); os.fsync(out.fileno())
-        os.replace(name, path)
-        dirfd = os.open(path.parent, os.O_DIRECTORY)
-        try: os.fsync(dirfd)
-        finally: os.close(dirfd)
+        durable_replace(name, path)
+        sync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -192,7 +191,7 @@ def prepare(*, journal: Path, checkpoint: Path, store: Path, room_manifest: Path
                 '   Do not reconnect an old-genesis peer to the new room.\n'
                 'NOTE: v1 cannot coordinate automatic rolling epochs or Byzantine quorum safely.\n',
                 encoding='utf-8')
-            os.replace(staging,destination)
+            durable_replace(staging,destination)
             return info
         except BaseException:
             shutil.rmtree(staging,ignore_errors=True)

@@ -7,6 +7,7 @@ new genesis would corrupt training. A caller supplies a trusted runtime hook
 that returns durable proof of new-generation ingestion for EVERY such event.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import hashlib
 import json
@@ -169,7 +170,8 @@ class OnlineAdoptionStore:
         touching archived payloads. A crash partway through deletion may be
         safely retried without recreating an old empty genesis journal.
         """
-        import fcntl
+        if os.name=='nt':return False  # preserve old journals on Windows Alpha
+        from . import platform_lock as fcntl
         path=Path(old_journal)
         if path.is_symlink():raise PatchError('refusing symlink journal')
         row=self.db.execute('SELECT state,new_journal,checkpoint FROM epochs WHERE epoch=?',(epoch,)).fetchone()
@@ -237,16 +239,12 @@ class OnlineAdoptionStore:
                 finally:
                     # fdopen owns tfd if successful.
                     pass
-                dirfd=os.open(tombstone.parent,os.O_DIRECTORY)
-                try:os.fsync(dirfd)
-                finally:os.close(dirfd)
+                sync_directory(tombstone.parent)
             for target in [Path(str(path)+'.fplog'),path,
                            Path(str(path)+'-wal'),Path(str(path)+'-shm')]:
                 if target.is_symlink():raise PatchError('unsafe archive symlink')
                 target.unlink(missing_ok=True)
-            dirfd=os.open(path.parent,os.O_DIRECTORY)
-            try:os.fsync(dirfd)
-            finally:os.close(dirfd)
+            sync_directory(path.parent)
             # The old *private* materialized base is not a network history
             # authority. After an authenticated, suffix-free generation GC,
             # reclaim its shards and obsolete local optimizer snapshots too.
@@ -267,9 +265,7 @@ class OnlineAdoptionStore:
                     raise PatchError('unsafe retired disk optimizer snapshot symlink')
                 if target.is_dir():
                     shutil.rmtree(target)
-            dirfd=os.open(path.parent,os.O_DIRECTORY)
-            try:os.fsync(dirfd)
-            finally:os.close(dirfd)
+            sync_directory(path.parent)
             with self.db:
                 self.db.execute("UPDATE epochs SET state='collected' WHERE epoch=?",(epoch,))
             return True

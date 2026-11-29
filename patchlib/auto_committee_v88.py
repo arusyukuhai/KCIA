@@ -10,6 +10,7 @@ The owner's solo authority is explicit and remains solo until a separately
 certified membership-reconfiguration protocol exists.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import base64
 import hashlib
@@ -148,11 +149,9 @@ def _atomic_write(path, raw):
     try:
         with os.fdopen(fd, 'wb') as fp:
             fp.write(raw); fp.flush(); os.fsync(fp.fileno())
-        os.replace(tmp, path)
+        durable_replace(tmp, path)
         if hasattr(os, 'O_DIRECTORY'):
-            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try: os.fsync(dfd)
-            finally: os.close(dfd)
+            sync_directory(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 

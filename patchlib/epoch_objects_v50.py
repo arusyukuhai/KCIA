@@ -6,6 +6,7 @@ for checkpoints only: it MUST NOT collect event journals or carry archives.
 It is independent of torch so crash/quota/transfer tests need no accelerator.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import asyncio
 import hashlib
@@ -30,11 +31,7 @@ def digest_ok(value):
 
 
 def fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_directory(path)
 
 
 class EpochObjectStore:
@@ -47,7 +44,7 @@ class EpochObjectStore:
     """
     def __init__(self, root, *, quota_bytes=8*1024**3, max_objects=100_000,
                  max_object_bytes=64*1024**2, metadata_bytes=64*1024**2):
-        import fcntl
+        from . import platform_lock as fcntl
         for n in (quota_bytes, max_objects, max_object_bytes, metadata_bytes):
             if type(n) is not int or n <= 0:
                 raise ValueError('positive integer cache limits required')
@@ -165,7 +162,7 @@ class EpochObjectStore:
             # download with no remaining range to request.
             if received == size and part.exists():
                 if self._hash_file(part) == digest:
-                    os.replace(part, final)
+                    durable_replace(part, final)
                     fsync_dir(final.parent)
                     fsync_dir(part.parent)
                     with self.db:
@@ -278,7 +275,7 @@ class EpochObjectStore:
                     self.db.execute('UPDATE objects SET received=0 WHERE digest=?', (digest,))
                 raise CacheError('downloaded checkpoint object hash mismatch')
             target = self._path(digest)
-            os.replace(path, target)
+            durable_replace(path, target)
             fsync_dir(target.parent)
             fsync_dir(path.parent)
             with self.db:

@@ -8,6 +8,7 @@ append but before the next materialization replays just that signed suffix.
 Never accept snapshots from the network or use them as consensus authority.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 
 import hashlib
 import json
@@ -38,9 +39,7 @@ def _sha(path):
 
 
 def _sync_parent(path):
-    fd = os.open(Path(path).parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-    try: os.fsync(fd)
-    finally: os.close(fd)
+    sync_directory(Path(path).parent)
 
 
 def _atomic(path, data):
@@ -52,7 +51,7 @@ def _atomic(path, data):
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(name, path)
+        durable_replace(name, path)
         _sync_parent(path)
     finally:
         name.unlink(missing_ok=True)
@@ -231,10 +230,10 @@ def save(journal, engine, *, max_state_bytes, shard_bytes=4 * 1024**2,
         # The writer is synchronous; no reason to retain the CPU snapshot
         # during the much larger committed-base export.
         del tensors
-        with name.open('rb') as fh: os.fsync(fh.fileno())
+        sync_file(name)
         factor_hash = _sha(name)
         factor_path = _factor_path(root, factor_hash)
-        os.replace(name, factor_path)
+        durable_replace(name, factor_path)
         _sync_parent(factor_path)
     finally:
         name.unlink(missing_ok=True)
@@ -249,7 +248,7 @@ def save(journal, engine, *, max_state_bytes, shard_bytes=4 * 1024**2,
             committed_base_only=True)
         manifest_hash = _sha(temp_manifest)
         manifest_path = _manifest_path(root, manifest_hash)
-        os.replace(temp_manifest, manifest_path)
+        durable_replace(temp_manifest, manifest_path)
         _sync_parent(manifest_path)
     except BaseException:
         # A failed optional export must not leave orphaned shard gigabytes

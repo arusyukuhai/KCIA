@@ -19,6 +19,13 @@ All legacy CLI commands remain available through python -m patchlib.cli.
 """
 if __name__ == '__main__':
     import sys
+    if len(sys.argv) == 1 or sys.argv[1] == '--gui-safe':
+        from kcia_update import bootstrap
+        from patchlib.storage_location import choose_data_root
+        bootstrap(choose_data_root())
+    if len(sys.argv) > 1 and sys.argv[1] == 'update':
+        from kcia_update import cli
+        raise SystemExit(cli(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in (
             'epoch-delta-candidate-verify','epoch-delta-candidate-hydrate',
             'epoch-delta-candidate-reclaim'):

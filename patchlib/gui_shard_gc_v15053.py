@@ -16,6 +16,7 @@ Concurrent GUI EVAL processes may not honor .train.lock. Mutating modes must
 only run after shutting down all KCIA GUI and background worker processes.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 from contextlib import contextmanager
 import hashlib
@@ -53,9 +54,7 @@ def _safe_root(path, name):
 
 def _fsync_dir(directory):
     try:
-        fd=os.open(directory, os.O_RDONLY|getattr(os, 'O_DIRECTORY', 0))
-        try:os.fsync(fd)
-        finally:os.close(fd)
+        sync_directory(directory)
     except OSError:
         # Some volumes do not permit syncing directories. File fsyncs and
         # explicit quarantine restoration still protect crash recovery.
@@ -81,7 +80,7 @@ def _replace_state(path, state):
     temp=path.with_name('.new-state-'+secrets.token_hex(8))
     _atomic_json(temp, {'state':state,'updated_at':int(time.time())})
     try:
-        os.replace(temp,path)
+        durable_replace(temp,path)
         _fsync_dir(path.parent)
     finally:
         temp.unlink(missing_ok=True)

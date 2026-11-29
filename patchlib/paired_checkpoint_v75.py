@@ -7,6 +7,7 @@ Disk-backed actor optimizers and non-AdamW actor optimizers are deliberately
 excluded until their moments can be captured with equivalent guarantees.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 import asyncio
 import hashlib
 import json
@@ -130,11 +131,9 @@ def write(captured):
                       action='optional paired optimizer checkpoint')
         metadata['tensor_sha256']=_tensor_digest(tensors)
         save_file(tensors,str(tmp),metadata={'paired':json.dumps(metadata,sort_keys=True,separators=(',',':'))})
-        with tmp.open('rb') as f:os.fsync(f.fileno())
-        os.replace(tmp,target)
-        dfd=os.open(target.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(dfd)
-        finally:os.close(dfd)
+        sync_file(tmp)
+        durable_replace(tmp,target)
+        sync_directory(target.parent)
     finally:tmp.unlink(missing_ok=True)
     return target
 

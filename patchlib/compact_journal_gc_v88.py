@@ -9,6 +9,7 @@ before any unlink, so a power loss during GC cannot trick restart into opening
 an empty old writer. This module does not delete current-genesis history.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import hashlib
 from contextlib import contextmanager
@@ -141,10 +142,8 @@ def _fsync_marker(path, raw):
     try:
         with os.fdopen(fd,'wb') as fh:
             fh.write(raw);fh.flush();os.fsync(fh.fileno())
-        os.replace(tmp,path)
-        directory=os.open(path.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(directory)
-        finally:os.close(directory)
+        durable_replace(tmp,path)
+        sync_directory(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -189,11 +188,12 @@ def collect_certified_compact_source(boot, *, active_pointer, verify_payloads=Tr
     ``boot`` MUST come from resolve_certified_boot() using the verified quorum
     ledger, not from an arbitrary network claim. Returns False if already gone.
     """
+    if os.name=='nt':return False  # preserve source until Windows crash recovery is validated
     old=Path(boot.source_path)
     carry=Path(boot.carry_path)
     tomb=Path(str(old)+'.retired.json')
     _certified_snapshot(boot,active_pointer)
-    import fcntl
+    from . import platform_lock as fcntl
     lock_file=Path(str(old)+'.train.lock')
     if lock_file.is_symlink():raise PatchError('unsafe old writer lock')
     fd=os.open(lock_file,os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),0o600)
@@ -242,9 +242,7 @@ def collect_certified_compact_source(boot, *, active_pointer, verify_payloads=Tr
         # Any process crash halfway through unlink is recoverable.
         for name in (payload_path(old),old,Path(str(old)+'-wal'),Path(str(old)+'-shm')):
             _safe_unlink(name)
-        directory=os.open(old.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(directory)
-        finally:os.close(directory)
+        sync_directory(old.parent)
         # Private local fast-resume cache refers to the retired writer only.
         # It can never authenticate another generation's model or events.
         cache=Path(str(old)+'.fast-resume')

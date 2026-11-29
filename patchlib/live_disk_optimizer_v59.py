@@ -6,9 +6,10 @@ mutable mmap moment files. An optimizer scratch directory is expendable:
 recovery trusts ONLY the journal-tip-bound, hash-checked working snapshot.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 
 import errno
-import fcntl
+from . import platform_lock as fcntl
 import hashlib
 import os
 import re
@@ -27,9 +28,7 @@ CHUNK = 4 * 1024 * 1024
 
 
 def _sync_dir(path):
-    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-    try: os.fsync(fd)
-    finally: os.close(fd)
+    sync_directory(path)
 
 
 def _mac_clonefile(src: Path, dst: Path) -> bool:
@@ -66,7 +65,7 @@ def _mac_clonefile(src: Path, dst: Path) -> bool:
 def _copy_immutable(src: Path, dst: Path):
     """Reflink, NOT hardlink; destination keeps original bytes after next step."""
     if _mac_clonefile(src, dst):
-        with dst.open('rb') as cloned: os.fsync(cloned.fileno())
+        sync_file(dst)
         return
     with src.open('rb') as inp, dst.open('xb') as out:
         try:
@@ -290,7 +289,7 @@ class LiveDiskAdamW(DiskAdamW):
                     or f.is_symlink() or not f.is_file() or f.stat().st_size != expected_sizes[item['file']]
                     or _hash(f) != item.get('sha256')):
                 raise PatchError('damaged optimizer snapshot; refusing partial restore')
-        # os.replace() swaps the inode: cached mmap tensors would otherwise
+        # durable_replace() swaps the inode: cached mmap tensors would otherwise
         # continue updating the OLD optimizer files after a restore.
         try:
             self.clear_moment_maps()
@@ -299,7 +298,7 @@ class LiveDiskAdamW(DiskAdamW):
                 tmp = self.directory / (item['file'] + '.' + uuid.uuid4().hex + '.tmp')
                 try:
                     _copy_immutable(source / item['file'],tmp)
-                    os.replace(tmp,dst)
+                    durable_replace(tmp,dst)
                 finally:tmp.unlink(missing_ok=True)
             for _,p,key in self.entries:
                 step = meta['steps'][key]

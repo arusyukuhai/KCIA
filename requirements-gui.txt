@@ -4,3 +4,6 @@ pywebview>=6.1,<7
 
 # Trainer resource headroom monitoring (v144)
 psutil>=5.9,<8
+
+# Ed25519 verification for signed desktop releases
+cryptography>=43

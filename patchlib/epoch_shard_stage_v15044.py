@@ -6,11 +6,12 @@ verified object namespace. The certified checkpoint stays in the existing
 v1 manifest format and must still pass the usual full verification and vote.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace, sync_file
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 try:
-    import fcntl
+    from . import platform_lock as fcntl
 except ImportError:  # Windows desktop Python
     fcntl = None
 import hashlib
@@ -201,7 +202,7 @@ class CertifiedShardStage:
             mode=source.lstat().st_mode
             if not stat.S_ISREG(mode) or source.stat().st_size!=size:
                 raise PatchError('staged shard changed before promotion')
-            with source.open('rb') as fp:os.fsync(fp.fileno())
+            sync_file(source)
         fsynced=set()
         for digest, size in self._staged.items():
             source=_blob_path(self.path,digest)
@@ -216,9 +217,7 @@ class CertifiedShardStage:
                     raise PatchError('colliding corrupt compact destination')
             fsynced.add(dest.parent)
         for parent in fsynced:
-            fd=os.open(parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-            try:os.fsync(fd)
-            finally:os.close(fd)
+            sync_directory(parent)
         self._promoted=True
 
     def __exit__(self,*exc):

@@ -41,6 +41,8 @@ class KCIABridge:
         self._window_worker_guard = threading.Lock()
         self._pending_full_reset = None
         self._reset_preview = None
+        from kcia_update import UpdateMonitor
+        self._updater = UpdateMonitor(self._controller.workdir)
 
     def bind_window(self, window):
         """Bind exactly the window that owns this bridge (not webview.windows[0])."""
@@ -132,6 +134,12 @@ class KCIABridge:
             self._controller.arm_full_reset()
             self._pending_full_reset = current[1]
             return {'scheduled':True,'message':'Close KCIA to erase its local data'}
+
+    def update_check(self, _payload=None):
+        return self._updater.request()
+
+    def update_status(self, _payload=None):
+        return self._updater.status()
 
     def ping(self, _payload=None):
         return {'ok': True, 'backend': 'KCIA Python', 'python': sys.executable}
@@ -449,10 +457,7 @@ def compose_html() -> str:
 @contextlib.contextmanager
 def gui_session_lock(workdir: Path):
     """Shared flock so an all-data reset rejects another open v121 GUI."""
-    if os.name != 'posix':
-        yield
-        return
-    import fcntl
+    from . import platform_lock as fcntl
     directory = Path(workdir) / '.kcia-gui'
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / 'app.lock'

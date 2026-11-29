@@ -202,7 +202,7 @@ const routes=Object.freeze({defaults:'defaults',newRoom:'new_room',setNetwork:'c
   mixedSettings:'mixed_settings',peerPtSettings:'peer_pt_settings',peerData:'peer_dataset_settings',savePeerData:'save_peer_datasets',pickMixFile:'pick_training_file',
   mixPinDataset:'pin_mixed_dataset',mixProbeDataset:'probe_mixed_dataset',hubDiscover:'discover_hub_assets',rewardSearch:'search_reward_models',rewardInspect:'inspect_reward_model',device:'device_capabilities',datasets:'search_datasets',inspect:'inspect_dataset',preflightDatasets:'preflight_datasets',preflightTrain:'preflight_training',plan:'recommend_training',code:'register_code',start:'start_training',switch:'switch_training',
   status:'training_status',history:'training_history',pause:'stop_training',resume:'resume_training',disconnect:'disconnect_training',
-  resetPreview:'preview_full_reset',resetRequest:'request_full_reset',
+  updateCheck:'update_check',updateStatus:'update_status',resetPreview:'preview_full_reset',resetRequest:'request_full_reset',
   open:'open_storage',paths:'storage_paths',copy:'copy_logs',saveLog:'save_logs',eval:'evaluate',evalStatus:'eval_status',cancelEval:'cancel_eval',evalCheckpoints:'available_checkpoints',captureSnapshot:'request_eval_snapshot',snapshotStatus:'eval_snapshot_status'});
 let bridgeWait;
 function ready(){return !!window.pywebview?.api&&typeof window.pywebview.api.defaults==='function';}
@@ -228,6 +228,21 @@ async function api(action,payload={}){const name=routes[action];if(!name)throw E
   const ms=(action==='preflightTrain'||action==='preflightDatasets')?30000:(action==='publicModels')?7500:(action==='hubDiscover'||action==='datasets'||action==='inspect'||action==='preflightTrain'||action==='preflightDatasets'||action==='plan'||action==='join'||action==='select'||action==='rewardSearch'||action==='rewardInspect'||action==='mixPinDataset')?16500:(action==='eval'||action==='captureSnapshot'||action==='mixProbeDataset')?45000:action==='switch'?75000:action==='status'?4500:action==='evalStatus'?20000:10000;
   let timer;try{return await Promise.race([invokeRPC(bridge,name,action,payload),new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('RPC timeout: '+action)),ms))]);}finally{clearTimeout(timer);}}
 function safe(title,call){return async (...args)=>{try{return await call(...args);}catch(e){notify(title+': '+String(e.message||e),true);return null;}};}
+// Compact update indicator: no new panel or grid row in TRAINING.
+let updateLastReady='';
+async function refreshUpdate(request=false,manual=false){
+  const button=$('updateCheck');if(!button)return;
+  try{
+    const r=await api(request?'updateCheck':'updateStatus');
+    const prefix='KCIA / v'+r.current;
+    const suffix={checking:' · …',ready:' · UPDATE READY',error:' · UPDATE ERROR',unconfigured:' · WAN',current:' · WAN',idle:' · WAN'}[r.state]||'';
+    button.textContent=prefix+suffix;
+    button.title=r.state==='ready'?'v'+r.version+' — '+(lang==='ja'?'次回起動時に適用':'applies at next launch'):r.state==='unconfigured'?(lang==='ja'?'更新配信元・公開鍵が未設定（または無効）':'Update channel not configured or disabled'):r.message||'更新確認 / Check for updates';
+    if(r.state==='ready'&&r.version!==updateLastReady){updateLastReady=r.version;notify(lang==='ja'?'更新 v'+r.version+' を取得しました。次回起動時に適用します。':'Update v'+r.version+' ready for next launch.');}
+    else if(manual&&r.state==='checking')notify(lang==='ja'?'更新を確認中…':'Checking for updates…');
+  }catch(e){if(manual)notify('Update: '+String(e.message||e),true);}
+}
+$('updateCheck')?.addEventListener('click',()=>void refreshUpdate(true,true));
 function create(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el;}
 // Status polling must not invalidate the whole DOM every 900ms if nothing
 // actually changed. This matters on the embedded Cocoa WebKit renderer.
@@ -1916,6 +1931,9 @@ async function boot(){
    // only request when user actually opens model creation or training.
    if(!bootTimersInstalled){
      bootTimersInstalled=true;
+     void refreshUpdate(true);
+     setInterval(()=>void refreshUpdate(false),15000);
+     setInterval(()=>void refreshUpdate(true),6*60*60*1000);
      setInterval(()=>{if(!document.hidden)void poll();},900);
      setInterval(()=>{if(!document.hidden&&(currentTab==='eval'||queuedEval))void loopEval();},3500);
      setInterval(()=>{if(!document.hidden&&currentTab==='eval')void updateCheckpoints().catch(()=>{});},8000);

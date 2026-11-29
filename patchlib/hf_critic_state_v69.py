@@ -1,5 +1,6 @@
 """Data-only, crash-atomic HF value-head and AdamW state; pinned HF base is reloaded from Hub."""
 from __future__ import annotations
+from .platform_io import sync_file
 import json
 import os
 import secrets
@@ -35,7 +36,7 @@ def save(root,critic,optimizer,*,identity,steps):
     tmp=folder/('.hf-critic-'+secrets.token_hex(10)+'.tmp')
     try:
         save_file(tensors,str(tmp),metadata={'format':'kcia-hf-value-head-v69','identity':_identity(critic,identity),'steps':str(steps)})
-        with tmp.open('rb') as f:os.fsync(f.fileno())
+        sync_file(tmp)
         os.replace(tmp,target)
         d=os.open(folder,os.O_RDONLY)
         try:os.fsync(d)

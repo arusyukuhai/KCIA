@@ -10,6 +10,7 @@ of the active/served full checkpoint.  Callers may only retire redundant full
 objects under the existing separately proven lifecycle/anti-entropy gates.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import hashlib
 import re
@@ -35,17 +36,8 @@ _STAGE_NAME=re.compile(r'^\.cert-delta-building-[A-Za-z0-9_-]{8}$')
 
 
 def _lock_stage(fd, blocking=True):
-    # Cross-process advisory lock with automatic release after power failure.
-    if os.name=='nt':
-        import msvcrt
-        os.lseek(fd,0,os.SEEK_SET)
-        try:msvcrt.locking(fd,msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK,1)
-        except OSError as exc:
-            if not blocking:raise BlockingIOError('delta pack still active') from exc
-            raise
-    else:
-        import fcntl
-        fcntl.flock(fd,fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    from . import platform_lock as fcntl
+    fcntl.flock(fd,fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 def reclaim_abandoned_delta_builds(archive_root, *, max_entries=256):
@@ -111,9 +103,7 @@ def _fsync_dir(path):
     # File-level fsync still runs; POSIX directory durability is explicit.
     if os.name=='nt':
         return
-    fd=os.open(path,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-    try:os.fsync(fd)
-    finally:os.close(fd)
+    sync_directory(path)
 
 
 def _checked_file(path, size_limit):

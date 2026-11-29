@@ -25,10 +25,10 @@ def _exclusive_manifest_lock(lockfile: Path):
     On macOS/Linux the lock belongs to the OS file descriptor and is released
     even if a window crashes. Do not erase this small lock file while running.
     """
-    import fcntl
+    from . import platform_lock as fcntl
     fd = os.open(lockfile, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o600) if hasattr(os, "fchmod") else None
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield

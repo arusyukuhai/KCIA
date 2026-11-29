@@ -8,6 +8,7 @@ an existing v2 quorum vote.  This module deliberately does NOT retire any
 signed journal or switch on P2P transport/generation auto-activation.
 """
 from __future__ import annotations
+from .platform_io import sync_file
 
 import hashlib
 import json
@@ -232,7 +233,7 @@ def export_delta_candidate(*,ledger,journal,model,adapter,parent_manifest,
             with (stage/filename).open('xb') as fp:
                 fp.write(contents_bytes);fp.flush();os.fsync(fp.fileno())
         for sub in (sink.objects,stage):_fsync_dir(sub)
-        with target_manifest.open('rb') as fp:os.fsync(fp.fileno())
+        sync_file(target_manifest)
         os.rename(stage,archive)
         _fsync_dir(archive.parent)
         if frozen is None:

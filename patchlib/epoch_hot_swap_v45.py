@@ -9,6 +9,7 @@ all uncovered old updates, and route new traffic to the new genesis.
 Neither a quorum signature alone nor a success boolean authorizes GC.
 """
 from __future__ import annotations
+from .platform_io import sync_directory, durable_replace
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -58,10 +59,8 @@ def durable_pointer(path: Path, *, epoch: int, genesis: str, checkpoint_hash: st
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, p)
-        dfd = os.open(p.parent, os.O_DIRECTORY)
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
+        durable_replace(temp, p)
+        sync_directory(p.parent)
     finally:
         temp.unlink(missing_ok=True)
 
