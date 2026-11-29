@@ -50,4 +50,4 @@ def build_online_setup(stage, output, installer, slices, version, signed=False):
         sign(output); verify(output)
     if not 0 < output.stat().st_size < 5*1024**2:
         raise RuntimeError('Expected lightweight online installer below 5 MiB')
-    (output.parent/'windows-payload-tag.txt').write_text(tag+'\n', encoding='ascii')
+    (output.parent/'windows-payload-tag.txt').write_text(tag+'\n', encoding='ascii', newline='\n')

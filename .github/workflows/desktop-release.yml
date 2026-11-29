@@ -128,7 +128,8 @@ jobs:
           test -s "dist/KCIA-${version}-windows-x64-setup.exe"
           test -s "dist/KCIA-${version}-macos-arm64.dmg"
           (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
-          test "$(cat dist/windows-payload-tag.txt)" = "$GITHUB_REF_NAME"
+          payload_tag="$(cat dist/windows-payload-tag.txt)"
+          test "${payload_tag%$'\r'}" = "$GITHUB_REF_NAME"
           rm dist/windows-payload-tag.txt
           test -s "dist/KCIA-${version}-windows-x64-runtime.exe"
           compgen -G "dist/KCIA-${version}-windows-x64-runtime-*.bin" >/dev/null
@@ -174,7 +175,8 @@ jobs:
           for bin in "${bins[@]}"; do [[ "$bin" == dist/KCIA-"${version}"-windows-x64-runtime-*.bin ]]; done
           (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
           tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          test "$(cat dist/windows-payload-tag.txt)" = "$tag" || { echo 'Rerun ALL jobs: Windows payload points to another release attempt'; exit 1; }
+          payload_tag="$(cat dist/windows-payload-tag.txt)"
+          test "${payload_tag%$'\r'}" = "$tag" || { echo 'Rerun ALL jobs: Windows payload points to another release attempt'; exit 1; }
           rm dist/windows-payload-tag.txt
           (cd dist && sha256sum -- *.exe *.dmg *.bin > SHA256SUMS.txt)
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
