@@ -28,12 +28,59 @@ class StreamingModelError(RuntimeError):
     pass
 
 
+def _snapshot_file(root: Path, filename: str):
+    # Preserve the logical snapshot name for genesis hashing, but validate
+    # the actual target. HF snapshots deliberately link into repo blobs.
+    import re
+    if (not isinstance(filename, str) or not filename or '\\' in filename
+            or ':' in filename or any(p in ('', '.', '..') for p in filename.split('/'))):
+        raise StreamingModelError('invalid snapshot relative path: '+repr(filename))
+    path = root / filename
+    try:
+        target = path.resolve(strict=True)
+        if not target.is_file():
+            raise StreamingModelError('snapshot entry is not a file: '+filename)
+        if target.is_relative_to(root):
+            return path
+        # Only direct file links inside a canonical HF model snapshot may
+        # leave the revision directory, and only for its own blob store.
+        repo = root.parent.parent
+        if (root.parent.name != 'snapshots' or not repo.name.startswith('models--')
+                or not re.fullmatch(r'[0-9a-fA-F]{40}', root.name)
+                or not path.is_symlink() or not path.parent.resolve().is_relative_to(root)):
+            raise StreamingModelError('safetensors shard path escapes snapshot: '+filename)
+        blobs = repo / 'blobs'
+        link = Path(os.path.abspath(path.parent / os.readlink(path)))
+        if (blobs.resolve(strict=True) != blobs or link.parent != blobs
+                or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', link.name)):
+            raise StreamingModelError('invalid HF snapshot blob link: '+filename)
+        if target == link:
+            return path
+        # Recent Hub clients may deduplicate Xet blobs across repositories.
+        # Permit one more direct link into the cache-wide hash store only.
+        shared = repo.parent / 'blobs'
+        if link.is_symlink() and shared.is_dir() and shared.resolve() == shared:
+            hop = Path(os.path.abspath(link.parent / os.readlink(link)))
+            if hop == target and target.is_relative_to(shared):
+                parts = target.relative_to(shared).parts
+                if (len(parts) == 2 and re.fullmatch(r'[0-9a-fA-F]{2}', parts[0])
+                        and re.fullmatch(r'[0-9a-fA-F]{64}', parts[1])
+                        and parts[1][:2].lower() == parts[0].lower()):
+                    return path
+        raise StreamingModelError('HF blob target escapes permitted cache: '+filename)
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, StreamingModelError):
+            raise
+        raise StreamingModelError('invalid or missing snapshot file: '+filename) from exc
+
+
 def _files(root: Path):
     root = Path(root).expanduser().resolve(strict=True)
     if not root.is_dir():
         raise StreamingModelError('streaming base requires a local snapshot directory')
     index = root / 'model.safetensors.index.json'
     if index.is_file():
+        index = _snapshot_file(root, 'model.safetensors.index.json')
         obj = json.loads(index.read_text(encoding='utf8'))
         weights = obj.get('weight_map')
         if not isinstance(weights, dict) or not weights:
@@ -42,15 +89,13 @@ def _files(root: Path):
         for name, file in weights.items():
             if not isinstance(name, str) or not isinstance(file, str) or not file.endswith('.safetensors'):
                 raise StreamingModelError('invalid safetensors index entry')
-            path = (root / file).resolve(strict=True)
-            if not path.is_relative_to(root) or not path.is_file():
-                raise StreamingModelError('safetensors shard path escapes snapshot')
+            path = _snapshot_file(root, file)
             grouped.setdefault(path, set()).add(name)
     else:
         path = root / 'model.safetensors'
         if not path.is_file():
             raise StreamingModelError('need model.safetensors or model.safetensors.index.json; legacy bin/pickle disallowed')
-        grouped = {path: None}
+        grouped = {_snapshot_file(root, 'model.safetensors'): None}
     return grouped
 
 
@@ -169,6 +214,30 @@ def _write_tensor_slice(src, path: Path, *, data_type, chunk_bytes: int):
     return target
 
 
+# KCIA_QWEN35_CHECKPOINT_KEYS_V1
+def _checkpoint_target_key(model, key, params, buffers):
+    # Exact keys always take precedence, for every architecture.
+    if key in params or key in buffers:
+        return key
+    cls = type(model)
+    if (cls.__name__ != 'Qwen3_5ForCausalLM'
+            or cls.__module__ != 'transformers.models.qwen3_5.modeling_qwen3_5'
+            or getattr(getattr(model, 'config', None), 'model_type', None) != 'qwen3_5_text'):
+        return key
+    prefix = 'model.language_model.'
+    if key.startswith(prefix):
+        target = 'model.' + key[len(prefix):]
+        if target in params or target in buffers:
+            return target
+    # These two branches are explicitly ignored by the upstream text-only
+    # Qwen3_5ForCausalLM loader. Do not ignore unknown language-model keys.
+    for prefix in ('model.visual.', 'mtp.'):
+        if key.startswith(prefix) and not any(
+                k.startswith(prefix) for mapping in (params, buffers) for k in mapping):
+            return None
+    return key
+
+
 def materialize_meta_from_safetensors(model: nn.Module, snapshot_dir,
                                        *, writable=False, scratch_dir=None,
                                        chunk_mib=8, strict=True, hash_genesis=False,
@@ -220,13 +289,16 @@ def materialize_meta_from_safetensors(model: nn.Module, snapshot_dir,
                 if expected is not None and not expected.issubset(keys):
                     raise StreamingModelError(f'index references absent tensors in {file.name}: {sorted(expected-keys)[:3]}')
                 if expected is None:expected=keys
-                for key in sorted(expected):
-                    if key in by_name:raise StreamingModelError(f'duplicate weight name: {key}')
+                for checkpoint_key in sorted(expected):
+                    key = _checkpoint_target_key(model, checkpoint_key, params, buffers)
+                    if key is None:
+                        continue  # Known, absent Qwen3.5 non-text branch only.
+                    if key in by_name:raise StreamingModelError(f'duplicate weight name after mapping: {checkpoint_key} -> {key}')
                     if key not in params and key not in buffers:
-                        if strict:raise StreamingModelError(f'unexpected checkpoint key {key}')
+                        if strict:raise StreamingModelError(f'unexpected checkpoint key {checkpoint_key} (target={key}, architecture={type(model).__name__})')
                         continue
                     ref=(params.get(key) or buffers.get(key))[2]
-                    mapped_value=reader.get_tensor(key)
+                    mapped_value=reader.get_tensor(checkpoint_key)
                     if mapped_value.is_floating_point() and mapped_value.dtype not in (
                             torch.float16, torch.bfloat16, torch.float32, torch.float64):
                         raise StreamingModelError(
@@ -235,7 +307,7 @@ def materialize_meta_from_safetensors(model: nn.Module, snapshot_dir,
                     if mapped_value.dtype!=ref.dtype:
                         if not (preserve_checkpoint_dtype and ref.is_floating_point() and mapped_value.is_floating_point()):
                             raise StreamingModelError(f'{key} checkpoint dtype mismatch: {mapped_value.dtype} != {ref.dtype}')
-                    tensor_slice=reader.get_slice(key) if mapped_value.ndim else None
+                    tensor_slice=reader.get_slice(checkpoint_key) if mapped_value.ndim else None
                     from_shape=tuple(tensor_slice.get_shape()) if tensor_slice is not None else tuple(mapped_value.shape)
                     if from_shape!=tuple(ref.shape):
                         raise StreamingModelError(f'{key} checkpoint shape mismatch: {from_shape} != {tuple(ref.shape)}')

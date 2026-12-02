@@ -120,7 +120,14 @@ def check_adapter_placement(adapter):
         expected=(resolve_device(getattr(adapter.model,'_kcia_compute_device','cpu'))
                   if hasattr(module,'_kcia_disk_source') else original.device)
         for factor in group.overlay.local.parts:
-            if factor.device != expected:
+            if (
+                factor.device != expected
+                and not (
+                    factor.device.type == expected.type == 'mps'
+                    and factor.device.index in (None, 0)
+                    and expected.index in (None, 0)
+                )
+            ):
                 raise RuntimeError(f'LoRA/LoHA factor for {group.canonical} on {factor.device}; expected {expected}')
 
 
