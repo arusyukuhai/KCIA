@@ -11,12 +11,22 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import kcia_update as u
 
 
+def newer_version(offset=1):
+    major, minor = u.version(u.VERSION)
+    major, minor = divmod(
+        major * 1000000 + minor + offset, 1000000
+    )
+    return f'{major}.{minor}'
+
+
 @pytest.fixture
 def release(tmp_path):
     key=Ed25519PrivateKey.generate()
     config={'manifest_url':'https://example.test/manifest.json','public_key':base64.b64encode(key.public_key().public_bytes_raw()).decode()}
     archive=tmp_path/'test.zip'
-    def make(extra=None,ver='151.17'):
+    def make(extra=None,ver=None):
+        if ver is None:
+            ver = newer_version()
         with zipfile.ZipFile(archive,'w') as z:
             for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items():
                 # Preserve malformed names even on Windows, where zipfile rewrites backslashes.
@@ -57,7 +67,7 @@ def test_stage_and_bootstrap(tmp_path,release,monkeypatch):
 
 
 def test_bad_signature(tmp_path,release):
-    config,archive,make=release;p,raw=make();env=json.loads(raw);env['payload']['version']='999.1'
+    config,archive,make=release;p,raw=make();env=json.loads(raw);env['payload']['version']=newer_version(2)
     with pytest.raises(Exception):u.check(tmp_path,config=config,downloader=fake_fetch(archive,json.dumps(env).encode()))
     assert not u.cached(u.cache_dir(tmp_path),config,u.VERSION)
 
@@ -93,7 +103,7 @@ def test_normalized_archive_names_rejected(tmp_path,release,monkeypatch,name,nor
 
 
 def test_old_and_disabled(tmp_path,release,monkeypatch):
-    config,archive,make=release;p,raw=make(ver='151.14')
+    config,archive,make=release;p,raw=make(ver='0.0')
     assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['state']=='current'
     monkeypatch.setenv('KCIA_AUTO_UPDATE','0');assert u.load_config() is None
 
@@ -107,12 +117,12 @@ def test_modified_source_not_launched(tmp_path,release,monkeypatch):
 
 
 def test_existing_newer_release_not_replaced(tmp_path,release):
-    config,archive,make=release;p,raw=make(ver='151.20');u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
-    p,raw=make(ver='151.17');assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['version']=='151.20'
+    config,archive,make=release;p,raw=make(ver=newer_version(2));u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    p,raw=make(ver=newer_version());assert u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))['version']==newer_version(2)
 
 
 def test_mismatched_archive_version(tmp_path,release):
-    config,archive,make=release;p,raw=make({'kcia_update.py':"VERSION='151.99'"})
+    config,archive,make=release;p,raw=make({'kcia_update.py':f'VERSION={newer_version(2)!r}'})
     with pytest.raises(ValueError,match='version differs'):u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
 
 
