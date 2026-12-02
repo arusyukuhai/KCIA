@@ -15,6 +15,49 @@ from .hf_all_splits_v15036 import ALL_SPLITS
 GIB = 1024 ** 3
 
 
+
+def _dataset_variants_compat(repo, revision, api):
+    from importlib.metadata import version
+
+    if int(version("datasets").split(".")[0]) < 4:
+        raise RuntimeError("datasets>=4 is required")
+
+    from datasets import (
+        get_dataset_config_names,
+        get_dataset_split_names,
+    )
+
+    info = api.dataset_info(repo, revision=revision)
+    pinned_revision = getattr(info, "sha", None)
+
+    if not pinned_revision:
+        raise RuntimeError("Dataset revision could not be resolved")
+
+    opts = {"revision": pinned_revision}
+    token = getattr(api, "token", None)
+
+    if token is not None:
+        opts["token"] = token
+
+    configs = get_dataset_config_names(repo, **opts)
+    result = []
+
+    for config in configs:
+        splits = get_dataset_split_names(
+            repo,
+            config_name=config,
+            **opts,
+        )
+
+        for split in splits:
+            result.append({
+                "config": config,
+                "split": split,
+            })
+
+    return result
+
+
 def dataset_variants(repo: str, revision: str, *, api=None) -> list[dict[str, str]]:
     """Bounded Hub Parquet metadata lookup used by both inspection and preflight."""
     if api is None:
@@ -22,6 +65,9 @@ def dataset_variants(repo: str, revision: str, *, api=None) -> list[dict[str, st
         api = HfApi()
     seen = set()
     result = []
+    if not callable(getattr(api, 'list_dataset_parquet_files', None)):
+        return _dataset_variants_compat(repo, revision, api)
+
     try:
         entries=api.list_dataset_parquet_files(repo,revision=revision)
     except TypeError as exc:
@@ -34,7 +80,7 @@ def dataset_variants(repo: str, revision: str, *, api=None) -> list[dict[str, st
             resolved=getattr(api.dataset_info(repo,revision=revision),'sha',None)
             head=getattr(api.dataset_info(repo),'sha',None)
             if not resolved or resolved != head:
-                return []
+                return _dataset_variants_compat(repo, revision, api)
         entries=api.list_dataset_parquet_files(repo)
     for entry in entries:
         config = str(getattr(entry, 'config', '') or '')
