@@ -50,7 +50,7 @@ def prepare(tmp, torch_index):
     # Requirements are installed inside the bundled interpreter rather than
     # a non-relocatable venv or a frozen executable which breaks -m workers.
     install=['uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache']
-    requirements=['-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers<5']
+    requirements=['-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers>=5.3,<6']
     if cuda128:
         # The PyTorch CUDA index also contains outdated non-torch packages.
         # Use an explicit Windows CPython 3.12 CUDA wheel and resolve all other
@@ -68,6 +68,17 @@ def prepare(tmp, torch_index):
     else:
         run(*install,*requirements)
     run('uv','pip','check','--python',py)
+
+    # Verify Qwen3.5 support in the bundled runtime.
+    run(py, '-c', '''
+import transformers
+from transformers import AutoConfig, Qwen3_5ForCausalLM
+cfg = AutoConfig.for_model("qwen3_5")
+assert cfg.model_type == "qwen3_5"
+print("Transformers:", transformers.__version__)
+print("Qwen3.5 compatibility: PASS")
+''', cwd=app)
+
     if cuda128:
         run(py,'-c',"""
 import torch
