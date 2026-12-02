@@ -72,38 +72,71 @@ def _named_tensors(model):
 
 
 
+# KCIA_ROPE_COMPAT_V2
 def _rebuild_nonpersistent(module, name, reference):
-    """Regenerate local, deterministic rotary buffers never saved by HF.
-
-    Never guess for unknown modules or scaled RoPE implementations; an
-    incorrect RoPE spectrum could silently corrupt every training step.
-    """
-    if name != 'inv_freq' or 'rotary' not in type(module).__name__.lower():
+    """Regenerate deterministic rotary buffers; never guess modern HF RoPE."""
+    if name not in ('inv_freq', 'original_inv_freq') or 'rotary' not in type(module).__name__.lower():
         raise StreamingModelError(f'unsupported nonpersistent meta buffer: {type(module).__name__}.{name}')
     fn = getattr(module, 'rope_init_fn', None)
     cfg = getattr(module, 'config', None)
-    if callable(fn) and cfg is not None:
-        try:
-            value, _scale = fn(cfg, device=torch.device('cpu'))
-        except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
-            raise StreamingModelError('failed to reinitialize built-in rotary frequency buffer') from exc
-    else:
-        if cfg is None:
-            raise StreamingModelError('rotary buffer lacks its pretrained config')
-        rope_scaling=getattr(cfg,'rope_scaling',None)
-        if rope_scaling and rope_scaling.get('rope_type',rope_scaling.get('type','default')) != 'default':
-            raise StreamingModelError('scaled RoPE requires a supported local rope_init_fn')
-        dim = getattr(cfg,'head_dim',None) or (getattr(cfg,'hidden_size',0)//max(1,getattr(cfg,'num_attention_heads',1)))
-        dim = int(dim*float(getattr(cfg,'partial_rotary_factor',1.0)))
-        if not (2 <= dim <= 65536 and dim%2==0):
-            raise StreamingModelError('invalid default rotary dimension')
-        theta=float(getattr(cfg,'rope_theta',10000.))
-        if not math.isfinite(theta) or theta <= 0:
-            raise StreamingModelError('invalid rotary theta')
-        value = 1.0 / (theta ** (torch.arange(0,dim,2,dtype=torch.float32)/dim))
-    if not isinstance(value,torch.Tensor) or value.device.type=='meta' or tuple(value.shape)!=tuple(reference.shape) or not torch.isfinite(value.float()).all().item():
-        raise StreamingModelError('recreated RoPE inv_freq has unexpected shape or contents')
-    return value.to(dtype=reference.dtype)
+    if cfg is None:
+        raise StreamingModelError('rotary buffer lacks its pretrained config')
+    try:
+        with torch.device('cpu'), torch.no_grad():
+            if type(module).__module__.startswith('transformers.models.'):
+                # Modern Transformers may keep the initializer local to __init__.
+                # Reconstruct ONLY the small, parameter-free built-in rotary module.
+                import inspect
+                if any(True for _ in module.parameters()) or any(True for _ in module.children()):
+                    raise StreamingModelError('refusing to reconstruct a weighted rotary module')
+                signature = inspect.signature(type(module))
+                kwargs = {}
+                if 'device' in signature.parameters:
+                    kwargs['device'] = torch.device('cpu')
+                if 'layer_type' in signature.parameters and hasattr(module, 'layer_type'):
+                    kwargs['layer_type'] = module.layer_type
+                signature.bind(cfg, **kwargs)
+                fresh = type(module)(cfg, **kwargs)
+                value = getattr(fresh, name, None)
+                if value is None and name == 'original_inv_freq':
+                    value = getattr(fresh, 'inv_freq', None)
+                old_scale = getattr(module, 'attention_scaling', None)
+                new_scale = getattr(fresh, 'attention_scaling', None)
+                # This patch does not support an unmaterialized tensor scale.
+                # Do not accept a frequency table with inconsistent scaling.
+                if isinstance(old_scale, torch.Tensor) or isinstance(new_scale, torch.Tensor):
+                    raise StreamingModelError('tensor-valued rotary scaling needs explicit support')
+                if old_scale != new_scale:
+                    raise StreamingModelError('rotary attention scaling differs after reconstruction')
+            elif callable(fn):
+                value, _scale = fn(cfg, device=torch.device('cpu'))
+            else:
+                # Legacy default-only fallback. Never apply it to modern nested
+                # rope_parameters or scaled configurations.
+                if getattr(cfg, 'rope_parameters', None):
+                    raise StreamingModelError('modern RoPE needs a supported local initializer')
+                rope_scaling = getattr(cfg, 'rope_scaling', None)
+                if rope_scaling and rope_scaling.get('rope_type', rope_scaling.get('type', 'default')) != 'default':
+                    raise StreamingModelError('scaled RoPE requires a supported local rope_init_fn')
+                dim = getattr(cfg, 'head_dim', None) or (getattr(cfg, 'hidden_size', 0)//max(1, getattr(cfg, 'num_attention_heads', 1)))
+                dim = int(dim * float(getattr(cfg, 'partial_rotary_factor', 1.0)))
+                theta = float(getattr(cfg, 'rope_theta', 10000.))
+                if not (2 <= dim <= 65536 and dim % 2 == 0) or not math.isfinite(theta) or theta <= 0:
+                    raise StreamingModelError('invalid default rotary configuration')
+                value = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32)/dim))
+    except StreamingModelError:
+        raise
+    except Exception as exc:
+        raise StreamingModelError(f'failed to initialize {type(module).__name__}.{name}: {type(exc).__name__}: {exc}') from exc
+    if (not isinstance(value, torch.Tensor) or value.device.type != 'cpu'
+            or tuple(value.shape) != tuple(reference.shape)
+            or not torch.isfinite(value.float()).all().item()):
+        raise StreamingModelError(f'recreated {type(module).__name__}.{name} has unexpected shape or contents: expected {tuple(reference.shape)}, got {getattr(value, "shape", None)}')
+    value = value.to(dtype=reference.dtype)
+    if not torch.isfinite(value.float()).all().item():
+        raise StreamingModelError('rotary frequency overflow after dtype conversion')
+    return value.clone()
+
 
 def _write_tensor_slice(src, path: Path, *, data_type, chunk_bytes: int):
     """Copy through one sliced tensor at a time to a preallocated backing file."""
@@ -257,8 +290,14 @@ def materialize_meta_from_safetensors(model: nn.Module, snapshot_dir,
             module._parameters[leaf]=new_params[id(orig)]
         for name,(module,leaf,_) in buffers.items():
             module._buffers[leaf]=by_name[name][0]
-        for name,(module,leaf,_) in nonpersistent.items():
+        for name,(module,leaf,orig) in nonpersistent.items():
             module._buffers[leaf]=rebuilt_nonpersistent[name]
+            # Older HF keeps original_inv_freq as an ordinary tensor attribute,
+            # not a registered buffer. Repair the alias without changing genesis.
+            if leaf == 'inv_freq' and 'original_inv_freq' not in module._buffers:
+                original = getattr(module, 'original_inv_freq', None)
+                if isinstance(original, torch.Tensor) and original.device.type == 'meta' and tuple(original.shape) == tuple(orig.shape):
+                    module.original_inv_freq = rebuilt_nonpersistent[name].clone()
         if scratch:
             object.__setattr__(model,'_kcia_ephemeral_weights',scratch)
         object.__setattr__(model,'_kcia_streaming_base_info',{'tensors':count,'bytes':total_bytes,
