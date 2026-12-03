@@ -2017,7 +2017,24 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                                   unsafe=args.unsafe_unsigned,max_delta_rms=args.max_delta_rms,
                                   max_global_delta_rms=getattr(args,'max_global_delta_rms',1.0),
                                   staleness_half_life_events=args.staleness_half_life_events,
-                                  event_public=room_pub if room_only else None)
+                                  event_public=room_pub if room_only else None,
+                                  outer_mode=getattr(args,'outer_mode','auto'),
+                                  outer_lr=getattr(args,'outer_lr',1.0),
+                                  outer_momentum=getattr(args,'outer_momentum',0.65),
+                                  outer_nesterov=getattr(args,'outer_nesterov',True),
+                                  align_gamma=getattr(args,'align_gamma',0.0),
+                                  align_max_scale=getattr(args,'align_max_scale',0.0),
+                                  outer_preview=getattr(args,'outer_preview',True),
+                                  outlier_clip_mult=getattr(args,'outlier_clip_mult',3.0))
+    if engine.outer_enabled:
+        if float(getattr(args, 'mixed_actor_grad_norm', 0.0)) == 0.0 and float(getattr(args, 'outer_grad_clip', 1.0)) > 0.0:
+            args.mixed_actor_grad_norm = float(getattr(args, 'outer_grad_clip', 1.0))
+        print(f'KCIA OUTER OPTIMIZER active peers={engine.outer_peers} '
+              f'outer_lr={engine.outer_lr} outer_momentum={engine.outer_momentum} '
+              f'nesterov={engine.outer_nesterov} align_gamma={engine.align_gamma} '
+              f'align_max_scale={engine.align_max_scale} max_staleness={getattr(args,"max_staleness",1)} '
+              f'grad_clip={getattr(args,"mixed_actor_grad_norm",0.0)} '
+              f'reset_opt_on_reinit={getattr(args,"reset_opt_on_reinit",True)}', flush=True)
     print(f'elastic optimization=FedSum+ReLoRA-mixed-async-v6 reinit_every={engine.reinit_every} local events',flush=True)
     # Journal replay uses the SQLite owner thread; this still touches the model
     # before networking starts. Experimental MPS remains explicitly unsupported
@@ -2624,6 +2641,7 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
     if windows_stop_task is not None:
         startup.defer('Windows graceful stop watcher',windows_stop_task.cancel,always=True)
     last_control=0.0; last_config=0.0; first_boot=loop.time()
+    staleness_wait_since=0.0
     # A cold join may NEVER optimize from genesis before the current network
     # state has been fetched. A recovering peer with durable history can keep
     # working in a genuine signaling outage.
@@ -2886,19 +2904,17 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                       f'patch_bytes={len(wire)} previous={_wan_cadence_target}',flush=True)
             _wan_cadence_target=new_target
         if engine.should_reinitialize(emitted):
-            # The signed event has already merged the committed delta and
-            # deterministically refreshed factors/anchors. Factor Parameters
-            # retain their identity, so the optimizer can stay attached.
-            # v150.32: do NOT reconstruct AdamW/LoRA-Muon/DiskAdamW here.
-            # Keep step, exp_avg, exp_avg_sq, and optimizer-specific state.
-            # These moments refer to the previous factor coordinates: this
-            # is explicitly a continuity policy, NOT an exact geometric
-            # transport of the moment tensors into the new factor basis.
-            # In particular, signed event replay remains independent of these
-            # local-only moments. Clear completed gradients only.
-            optimizer.zero_grad(set_to_none=True)
-            print(f'RELORA REFRESH event={emitted} factors=reset '
-                  f'optimizer=preserved moments=preserved base=preserved',flush=True)
+            # When outer optimizer mode is enabled with --reset-opt-on-reinit,
+            # clear stale AdamW moments belonging to the old random factor basis.
+            if getattr(engine, 'outer_enabled', False) and getattr(args, 'reset_opt_on_reinit', True):
+                optimizer.state.clear()
+                optimizer.zero_grad(set_to_none=True)
+                print(f'RELORA REFRESH event={emitted} factors=reset '
+                      f'optimizer=preserved moments=reset base=preserved',flush=True)
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                print(f'RELORA REFRESH event={emitted} factors=reset '
+                      f'optimizer=preserved moments=preserved base=preserved',flush=True)
         nonlocal_optimizer[0]=optimizer
         # The signed event is durable independently. Optimizer moments are
         # local-only; persist them less frequently than large signed updates.
@@ -5864,6 +5880,21 @@ async def train_elastic(args, *, load_model:Callable, training_batches:Callable,
                 record_telemetry('swarm-paused')
                 await asyncio.sleep(.02)
                 continue
+            # Bounded-staleness pacing (SSP) over real WebRTC gossip:
+            # wait until round `emitted - max_staleness + 1` commits from signed peer events.
+            max_staleness = int(getattr(args, 'max_staleness', 1) or 0)
+            staleness_timeout = float(getattr(args, 'staleness_timeout', 30.0) or 30.0)
+            if (local_steps == 0 and getattr(engine, 'outer_enabled', False)
+                    and engine.outer_peers > 1 and max_staleness > 0
+                    and emitted - engine.committed_round >= max_staleness):
+                if staleness_wait_since == 0.0:
+                    staleness_wait_since = now
+                if now - staleness_wait_since < staleness_timeout:
+                    record_telemetry('waiting')
+                    await asyncio.sleep(.02)
+                    continue
+            else:
+                staleness_wait_since = 0.0
             if now-first_boot<args.boot_grace or catchup:
                 record_telemetry('waiting')
                 await asyncio.sleep(.03)

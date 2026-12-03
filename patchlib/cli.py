@@ -557,6 +557,30 @@ def main():
         help='Optional per-receiver causal staleness half-life in local signed events (0=FedSum legacy)')
     livefed.add_argument('--diloco-inner-steps',type=int,default=0,
         help='Minimum local steps per signed publication (0=legacy; e.g. 256 for low-communication local AdamW)')
+    livefed.add_argument('--outer-mode',choices=('auto','off','diloco'),default='auto',
+        help='Round-bucketed outer optimizer mode when KCIA_AVG_PEERS is active')
+    livefed.add_argument('--outer-lr',type=float,default=1.0,
+        help='Outer optimizer step size (DiLoCo)')
+    livefed.add_argument('--outer-momentum',type=float,default=0.65,
+        help='Outer optimizer momentum beta (0 disables momentum)')
+    livefed.add_argument('--outer-nesterov',action=argparse.BooleanOptionalAction,default=True,
+        help='Use Nesterov momentum in outer optimizer')
+    livefed.add_argument('--align-gamma',type=float,default=0.0,
+        help='Per-layer alignment-aware scaling exponent (0 disables; 0.5 preserves energy)')
+    livefed.add_argument('--align-max-scale',type=float,default=0.0,
+        help='Max per-layer alignment scale (0=auto sqrt(N))')
+    livefed.add_argument('--outer-preview',action=argparse.BooleanOptionalAction,default=True,
+        help='Apply 1/N speculative preview for incomplete rounds')
+    livefed.add_argument('--outlier-clip-mult',type=float,default=3.0,
+        help='Median-norm outlier clip multiplier across peers (0 disables)')
+    livefed.add_argument('--max-staleness',type=int,default=1,
+        help='SSP bounded staleness in rounds when outer optimizer is active (0 disables)')
+    livefed.add_argument('--staleness-timeout',type=float,default=30.0,
+        help='Max seconds to wait on SSP round boundary before proceeding')
+    livefed.add_argument('--reset-opt-on-reinit',action=argparse.BooleanOptionalAction,default=True,
+        help='Reset local AdamW moments when ReLoRA factors reinitialize')
+    livefed.add_argument('--outer-grad-clip',type=float,default=1.0,
+        help='Default local gradient norm clip when outer optimizer is active (0 disables)')
     livefed.add_argument('--max-delta-rms',type=float,default=10.0,help='Maximum RMS of any peer update per tensor')
     livefed.add_argument('--max-global-delta-rms',type=float,default=1.0,
         help='Reject an authenticated but excessively large global model delta (RMS across all tensors)')
