@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
+import statistics
 import time
 from dataclasses import dataclass
 
@@ -59,7 +61,17 @@ def _invalidate_frozen_caches(model):
 
 class ContinualElasticEngine(ElasticEngine):
     def __init__(self, adapter, self_id, genesis, journal, *, reinit_every=20,
-                 anchors_preinstalled=False, **kwargs):
+                 anchors_preinstalled=False,
+                 outer_mode: str = 'auto',
+                 outer_peers: int = 0,
+                 outer_lr: float = 1.0,
+                 outer_momentum: float = 0.65,
+                 outer_nesterov: bool = True,
+                 align_gamma: float = 0.0,
+                 align_max_scale: float = 0.0,
+                 outer_preview: bool = True,
+                 outlier_clip_mult: float = 3.0,
+                 **kwargs):
         if type(reinit_every) is not int or not 0 <= reinit_every <= 100000:
             raise ValueError('reinit_every must be 0..100000 signed local events')
         self.reinit_every = reinit_every
@@ -73,6 +85,191 @@ class ContinualElasticEngine(ElasticEngine):
         else:
             enable_anchors(adapter)
         super().__init__(adapter, self_id, genesis, journal, **kwargs)
+        env_peers = int(os.environ.get('KCIA_AVG_PEERS', '0') or 0)
+        resolved_peers = outer_peers if outer_peers > 0 else env_peers
+        self.outer_mode = outer_mode
+        self.outer_peers = resolved_peers
+        self.outer_lr = float(outer_lr)
+        self.outer_momentum = float(outer_momentum)
+        self.outer_nesterov = bool(outer_nesterov)
+        self.align_gamma = float(align_gamma)
+        self.align_max_scale = float(align_max_scale)
+        self.outer_preview = bool(outer_preview)
+        self.outlier_clip_mult = float(outlier_clip_mult)
+        self.outer_enabled = (outer_mode != 'off' and resolved_peers >= 1)
+        self._committed_round = 0
+        self._committed_base: list[torch.Tensor] | None = None
+        self._outer_v: list[torch.Tensor] | None = None
+        self._round_buckets: dict[int, dict[str, list[torch.Tensor | None]]] = {}
+
+    @property
+    def committed_round(self) -> int:
+        return self._committed_round
+
+    def _ensure_outer_state_locked(self):
+        if self._committed_base is not None:
+            return
+        bases = []
+        vels = []
+        for group in self.adapter.groups:
+            prepare_base_group(self.adapter, group)
+            path, _, attr = group.aliases[0].rpartition('.')
+            original = self.adapter.model.get_submodule(path).parametrizations[attr].original
+            base_cpu = original.detach().to(device='cpu', dtype=torch.float32).clone()
+            bases.append(base_cpu)
+            vels.append(torch.zeros_like(base_cpu))
+        self._committed_base = bases
+        self._outer_v = vels
+
+    def _extract_group_deltas_cpu(self, prepared: PreparedContinualUpdate) -> list[torch.Tensor | None]:
+        out: list[torch.Tensor | None] = []
+        for group, delta, a, b in zip(self.adapter.groups, prepared.deltas,
+                                      prepared.now_parts, prepared.old_parts):
+            if not a:
+                out.append(None)
+                continue
+            if delta is not None:
+                out.append(delta.detach().to(device='cpu', dtype=torch.float32).clone())
+            else:
+                spec = group.overlay.local
+                cur = [t.to(device='cpu', dtype=torch.float32) for t in a]
+                prev = [t.to(device='cpu', dtype=torch.float32) for t in b]
+                n0 = group.shape[0] if group.shape else 1
+                out.append((_delta_block(spec, cur, 0, n0) - _delta_block(spec, prev, 0, n0)).contiguous())
+        return out
+
+    def _apply_outer_updates(self, updates):
+        """Order-invariant round-bucketed DiLoCo outer optimizer with alignment scaling.
+
+        All replicas receive the same signed (origin, seq) events; committing each
+        completed round `seq = r` in sorted origin order guarantees bitwise-identical
+        final weights across all peers regardless of WebRTC arrival order.
+        """
+        with self.adapter.lock, torch.no_grad():
+            self._ensure_outer_state_locked()
+            local_refreshes = []
+            for info, prepared in updates:
+                if info.seq <= self._committed_round:
+                    raise PatchError(
+                        f'late event for already-committed outer round: '
+                        f'origin={info.origin} seq={info.seq} committed={self._committed_round}')
+                deltas_cpu = self._extract_group_deltas_cpu(prepared)
+                bucket = self._round_buckets.setdefault(info.seq, {})
+                bucket[info.origin] = deltas_cpu
+                if info.origin == self.self_id and self._is_current_event(info):
+                    local_refreshes.append((info, prepared))
+
+            # Commit all consecutive rounds that have collected all `outer_peers` events.
+            n_peers = self.outer_peers
+            while len(self._round_buckets.get(self._committed_round + 1, {})) >= n_peers:
+                r = self._committed_round + 1
+                bucket = self._round_buckets.pop(r)
+                origins = sorted(bucket.keys())
+                c_vals = []
+                scale_vals = []
+                clipped_count = 0
+                step_power = 0.0
+                step_elems = 0
+                for gi in range(len(self.adapter.groups)):
+                    ds = [bucket[o][gi] for o in origins if bucket[o][gi] is not None]
+                    if not ds:
+                        continue
+                    # Outlier protection for N >= 3: softly cap extreme peer delta spikes.
+                    used_ds = ds
+                    if len(ds) >= 3 and self.outlier_clip_mult > 0:
+                        norms = [float(torch.linalg.vector_norm(d).item()) for d in ds]
+                        med = statistics.median(norms)
+                        cap_norm = med * self.outlier_clip_mult
+                        if med > 1e-12 and any(nm > cap_norm for nm in norms):
+                            used_ds = []
+                            for d, nm in zip(ds, norms):
+                                if nm > cap_norm:
+                                    used_ds.append(d * (cap_norm / nm))
+                                    clipped_count += 1
+                                else:
+                                    used_ds.append(d)
+                    # Deterministic sorted-origin mean in float32.
+                    acc = torch.zeros_like(self._committed_base[gi])
+                    for d in used_ds:
+                        acc.add_(d)
+                    mean_d = acc.div_(float(n_peers))
+
+                    # Alignment-aware / energy-preserving scaling (identity for N=1).
+                    scale = 1.0
+                    c_ratio = 1.0
+                    if self.align_gamma > 0.0 and n_peers > 1:
+                        e_peer = sum(float(d.square().sum().item()) for d in used_ds) / float(n_peers)
+                        e_mean = float(mean_d.square().sum().item())
+                        if e_peer > 1e-24 and e_mean > 1e-24:
+                            c_ratio = min(1.0, max(1e-6, e_mean / e_peer))
+                            max_s = (self.align_max_scale if self.align_max_scale > 0.0
+                                     else math.sqrt(float(n_peers)))
+                            scale = min(max_s, c_ratio ** (-self.align_gamma))
+                    c_vals.append(c_ratio)
+                    scale_vals.append(scale)
+                    g = mean_d * scale if scale != 1.0 else mean_d
+
+                    # DiLoCo outer Nesterov / Heavy-Ball momentum step.
+                    v = self._outer_v[gi]
+                    if self.outer_momentum > 0.0:
+                        v.mul_(self.outer_momentum).add_(g)
+                        step = (g + self.outer_momentum * v) if self.outer_nesterov else v
+                    else:
+                        step = g
+                    step_scaled = step * self.outer_lr
+                    candidate = self._committed_base[gi] + step_scaled
+                    if not bool(torch.isfinite(candidate).all().item()):
+                        raise PatchError('nonfinite outer-optimized continual weights')
+                    self._committed_base[gi].copy_(candidate)
+                    step_power += float(step_scaled.square().sum().item())
+                    step_elems += step_scaled.numel()
+                self._committed_round = r
+                if r == 1 or r % 5 == 0:
+                    avg_c = sum(c_vals) / max(1, len(c_vals))
+                    avg_s = sum(scale_vals) / max(1, len(scale_vals))
+                    rms = math.sqrt(step_power / max(1, step_elems))
+                    print(f'OUTER ROUND COMMIT round={r} peers={n_peers} '
+                          f'avg_c={avg_c:.4f} avg_scale={avg_s:.3f} '
+                          f'step_rms={rms:.5g} clipped={clipped_count}', flush=True)
+
+            # Materialize live base weights = committed_base + optional 1/N speculative preview.
+            inv_n = 1.0 / float(n_peers)
+            incomplete_seqs = sorted(self._round_buckets.keys()) if self.outer_preview else []
+            for gi, group in enumerate(self.adapter.groups):
+                path, _, attr = group.aliases[0].rpartition('.')
+                original = self.adapter.model.get_submodule(path).parametrizations[attr].original
+                live = self._committed_base[gi].clone()
+                for seq in incomplete_seqs:
+                    bkt = self._round_buckets[seq]
+                    for origin in sorted(bkt.keys()):
+                        d = bkt[origin][gi]
+                        if d is not None:
+                            live.add_(d, alpha=inv_n)
+                candidate = live.to(device=original.device, dtype=original.dtype)
+                if not bool(torch.isfinite(candidate).all().item()):
+                    raise PatchError('nonfinite live continual weights')
+                original.copy_(candidate)
+
+            # Refresh local anchor/factors after base weights are updated.
+            for info, prepared in local_refreshes:
+                for group, factor_parts in zip(self.adapter.groups, prepared.now_parts):
+                    if not factor_parts:
+                        continue
+                    spec = group.overlay.local
+                    for param, tensor in zip(spec.parts, factor_parts):
+                        param.copy_(tensor.to(param.device, dtype=param.dtype))
+                        param.grad = None
+                    for idx, tensor in enumerate(factor_parts):
+                        getattr(group.overlay.anchor, f'part{idx}').copy_(
+                            tensor.to(spec.parts[idx].device, dtype=torch.float32))
+                if self.should_reinitialize(info.seq):
+                    from .relora import reset_committed_factors, reinit_seed
+                    reset_committed_factors(self.adapter, seed=reinit_seed(
+                        self.genesis, self.self_id, info.seq))
+
+            _invalidate_frozen_caches(self.adapter.model)
+            self.applied.update((info.origin, info.seq) for info, _ in updates
+                                if self._is_current_event(info))
 
     def should_reinitialize(self, seq):
         return type(seq) is int and self.reinit_every > 0 and seq > 0 and seq % self.reinit_every == 0
@@ -180,6 +377,9 @@ class ContinualElasticEngine(ElasticEngine):
         return info, PreparedContinualUpdate(now_parts,old_parts,deltas)
 
     def _apply_checked(self, info, prepared):
+        if self.outer_enabled:
+            self._apply_outer_updates([(info, prepared)])
+            return
         # Check reconstructed candidate bases in bounded batches.  Calling
         # .all().item() after EVERY small layer synchronizes CUDA/MPS hundreds
         # of times per event; one reduction per 8 MiB is much cheaper while
@@ -307,6 +507,9 @@ class ContinualElasticEngine(ElasticEngine):
         ids=[(info.origin,info.seq) for info,_ in updates]
         if len(set(ids)) != len(ids) or any(info.origin == self.self_id for info,_ in updates):
             raise PatchError('aggregate must contain distinct remote signed events')
+        if self.outer_enabled:
+            self._apply_outer_updates(updates)
+            return
         ledger=getattr(self.adapter.model,'_kcia_lazy_mutable_weights',None)
         if ledger is not None and getattr(ledger,'_kcia_is_factor_ledger',False):
             with self.adapter.lock,torch.no_grad():

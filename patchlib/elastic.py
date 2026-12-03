@@ -872,6 +872,12 @@ class ElasticEngine:
                          tuple((row[0],row[1]) for row in frontier)),parts
 
     def mixing_weight(self, info: EventInfo) -> float:
+        # kcia-eval experiment: FedAvg-style averaging. Every event (own and
+        # remote) is applied with weight 1/N on every replica, so replicas stay
+        # identical and the shared model moves by the MEAN of peer deltas.
+        avg_n = int(os.environ.get('KCIA_AVG_PEERS', '0') or 0)
+        if avg_n > 1:
+            return 1.0 / avg_n
         if info.origin == self.self_id:
             return 1.0
         from .scalable_sync_v15020 import staleness_weight
