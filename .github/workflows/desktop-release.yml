@@ -43,20 +43,40 @@ jobs:
         run: |
           python -m pip install 'cryptography>=43'
           python -c 'import os,kcia_update as u; assert os.environ["GITHUB_REF_NAME"]=="v"+u.VERSION; assert u.load_config(u.ROOT/"update-channel.json"), "commit update-channel.json first"'
-      - name: Locate Inno Setup
+      - name: Install Inno Setup
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dir = "${env:ProgramFiles(x86)}\Inno Setup 6"
-          if (!(Test-Path "$dir\ISCC.exe")) { choco install innosetup --yes --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-          $compiler = Get-Item "$dir\ISCC.exe"
-          $version = [version]$compiler.VersionInfo.FileVersion
-          if ($version -lt [version]'6.5.2') {
-            choco upgrade innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $version = [version](Get-Item "$dir\ISCC.exe").VersionInfo.FileVersion
-            if ($version -lt [version]'6.5.2') { throw 'Inno Setup 6.5.2 or later required' }
+          $ErrorActionPreference = 'Stop'
+          $version = '6.7.1'
+          $dir = Join-Path $env:RUNNER_TEMP "InnoSetup-$version"
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe"
+          $sha256 = "4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $actual = (Get-FileHash $installer -Algorithm SHA256).Hash
+          if ($actual -ne $sha256) {
+            throw "Inno Setup SHA-256 mismatch"
           }
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList @(
+              '/VERYSILENT',
+              '/SUPPRESSMSGBOXES',
+              '/NORESTART',
+              '/SP-',
+              '/ALLUSERS',
+              "/DIR=`"$dir`""
+            ) `
+            -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "Inno Setup installation failed: $($process.ExitCode)"
+          }
+          $compiler = Join-Path $dir 'ISCC.exe'
+          if (!(Test-Path $compiler)) {
+            throw "ISCC.exe not found"
+          }
+          Get-Item $compiler | Select-Object -ExpandProperty VersionInfo
           $dir >> $env:GITHUB_PATH
       - name: Prepare and smoke-test native runtime (no signing secrets)
         shell: bash
