@@ -27,11 +27,11 @@ Get the installer from [GitHub Releases](https://github.com/arusyukuhai/KCIA/rel
 
 | Platform | Accelerator | Installer |
 | --- | --- | --- |
-| Windows x64 | NVIDIA CUDA 12.8 (compatible GPU and driver), CPU fallback | `KCIA-*-windows-x64-setup.exe` only (online) |
+| Windows x64 | NVIDIA CUDA 12.8 (compatible GPU and driver), CPU fallback | `KCIA-*-windows-x64-setup.exe` (standalone, offline) |
 | macOS Apple Silicon | Metal / MPS, CPU fallback | `KCIA-*-macos-arm64.dmg` |
 | Linux / Colab | Depends on installed PyTorch | Run from source; see [WAN setup](README_WAN_PILOT_JA.md) |
 
-Windows: download and run only `*-windows-x64-setup.exe`. Internet access is required. Setup downloads the matching runtime assets and verifies their size and SHA-256 before launching the installer. No manual download of `*-runtime.exe` or `*-runtime-*.bin` is needed. Older split builds still require all matching BIN files. WebView2 is required. Python and a separate CUDA Toolkit are not required for the bundled runtime. If upgrading from a CPU-only build, install the new package; source updates do not replace PyTorch.
+Windows: download and run the standalone `*-windows-x64-setup.exe`. The Python and PyTorch/CUDA runtime is bundled; no additional installer payloads are downloaded. For older online or split releases, follow their corresponding release notes. WebView2 and, for CUDA, a compatible NVIDIA driver are required. Installing missing prerequisites and using online model or P2P features may require Internet access. Python and a separate CUDA Toolkit are not required. If upgrading from a CPU-only build, install the new package; source updates do not replace PyTorch.
 
 macOS: open the DMG and move KCIA to Applications. The native package targets Apple Silicon.
 

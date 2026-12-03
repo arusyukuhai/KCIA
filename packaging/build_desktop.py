@@ -117,12 +117,12 @@ def finish(tmp, out, signed=False):
     if not bundle.is_dir(): raise ValueError('Prepare the bundle first')
     out.mkdir(parents=True,exist_ok=True)
     if win:
-        setup=out/f'KCIA-{update.VERSION}-windows-x64-runtime.exe'
-        from build_online_setup import build_online_setup, release_tag
-        release_tag(update.VERSION)  # Fail before compiling if target release is unknown.
-        online=out/f'KCIA-{update.VERSION}-windows-x64-setup.exe'
-        if online.exists() or (out/'windows-payload-tag.txt').exists() or setup.exists() or any(out.glob(setup.stem+'-*.bin')) or any(out.glob(online.stem+'-*.bin')):
-            raise RuntimeError('Use a fresh output directory: existing Windows installer assets could be mixed with this build')
+        setup=out/f'KCIA-{update.VERSION}-windows-x64-setup.exe'
+        # Never mix old online/split payloads with the standalone installer.
+        if (any(out.glob('KCIA-*-windows-x64-*'))
+                or (out/'windows-payload-tag.txt').exists()
+                or (out/'windows-assets.sha256').exists()):
+            raise RuntimeError('Use a fresh output directory for the Windows installer')
         sign_options=[]
         if signed:
             from sign_windows import sign, verify, inno_sign_tool
@@ -130,15 +130,13 @@ def finish(tmp, out, signed=False):
             (tmp/'signed-uninstallers').mkdir(exist_ok=True)
             sign_options=['/DSignedRelease=1',inno_sign_tool()]
         run('iscc.exe','/Qp',f'/DSourceDir={bundle}',f'/DOutputDir={out}',f'/DVersion={update.VERSION}',*sign_options,ROOT/'packaging'/'windows.iss')
-        setup=out/f'KCIA-{update.VERSION}-windows-x64-runtime.exe'
-        slices=list(out.glob(setup.stem+'-*.bin'))
-        if not slices or {p.name for p in slices}!={f'{setup.stem}-{n}.bin' for n in range(1,len(slices)+1)}:
-            raise RuntimeError('Missing or non-contiguous installer slices')
-        for p in [setup,*slices]:
-            if not 0<p.stat().st_size<2*1024**3:
-                raise RuntimeError('Invalid release asset size: '+str(p))
+        if not setup.is_file():
+            raise RuntimeError('Standalone Windows setup was not produced')
         if signed: verify(setup)
-        build_online_setup(tmp,online,setup,sorted(slices),update.VERSION,signed)
+        if not 0 < setup.stat().st_size < 2*1024**3:
+            raise RuntimeError('Standalone setup exceeds GitHub release asset limit (<2 GiB); reduce package size before publishing')
+        if set(out.glob('KCIA-*-windows-x64-*')) != {setup}:
+            raise RuntimeError('Unexpected Windows release assets; disk spanning must be disabled')
     else:
         from sign_macos import sign_app, sign_and_notarize_dmg
         if signed: sign_app(bundle)

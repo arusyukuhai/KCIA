@@ -9,12 +9,10 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
-OutputBaseFilename=KCIA-{#Version}-windows-x64-runtime
+OutputBaseFilename=KCIA-{#Version}-windows-x64-setup
 Compression=lzma2
 SolidCompression=no
-DiskSpanning=yes
-DiskSliceSize=1500000000
-SlicesPerDisk=1
+DiskSpanning=no
 UninstallDisplayIcon={app}\KCIA.exe
 CloseApplications=yes
 #ifdef SignedRelease
