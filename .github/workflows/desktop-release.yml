@@ -23,6 +23,8 @@ jobs:
             torch_index: ''
             extension: dmg
     runs-on: ${{ matrix.os }}
+    env:
+      KCIA_WINDOWS_PAYLOAD_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('preview-{0}-{1}', github.run_id, github.run_attempt) }}
     # Only tags may obtain release credentials. Configure tag protection and
     # required reviewers on the release environment before use.
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'desktop-test' }}
@@ -49,14 +51,6 @@ jobs:
         run: |
           $dir = "${env:ProgramFiles(x86)}\Inno Setup 6"
           if (!(Test-Path "$dir\ISCC.exe")) { choco install innosetup --yes --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-          $compiler = Get-Item "$dir\ISCC.exe"
-          $version = [version]$compiler.VersionInfo.FileVersion
-          if ($version -lt [version]'6.5.2') {
-            choco upgrade innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $version = [version](Get-Item "$dir\ISCC.exe").VersionInfo.FileVersion
-            if ($version -lt [version]'6.5.2') { throw 'Inno Setup 6.5.2 or later required' }
-          }
           $dir >> $env:GITHUB_PATH
       - name: Prepare and smoke-test native runtime (no signing secrets)
         shell: bash
@@ -91,17 +85,12 @@ jobs:
           KCIA_AZURE_SIGN_ACCOUNT: ${{ vars.KCIA_AZURE_SIGN_ACCOUNT }}
           KCIA_AZURE_SIGN_PROFILE: ${{ vars.KCIA_AZURE_SIGN_PROFILE }}
         run: ./packaging/sign_win_ci.ps1 -Stage "$env:RUNNER_TEMP/kcia-stage" -Out dist
-      - name: Record standalone Windows installer checksum
+      - name: Record Windows installer assets
         if: runner.os == 'Windows'
         shell: bash
         run: |
           cd dist
-          shopt -s nullglob
-          assets=(KCIA-*-windows-x64-*)
-          exe=(KCIA-*-windows-x64-setup.exe)
-          [[ ${#assets[@]} == 1 && ${#exe[@]} == 1 ]]
-          test -s "${exe[0]}"
-          sha256sum -- "${exe[0]}" > windows-assets.sha256
+          sha256sum -- *-windows-x64-setup.exe *-windows-x64-runtime.exe *-windows-x64-runtime-*.bin windows-payload-tag.txt > windows-assets.sha256
       - name: Check release asset sizes
         shell: bash
         run: python -c 'from pathlib import Path; files=list(Path("dist").glob("*")); assert files and all(p.is_file() and 0<p.stat().st_size<2*1024**3 for p in files), "invalid release asset"'
@@ -139,9 +128,11 @@ jobs:
           test -s "dist/KCIA-${version}-windows-x64-setup.exe"
           test -s "dist/KCIA-${version}-macos-arm64.dmg"
           (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
-          shopt -s nullglob
-          windows=(dist/KCIA-*-windows-x64-*)
-          [[ ${#windows[@]} == 1 && "${windows[0]}" == "dist/KCIA-${version}-windows-x64-setup.exe" ]]
+          payload_tag="$(cat dist/windows-payload-tag.txt)"
+          test "${payload_tag%$'\r'}" = "$GITHUB_REF_NAME"
+          rm dist/windows-payload-tag.txt
+          test -s "dist/KCIA-${version}-windows-x64-runtime.exe"
+          compgen -G "dist/KCIA-${version}-windows-x64-runtime-*.bin" >/dev/null
           python packaging/build_desktop.py --source-only --out dist
           python packaging/sign_github_release.py --out dist --tag "$GITHUB_REF_NAME"
           (cd dist && sha256sum KCIA-* manifest.json > SHA256SUMS.txt)
@@ -150,7 +141,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "KCIA $GITHUB_REF_NAME" --generate-notes --notes "Windows: download and run *-windows-x64-setup.exe, a standalone offline installer containing the runtime. No additional installer files are required. A compatible NVIDIA driver enables CUDA. Internet access is needed for online training features." dist/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "KCIA $GITHUB_REF_NAME" --generate-notes --notes "Windows: download and run only the *-windows-x64-setup.exe online installer. The runtime assets are downloaded and SHA-256 verified automatically. Internet access is required. A compatible NVIDIA driver enables CUDA." dist/*
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
 
   publish-preview:
@@ -173,17 +164,23 @@ jobs:
           shopt -s nullglob
           exe=(dist/KCIA-*-windows-x64-setup.exe)
           dmg=(dist/KCIA-*-macos-arm64.dmg)
-          windows=(dist/KCIA-*-windows-x64-*)
-          [[ ${#exe[@]} == 1 && ${#dmg[@]} == 1 && ${#windows[@]} == 1 ]]
+          runtime=(dist/KCIA-*-windows-x64-runtime.exe)
+          bins=(dist/KCIA-*-windows-x64-runtime-*.bin)
+          [[ ${#exe[@]} == 1 && ${#dmg[@]} == 1 && ${#runtime[@]} == 1 && ${#bins[@]} -ge 1 ]]
           test -s "${exe[0]}"; test -s "${dmg[0]}"
           version="${exe[0]#dist/KCIA-}"
           version="${version%-windows-x64-setup.exe}"
           [[ "${dmg[0]}" == "dist/KCIA-${version}-macos-arm64.dmg" ]]
+          [[ "${runtime[0]}" == "dist/KCIA-${version}-windows-x64-runtime.exe" ]]
+          for bin in "${bins[@]}"; do [[ "$bin" == dist/KCIA-"${version}"-windows-x64-runtime-*.bin ]]; done
           (cd dist && sha256sum --strict -c windows-assets.sha256 && rm windows-assets.sha256)
           tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          (cd dist && sha256sum -- *.exe *.dmg > SHA256SUMS.txt)
+          payload_tag="$(cat dist/windows-payload-tag.txt)"
+          test "${payload_tag%$'\r'}" = "$tag" || { echo 'Rerun ALL jobs: Windows payload points to another release attempt'; exit 1; }
+          rm dist/windows-payload-tag.txt
+          (cd dist && sha256sum -- *.exe *.dmg *.bin > SHA256SUMS.txt)
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "KCIA ${version} (Public Alpha preview ${GITHUB_RUN_ID})" \
-            --notes 'TEST BUILD: Windows installer is unsigned; macOS app is ad-hoc signed and not notarized. OS trust warnings may appear. This prerelease is not an automatic-update channel; no signed update manifest is published. Windows: download and run the standalone *-windows-x64-setup.exe. No additional installer downloads are needed.' \
-            "${exe[0]}" "${dmg[0]}" dist/SHA256SUMS.txt
+            --notes 'TEST BUILD: Windows installer is unsigned; macOS app is ad-hoc signed and not notarized. OS trust warnings may appear. This prerelease is not an automatic-update channel; no signed update manifest is published. Windows: download and run only *-windows-x64-setup.exe. It automatically downloads and verifies the runtime assets. Internet access required.' \
+            "${exe[0]}" "${dmg[0]}" "${runtime[0]}" "${bins[@]}" dist/SHA256SUMS.txt
           gh release edit "$tag" --draft=false --prerelease --latest=false
