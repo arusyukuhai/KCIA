@@ -24,11 +24,12 @@ def release(tmp_path):
     key=Ed25519PrivateKey.generate()
     config={'manifest_url':'https://example.test/manifest.json','public_key':base64.b64encode(key.public_key().public_bytes_raw()).decode()}
     archive=tmp_path/'test.zip'
-    def make(extra=None,ver=None):
+    def make(extra=None,ver=None,contract=None):
         if ver is None:
             ver = newer_version()
+        contract = u.runtime_contract() if contract is None else contract
         with zipfile.ZipFile(archive,'w') as z:
-            for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}', 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items():
+            for name,content in {'kcia.py':'print("new")','kcia_update.py':f'VERSION = {ver!r}\nRUNTIME_VERSION = {contract["runtime_version"]}', **{name:(u.ROOT/name).read_bytes() for name in u.RUNTIME_REQUIREMENTS}, 'patchlib/webview_gui.py':'pass','web/desktop_webview.html':'html','web/desktop_webview.js':'//js',**(extra or {})}.items():
                 # Preserve malformed names even on Windows, where zipfile rewrites backslashes.
                 z.writestr(name.replace('\\', '~').replace('\x00', '~'),content)
         for name in extra or {}:
@@ -37,7 +38,7 @@ def release(tmp_path):
                 data=archive.read_bytes()
                 assert data.count(placeholder)==2  # local and central ZIP headers
                 archive.write_bytes(data.replace(placeholder,name.encode()))
-        p={'schema':1,'version':ver,'url':'https://example.test/release.zip','sha256':u.file_hash(archive),'size':archive.stat().st_size}
+        p={'schema':2,'version':ver,'url':'https://example.test/release.zip','sha256':u.file_hash(archive),'size':archive.stat().st_size,**contract}
         return p,json.dumps({'payload':p,'signature':base64.b64encode(key.sign(u.canonical(p))).decode()}).encode()
     return config,archive,make
 
@@ -135,3 +136,68 @@ def test_unsigned_extra_rejected(tmp_path,release):
     config,archive,make=release;p,raw=make();u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
     d=u.cached(u.cache_dir(tmp_path),config,u.VERSION)[0][1];(d/'app'/'patchlib'/'extra.py').write_text('pass')
     with pytest.raises(ValueError,match='unexpected executable'):u.validate_installed(d,p)
+
+
+@pytest.mark.parametrize('change', ['runtime_version','requirements_sha256'])
+def test_incompatible_runtime_requires_installer(tmp_path, release, monkeypatch, change):
+    config,archive,make=release
+    contract=u.runtime_contract()
+    contract[change]=contract[change]+1 if change=='runtime_version' else '0'*64
+    p,raw=make(contract=contract)
+    def download_manifest_only(url,limit,target=None):
+        assert target is None, 'incompatible source must not be downloaded'
+        return raw
+    result=u.check(tmp_path,config=config,downloader=download_manifest_only)
+    assert result['state']=='installer_required'
+    assert result['installer_url']==u.INSTALLER_URL
+    assert not list(u.cache_dir(tmp_path).iterdir())
+
+
+def test_cached_release_rejected_after_runtime_change(tmp_path,release,monkeypatch):
+    config,archive,make=release;p,raw=make()
+    u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+    monkeypatch.setattr(u,'installed_runtime_contract',lambda:{**u.runtime_contract(),'runtime_version':999})
+    assert not u.cached(u.cache_dir(tmp_path),config,u.VERSION)
+    monkeypatch.setattr(u,'load_config',lambda:config)
+    monkeypatch.delenv('KCIA_UPDATE_CHILD',raising=False)
+    monkeypatch.setattr(u.os,'execve',lambda *a:pytest.fail('incompatible source started'))
+    monkeypatch.setattr(subprocess,'call',lambda *a,**kw:pytest.fail('incompatible source started'))
+    u.bootstrap(tmp_path)
+
+
+def test_archive_runtime_declaration_mismatch(tmp_path,release):
+    config,archive,make=release
+    p,raw=make({'kcia_update.py':f'VERSION = {newer_version()!r}\nRUNTIME_VERSION = 999'})
+    with pytest.raises(ValueError,match='runtime contract differs'):
+        u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+
+
+def test_archive_requirements_mismatch(tmp_path,release):
+    config,archive,make=release
+    p,raw=make({'requirements-desktop.txt':'tokenizers==0.22.2'})
+    with pytest.raises(ValueError,match='runtime contract differs'):
+        u.check(tmp_path,config=config,downloader=fake_fetch(archive,raw))
+
+
+def test_runtime_inventory_detects_old_tokenizers(tmp_path,monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+    marker=tmp_path/u.RUNTIME_MARKER
+    marker.write_text(json.dumps({**u.runtime_contract(),'versions':{'transformers':'5.3.0','tokenizers':'0.23.1'}}))
+    monkeypatch.setattr(u,'runtime_marker_path',lambda:marker)
+    monkeypatch.setattr(metadata,'requires',lambda name:['tokenizers>=0.23.1,<0.24.0'])
+    def d(name,version):return SimpleNamespace(metadata={'Name':name},version=version)
+    monkeypatch.setattr(metadata,'distributions',lambda:[d('transformers','5.3.0'),d('tokenizers','0.22.2')])
+    with pytest.raises(ValueError,match='tokenizers'):
+        u.ensure_runtime()
+    monkeypatch.setattr(metadata,'distributions',lambda:[d('transformers','5.3.0'),d('tokenizers','0.23.1')])
+    u.ensure_runtime()
+    monkeypatch.setattr(metadata,'distributions',lambda:[d('transformers','5.3.0'),d('tokenizers','0.23.1'),d('tokenizers','0.22.2')])
+    with pytest.raises(ValueError,match='tokenizers'):
+        u.ensure_runtime()
+
+
+def test_runtime_digest_normalizes_crlf(tmp_path):
+    for name in u.RUNTIME_REQUIREMENTS:
+        (tmp_path/name).write_bytes((u.ROOT/name).read_bytes().replace(b'\r\n',b'\n').replace(b'\n',b'\r\n'))
+    assert u.requirements_digest(tmp_path)==u.requirements_digest(u.ROOT)

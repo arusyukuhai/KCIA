@@ -31,7 +31,7 @@ def main():
         u.version(a.version);u.https(a.url)
         size=a.archive.stat().st_size
         if not 0<size<=u.MAX_ARCHIVE: parser.error('archive size out of range')
-        payload={'schema':1,'version':a.version,'url':a.url,'sha256':u.file_hash(a.archive),'size':size}
+        payload={'schema':2,'version':a.version,'url':a.url,'sha256':u.file_hash(a.archive),'size':size,**u.runtime_contract()}
         # Check full archive and the declared version before signing.
         with tempfile.TemporaryDirectory() as tmp:u.extract(a.archive,Path(tmp),payload)
         key=Ed25519PrivateKey.from_private_bytes(a.key.read_bytes())

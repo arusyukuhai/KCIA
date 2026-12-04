@@ -20,7 +20,16 @@ All legacy CLI commands remain available through python -m patchlib.cli.
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 1 or sys.argv[1] == '--gui-safe':
-        from kcia_update import bootstrap
+        from kcia_update import bootstrap, ensure_runtime, INSTALLER_URL
+        try:
+            ensure_runtime()
+        except Exception as exc:
+            message = f'KCIA runtime is inconsistent: {exc}\nReinstall KCIA: {INSTALLER_URL}'
+            print(message, file=sys.stderr)
+            if sys.platform == 'win32':
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, message, 'KCIA runtime error', 0x10)
+            raise SystemExit(1)
         from patchlib.storage_location import choose_data_root
         bootstrap(choose_data_root())
     if len(sys.argv) > 1 and sys.argv[1] == 'update':

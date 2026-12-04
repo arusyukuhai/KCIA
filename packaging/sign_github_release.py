@@ -17,7 +17,7 @@ def main():
     key=Ed25519PrivateKey.from_private_bytes(base64.b64decode(secret,validate=True))
     if key.public_key().public_bytes_raw()!=base64.b64decode(config['public_key'],validate=True):raise SystemExit('signing key does not match pinned public key')
     archive=a.out/f'KCIA-{u.VERSION}-source.zip'
-    payload={'schema':1,'version':u.VERSION,'url':base+'download/'+a.tag+'/'+archive.name,'sha256':u.file_hash(archive),'size':archive.stat().st_size}
+    payload={'schema':2,'version':u.VERSION,'url':base+'download/'+a.tag+'/'+archive.name,'sha256':u.file_hash(archive),'size':archive.stat().st_size,**u.runtime_contract()}
     envelope={'payload':payload,'signature':base64.b64encode(key.sign(u.canonical(payload))).decode('ascii')}
     raw=u.canonical(envelope);u.verify_manifest(raw,config)
     import tempfile

@@ -185,10 +185,11 @@ async function refreshUpdate(request=false,manual=false){
   try{
     const r=await api(request?'updateCheck':'updateStatus');
     const prefix='KCIA / v'+r.current;
-    const suffix={checking:' · …',ready:' · UPDATE READY',error:' · UPDATE ERROR',unconfigured:' · WAN',current:' · WAN',idle:' · WAN'}[r.state]||'';
+    const suffix={checking:' · …',ready:' · UPDATE READY',installer_required:' · INSTALLER REQUIRED',error:' · UPDATE ERROR',unconfigured:' · WAN',current:' · WAN',idle:' · WAN'}[r.state]||'';
     button.textContent=prefix+suffix;
     button.title=r.state==='ready'?'v'+r.version+' — '+(lang==='ja'?'次回起動時に適用':'applies at next launch'):r.state==='unconfigured'?(lang==='ja'?'更新配信元・公開鍵が未設定（または無効）':'Update channel not configured or disabled'):r.message||'更新確認 / Check for updates';
     if(r.state==='ready'&&r.version!==updateLastReady){updateLastReady=r.version;notify(lang==='ja'?'更新 v'+r.version+' を取得しました。次回起動時に適用します。':'Update v'+r.version+' ready for next launch.');}
+    else if(r.state==='installer_required'&&('installer:'+r.version)!==updateLastReady){updateLastReady='installer:'+r.version;notify(lang==='ja'?'更新 v'+r.version+' は新しいランタイムが必要です。公式リリースから再インストールしてください。':'Update v'+r.version+' requires a new runtime. Reinstall from the official release page.');}
     else if(manual&&r.state==='checking')notify(lang==='ja'?'更新を確認中…':'Checking for updates…');
   }catch(e){if(manual)notify('Update: '+String(e.message||e),true);}
 }

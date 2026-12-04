@@ -17,13 +17,79 @@ import urllib.request
 from urllib.parse import urlsplit
 import zipfile
 
-VERSION = '151.18'
+VERSION = '151.19'
+RUNTIME_VERSION = 2
+RUNTIME_REQUIREMENTS = ('requirements-patches.txt', 'requirements-gui.txt',
+                        'requirements-eval.txt', 'requirements-desktop.txt')
+RUNTIME_MARKER = 'kcia-runtime.json'
+INSTALLER_URL = 'https://github.com/arusyukuhai/KCIA/releases/latest'
 ROOT = Path(__file__).resolve().parent
 MAX_MANIFEST = 64 * 1024
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
 SOURCE_DIRS = {'patchlib','web','src','scripts','tests','docs','deploy','examples','benchmarks','notebooks','tools','sandbox'}
 SOURCE_FILES = {'kcia.py','kcia_update.py','update-channel.json','nim.cfg','webrtc_mummy.nimble','.gitignore','.dockerignore'}
+
+
+def requirements_digest(root):
+    """Hash the actual input constraints, not platform-specific wheel names."""
+    digest=hashlib.sha256()
+    for name in RUNTIME_REQUIREMENTS:
+        # Git can use CRLF on Windows; match the Linux release signer.
+        data=(Path(root)/name).read_bytes().replace(b'\r\n',b'\n')
+        digest.update(name.encode('ascii')+b'\0'+data+b'\0')
+    return digest.hexdigest()
+
+
+def runtime_contract(root=ROOT):
+    return {'runtime_version':RUNTIME_VERSION,'requirements_sha256':requirements_digest(root)}
+
+
+def runtime_marker_path():
+    return Path(sys.base_prefix)/RUNTIME_MARKER
+
+
+def packaged_runtime():
+    return runtime_marker_path().is_file() or Path(sys.base_prefix).name.lower()=='runtime'
+
+
+def installed_runtime_contract():
+    if not packaged_runtime():  # developer checkout / ordinary venv
+        return runtime_contract()
+    marker=json.loads(runtime_marker_path().read_text(encoding='utf-8'))
+    contract={k:marker[k] for k in ('runtime_version','requirements_sha256')}
+    # Check real installed metadata, not just a marker left by an old setup.
+    from importlib import metadata
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    expected=marker['versions']
+    if not isinstance(expected,dict) or not {'transformers','tokenizers'} <= expected.keys():
+        raise ValueError('Missing runtime dependency inventory')
+    found={name:[] for name in expected}
+    for dist in metadata.distributions():
+        name=canonicalize_name(dist.metadata.get('Name') or '')
+        if name in found: found[name].append(dist.version)
+    for name,wanted in expected.items():
+        if found[name]!=[wanted]:
+            raise ValueError(f'{name}: expected {wanted}, found {found[name]}')
+    requirements=[Requirement(r) for r in metadata.requires('transformers') or []]
+    tokenizers=[r for r in requirements if canonicalize_name(r.name)=='tokenizers' and
+                (r.marker is None or r.marker.evaluate({'extra':''}))]
+    if not tokenizers or any(not r.specifier.contains(expected['tokenizers']) for r in tokenizers):
+        raise ValueError('Transformers/tokenizers dependency mismatch')
+    return contract
+
+
+def ensure_runtime():
+    if packaged_runtime() and installed_runtime_contract()!=runtime_contract():
+        raise ValueError('KCIA application/runtime versions do not match')
+
+
+def runtime_compatible(payload):
+    try:
+        return installed_runtime_contract()=={k:payload[k] for k in ('runtime_version','requirements_sha256')}
+    except Exception:
+        return False
 
 
 def version(value):
@@ -98,7 +164,9 @@ def verify_manifest(raw, config):
     p=envelope['payload']
     Ed25519PublicKey.from_public_bytes(base64.b64decode(config['public_key'],validate=True)).verify(
         base64.b64decode(envelope['signature'],validate=True), canonical(p))
-    if set(p)!={'schema','version','url','sha256','size'} or p['schema']!=1: raise ValueError('unsupported update manifest')
+    if set(p)!={'schema','version','url','sha256','size','runtime_version','requirements_sha256'} or p['schema']!=2: raise ValueError('unsupported update manifest; install the latest KCIA desktop package')
+    if type(p['runtime_version']) is not int or p['runtime_version']<1: raise ValueError('invalid runtime version')
+    if not isinstance(p['requirements_sha256'],str) or not re.fullmatch('[0-9a-f]{64}',p['requirements_sha256']): raise ValueError('invalid requirements hash')
     version(p['version']); https(p['url'])
     if not isinstance(p['sha256'],str) or not re.fullmatch('[0-9a-f]{64}',p['sha256']): raise ValueError('invalid archive hash')
     if type(p['size']) is not int or not 0<p['size']<=MAX_ARCHIVE: raise ValueError('invalid archive size')
@@ -167,6 +235,9 @@ def extract(archive,dest,payload):
         tree=ast.parse((dest/'kcia_update.py').read_text(encoding='utf8'))
         values=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in n.targets) and isinstance(n.value,ast.Constant)]
         if values!=[payload['version']]: raise ValueError('archive version differs from signed manifest')
+        runtime_values=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='RUNTIME_VERSION' for t in n.targets) and isinstance(n.value,ast.Constant)]
+        if runtime_values!=[payload['runtime_version']] or requirements_digest(dest)!=payload['requirements_sha256']:
+            raise ValueError('archive runtime contract differs from signed manifest')
 
 
 def cache_dir(data_root):
@@ -181,7 +252,7 @@ def cached(cache,config,minimum):
         try:
             with (d/'manifest.json').open('rb') as f: raw=f.read(MAX_MANIFEST+1)
             p=verify_manifest(raw,config)
-            if d.name!=release_name(p) or version(p['version'])<=version(minimum): continue
+            if d.name!=release_name(p) or version(p['version'])<=version(minimum) or not runtime_compatible(p): continue
             if (d/'release.zip').is_symlink() or (d/'manifest.json').is_symlink() or (d/'app').is_symlink(): continue
             verify_archive(d/'release.zip',p)
             candidates.append((p,d))
@@ -199,6 +270,10 @@ def check(data_root, *, current=VERSION, config=None, downloader=fetch):
     prior=cached(cache,config,current)
     raw=downloader(config['manifest_url'],MAX_MANIFEST)
     p=verify_manifest(raw,config)
+    if version(p['version'])>version(current) and not runtime_compatible(p):
+        return {'state':'installer_required','current':current,'version':p['version'],
+                'message':'Runtime changed. Install the latest KCIA desktop package: '+INSTALLER_URL,
+                'installer_url':INSTALLER_URL}
     if prior and version(prior[0][0]['version'])>=version(p['version']):
         validate_installed(prior[0][1],prior[0][0])
         return {'state':'ready','current':current,'version':prior[0][0]['version']}
@@ -244,7 +319,9 @@ def bootstrap(data_root):
         config=load_config()
         if not config:return
         for p,d in cached(cache_dir(data_root),config,VERSION):
-            try: validate_installed(d,p)
+            try:
+                if not runtime_compatible(p): continue
+                validate_installed(d,p)
             except Exception as exc:
                 print('KCIA update skipped:',exc,file=sys.stderr); continue
             env=os.environ.copy()

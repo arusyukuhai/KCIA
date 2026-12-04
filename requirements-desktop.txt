@@ -1,0 +1,4 @@
+# Native desktop runtime: resolve these together with all other requirements.
+# Update RUNTIME_VERSION when changing the build/runtime contract.
+transformers>=5.3,<6
+tokenizers>=0.23.1,<0.24.0

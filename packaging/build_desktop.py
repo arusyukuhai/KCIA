@@ -2,7 +2,7 @@
 Run on the target OS, not via cross compilation. No runtime download on launch.
 """
 from __future__ import annotations
-import argparse, os, plistlib, platform, shutil, subprocess, sys, tempfile, zipfile
+import argparse, json, os, plistlib, platform, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -50,7 +50,7 @@ def prepare(tmp, torch_index):
     # Requirements are installed inside the bundled interpreter rather than
     # a non-relocatable venv or a frozen executable which breaks -m workers.
     install=['uv','pip','install','--python',py,'--system','--break-system-packages','--no-cache']
-    requirements=['-r',app/'requirements-patches.txt','-r',app/'requirements-gui.txt','-r',app/'requirements-eval.txt','transformers>=5.3,<6']
+    requirements=[arg for name in update.RUNTIME_REQUIREMENTS for arg in ('-r',app/name)]
     if cuda128:
         # The PyTorch CUDA index also contains outdated non-torch packages.
         # Use an explicit Windows CPython 3.12 CUDA wheel and resolve all other
@@ -68,14 +68,24 @@ def prepare(tmp, torch_index):
     else:
         run(*install,*requirements)
     run('uv','pip','check','--python',py)
+    # Capture the exact resolved environment (per OS / architecture) for audit
+    # and runtime validation. Do not reuse an old lock from another platform.
+    lock=subprocess.check_output(['uv','pip','freeze','--python',str(py)],text=True)
+    (runtime/'kcia-runtime-lock.txt').write_text(lock,encoding='utf-8')
+    versions=json.loads(subprocess.check_output([str(py),'-c',
+        'import json, importlib.metadata as m; from packaging.utils import canonicalize_name; '
+        'print(json.dumps({canonicalize_name(d.metadata["Name"]):d.version for d in m.distributions()}))'],text=True))
+    marker={**update.runtime_contract(app),'versions':versions}
+    (runtime/update.RUNTIME_MARKER).write_text(json.dumps(marker,sort_keys=True,indent=2),encoding='utf-8')
+    run(py,'-c','import kcia_update; kcia_update.ensure_runtime()',cwd=app)
 
     # Verify Qwen3.5 support in the bundled runtime.
     run(py, '-c', '''
-import transformers
+import transformers, tokenizers
 from transformers import AutoConfig, Qwen3_5ForCausalLM
 cfg = AutoConfig.for_model("qwen3_5")
 assert cfg.model_type == "qwen3_5"
-print("Transformers:", transformers.__version__)
+print("Transformers:", transformers.__version__, "tokenizers:", tokenizers.__version__)
 print("Qwen3.5 compatibility: PASS")
 ''', cwd=app)
 

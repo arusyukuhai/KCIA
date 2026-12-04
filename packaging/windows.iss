@@ -22,6 +22,9 @@ SignTool=KCIASign
 SignedUninstaller=yes
 SignedUninstallerDir={#SourceDir}\..\signed-uninstallers
 #endif
+; The runtime is owned by the installer, not the user data store.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\runtime"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
